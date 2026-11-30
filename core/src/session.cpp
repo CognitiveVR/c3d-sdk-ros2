@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "c3d/jpeg.hpp"
 #include "c3d/scan_block.hpp"
 #include "c3d/sensor_blocks.hpp"
 #include "c3d/version.hpp"
@@ -56,6 +57,11 @@ constexpr double kPruneIntervalS = 1.0;
 // to stop a robot's uploads for days, and never for a shorter one: 0, or a date the
 // robot's clock has already passed, would otherwise retry at every worker tick.
 constexpr double kMaxRetryAfterS = 3600.0;
+
+// The wall-clock span the platform takes a still's time in: 2017-07-14 to 2100-01-01 UTC, in
+// epoch milliseconds.
+constexpr std::uint64_t kEarliestStillMs = 1500000000000ull;
+constexpr std::uint64_t kLatestStillMs = 4102444800000ull;
 
 // An answer an outage gives every chunk alike, so it never counts against the one that
 // met it: no answer, a captive portal or a redirect, a timeout, a rate limit, and the
@@ -232,6 +238,7 @@ struct Session::Impl {
   std::map<std::string, VideoChunkAssembler> video_chunks;
   std::map<std::string, ScanBlockAssembler> scan_blocks;
   std::map<std::string, CloudObjectAssembler> cloud_objects;
+  std::map<std::string, StillBatchAssembler> still_batches;
   // The cameras whose unusable field of view has been warned about this session:
   // at 30 Hz a per-frame warning is the log.
   std::set<std::string> camera_fov_warned;
@@ -463,6 +470,20 @@ struct Session::Impl {
       ++stats.lidar_blocks;
     }
   }
+  void QueueStillBatches(std::vector<CameraStillBatchRecord> batches) {
+    for (CameraStillBatchRecord& batch : batches) {
+      PendingPart part;
+      part.stream = Stream::kCameraStills;
+      part.records = batch.stills.size();
+      part.session_id = session_id;
+      part.serialize = [envelope = MakeBinaryEnvelope(Stream::kCameraStills),
+                        record = std::move(batch)] {
+        return SerializeCameraStills(envelope, record);
+      };
+      ready_binary.push_back(std::move(part));
+      ++stats.camera_still_batches;
+    }
+  }
 
   // Moves every batch that is due out of the session, allocating each part its
   // number, and takes a ticket for writing them. `force` takes every JSON batch,
@@ -536,8 +557,10 @@ struct Session::Impl {
       for (auto& kv : video_chunks) QueueCameraChunks(kv.second.Close());
       for (auto& kv : scan_blocks) QueueScanBlocks(kv.second.Close());
       for (auto& kv : cloud_objects) QueueCloudObjects(kv.second.Close());
+      for (auto& kv : still_batches) QueueStillBatches(kv.second.Close());
     }
     const double now_steady = SteadySeconds();
+    for (auto& kv : still_batches) QueueStillBatches(kv.second.CloseIfDue(now_steady));
     for (auto& kv : scan_blocks) {
       QueueScanBlocks(kv.second.CloseIfIdle(now_steady, cfg.scan_block_idle_s));
     }
@@ -1847,6 +1870,7 @@ bool Session::Begin() {
     impl_->video_chunks.clear();
     impl_->scan_blocks.clear();
     impl_->cloud_objects.clear();
+    impl_->still_batches.clear();
     impl_->camera_fov_warned.clear();
     impl_->camera_too_large_said.clear();
 
@@ -2249,6 +2273,54 @@ void Session::RecordPointCloud(const std::string& sensor_id, std::uint64_t time_
   impl_->QueueCloudObjects(objects.Append(entry, frame_id, cloud, SteadySeconds()));
   ++impl_->stats.lidar_scans;
   impl_->stats.lidar_bytes += static_cast<std::uint64_t>(cloud.data.size());
+}
+
+bool Session::RecordCameraStill(const std::string& camera_id, std::uint64_t time_ms,
+                                const std::string& frame_id, const Pose& pose,
+                                const CameraFov& fov, std::string jpeg) {
+  const bool fov_known = IsKnownCameraFov(fov);
+  const bool fov_refused = !fov_known && !(fov.hfov_deg == 0.0f && fov.vfov_deg == 0.0f);
+  CameraStill still;
+  still.time_ms = time_ms;
+  still.pose = pose;
+  still.frame_id = frame_id;
+  if (fov_known) {
+    still.hfov_deg = fov.hfov_deg;
+    still.vfov_deg = fov.vfov_deg;
+  }
+  // Read here and never taken from the caller: the platform refuses a whole batch over one
+  // still whose stated size is not its JPEG's.
+  const bool is_jpeg = JpegFrameSize(jpeg, &still.width, &still.height);
+  const bool wall_clock = time_ms >= kEarliestStillMs && time_ms <= kLatestStillMs;
+  bool warn_fov = false;
+  bool appended = false;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (!impl_->active) return false;
+    if (!is_jpeg || !wall_clock) {
+      ++impl_->stats.records_dropped;
+      return false;
+    }
+    if (fov_refused) warn_fov = impl_->camera_fov_warned.insert(camera_id).second;
+    const std::uint64_t bytes = jpeg.size();
+    still.jpeg = std::move(jpeg);
+    StillBatchAssembler& batches =
+        impl_->still_batches.try_emplace(camera_id, camera_id).first->second;
+    impl_->QueueStillBatches(batches.Append(std::move(still), SteadySeconds(), &appended));
+    if (appended) {
+      ++impl_->stats.camera_stills;
+      impl_->stats.camera_still_bytes += bytes;
+    } else {
+      ++impl_->stats.records_dropped;
+    }
+  }
+  if (warn_fov) {
+    impl_->log->Warn("camera '" + camera_id + "' was given a field of view of " +
+                     std::to_string(fov.hfov_deg) + " x " + std::to_string(fov.vfov_deg) +
+                     " degrees, which is not two angles between 0 and 180; its stills are "
+                     "recorded with none (0 x 0) until it is");
+  }
+  return appended;
 }
 
 void Session::Flush() {

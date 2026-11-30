@@ -1,5 +1,5 @@
 // Per-sensor assemblers. Each groups one sensor's records into the unit that becomes one uploaded
-// object: a video chunk, a laser-scan block, a point-cloud object.
+// object: a video chunk, a laser-scan block, a point-cloud object, a batch of camera stills.
 //
 // No clock inside: every time arrives as an argument, so the caller owns the clock and a test
 // drives an assembler with literals.
@@ -38,6 +38,17 @@ constexpr std::uint64_t kMaxScanBlockCodeBytes = 8ull * 1024 * 1024;
 // pointcloud::MaxPointsWithin: a cloud this large is an object of its own.
 constexpr std::uint64_t kMaxCloudBytes = 8ull * 1024 * 1024;
 // The idle closes have no constant here: the caller passes them in from its configuration.
+
+// A batch of camera stills is one request. The platform takes at most kMaxStillsPerBatch stills in
+// one and refuses a still larger than kMaxStillBytes.
+constexpr std::size_t kMaxStillsPerBatch = 100;
+constexpr std::uint64_t kMaxStillBytes = 12ull * 1024 * 1024 - 128ull * 1024;
+// A batch closes before a still would take its images past this; a larger still is a batch alone.
+constexpr std::uint64_t kStillBatchMaxBytes = 8ull * 1024 * 1024;
+// How long a batch stays open after its first still, on the steady clock.
+constexpr double kStillBatchSeconds = 3.0;
+// The most a still's per-camera number can be: the platform stores it as a signed 32-bit integer.
+constexpr std::uint32_t kMaxStillSeq = 2147483647u;
 
 struct SensorEntry {
   std::uint64_t time_ms = 0;
@@ -185,6 +196,47 @@ class CloudObjectAssembler {
   std::uint32_t next_seq_ = 0;
   std::optional<CloudObjectRecord> open_;
   double last_append_steady_ = 0.0;
+};
+
+// One camera still: a whole JPEG file, kept byte for byte.
+struct CameraStill {
+  std::uint64_t time_ms = 0;
+  std::uint32_t seq = 0;  // given by StillBatchAssembler
+  Pose pose;
+  std::string frame_id;                    // empty is not sent
+  std::uint32_t width = 0, height = 0;     // the JPEG frame header's
+  float hfov_deg = 0.0f, vfov_deg = 0.0f;  // 0 by 0 is not recorded, as in CameraFov
+  std::string jpeg;
+};
+
+struct CameraStillBatchRecord {
+  std::string camera_id;
+  std::vector<CameraStill> stills;
+  std::uint64_t bytes = 0;  // the sum of the stills' JPEG sizes
+};
+
+class StillBatchAssembler {
+ public:
+  explicit StillBatchAssembler(std::string camera_id);
+  // Numbers the still, from 0 per assembler and up by one per still appended, and appends it.
+  // Closes the open batch first when the still would take its images past kStillBatchMaxBytes or
+  // when kStillBatchSeconds have passed since its first still; closes again at once when the batch
+  // holds kMaxStillsPerBatch. Returns 0, 1 or 2 batches. A still with no bytes, with more than
+  // kMaxStillBytes, or past kMaxStillSeq is refused: nothing is returned, appended or numbered, and
+  // `*appended`, when given, is false.
+  std::vector<CameraStillBatchRecord> Append(CameraStill still, double now_steady,
+                                             bool* appended = nullptr);
+  // Closes the open batch once kStillBatchSeconds have passed since its first still.
+  std::vector<CameraStillBatchRecord> CloseIfDue(double now_steady);
+  std::vector<CameraStillBatchRecord> Close();
+  std::size_t buffered_stills() const;
+  std::uint64_t buffered_bytes() const;
+
+ private:
+  std::string camera_id_;
+  std::uint32_t next_seq_ = 0;
+  std::optional<CameraStillBatchRecord> open_;
+  double opened_steady_ = 0.0;
 };
 
 }  // namespace c3d

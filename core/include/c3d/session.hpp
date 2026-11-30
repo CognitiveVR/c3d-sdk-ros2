@@ -89,6 +89,10 @@ struct Stats {
   // Camera chunks the gateway refused as too large (413) and that were deleted, by
   // camera id: also in chunks_discarded.
   std::map<std::string, std::uint64_t> camera_chunks_too_large;
+  // Camera stills a batch took, their JPEG bytes, and the batches closed.
+  std::uint64_t camera_stills = 0;
+  std::uint64_t camera_still_bytes = 0;
+  std::uint64_t camera_still_batches = 0;
 };
 
 // A Cognitive3D session.
@@ -107,8 +111,8 @@ struct Stats {
 //   * All state is mutex-guarded, so Record* may be called from any thread.
 //   * Data reaches disk before an upload is attempted, so a lost network loses
 //     nothing, and a lost robot at most what was batched since the last part was
-//     cut: up to auto_send_interval_s of records, each camera's open video chunk,
-//     and each lidar's open scan block or cloud object.
+//     cut: up to auto_send_interval_s of records, each camera's open video chunk
+//     or batch of stills, and each lidar's open scan block or cloud object.
 class Session {
  public:
   // Fails, loudly, if the config is invalid. In particular an empty scene id or
@@ -216,9 +220,24 @@ class Session {
                         const std::string& frame_id, const Pose& pose,
                         const EncodedPointCloud& cloud);
 
+  // One still photograph from a camera: `jpeg` is a whole JPEG file, sent byte for
+  // byte, metadata included. Its width and height are read from its frame header and
+  // its per-camera number is given here, from 0 each session. Stills are batched per
+  // camera (see StillBatchAssembler) and sent apart from that camera's video, under the
+  // same `camera_id`.
+  //
+  // False, with the still counted in Stats::records_dropped, when `jpeg` is not a JPEG
+  // file with a frame header, is larger than kMaxStillBytes, or `time_ms` is not a
+  // wall-clock time the platform takes; false and uncounted when no session is active.
+  // `fov` is treated as RecordCameraAccessUnit treats a chunk's. An empty `frame_id` is
+  // not sent.
+  bool RecordCameraStill(const std::string& camera_id, std::uint64_t time_ms,
+                         const std::string& frame_id, const Pose& pose, const CameraFov& fov,
+                         std::string jpeg);
+
   // Serialize whatever is batched and hand it to the spool, on the calling thread.
-  // Does not wait for upload. Every open video chunk, scan block and cloud object
-  // is closed too. A video chunk closed here ends its GOP early, so the camera's
+  // Does not wait for upload. Every open video chunk, scan block, cloud object and
+  // batch of stills is closed too. A video chunk closed here ends its GOP early, so the camera's
   // access units until its encoder's next keyframe are dropped and counted in
   // Stats::camera_access_units_dropped.
   void Flush();

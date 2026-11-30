@@ -75,12 +75,15 @@ std::uint64_t PartBase(Stream stream) {
       return 1;
     case Stream::kCamera:
     case Stream::kLidar:
+    case Stream::kCameraStills:
       break;
   }
   return 0;
 }
 
 const char* FormatVersion(Stream stream) {
+  // The stills payload is versioned on its own, apart from the camera video payload's.
+  if (stream == Stream::kCameraStills) return "1.0";
   if (stream == Stream::kSensors || IsBinaryStream(stream)) return "2.0";
   return "1.0";
 }

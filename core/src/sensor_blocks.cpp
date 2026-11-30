@@ -209,4 +209,47 @@ std::uint64_t CloudObjectAssembler::buffered_bytes() const {
   return open_ ? open_->bytes : 0;
 }
 
+StillBatchAssembler::StillBatchAssembler(std::string camera_id)
+    : camera_id_(std::move(camera_id)) {}
+
+std::vector<CameraStillBatchRecord> StillBatchAssembler::Append(CameraStill still,
+                                                                double now_steady,
+                                                                bool* appended) {
+  if (appended) *appended = false;
+  if (still.jpeg.empty() || still.jpeg.size() > kMaxStillBytes || next_seq_ > kMaxStillSeq) {
+    return {};
+  }
+  std::vector<CameraStillBatchRecord> out;
+  if (open_ && (open_->bytes + still.jpeg.size() > kStillBatchMaxBytes ||
+                now_steady - opened_steady_ >= kStillBatchSeconds)) {
+    out = TakeOpen(open_);
+  }
+  if (!open_) {
+    open_.emplace();
+    open_->camera_id = camera_id_;
+    opened_steady_ = now_steady;
+  }
+  still.seq = next_seq_++;
+  open_->bytes += still.jpeg.size();
+  open_->stills.push_back(std::move(still));
+  if (appended) *appended = true;
+  if (open_->stills.size() >= kMaxStillsPerBatch) {
+    for (CameraStillBatchRecord& full : TakeOpen(open_)) out.push_back(std::move(full));
+  }
+  return out;
+}
+
+std::vector<CameraStillBatchRecord> StillBatchAssembler::CloseIfDue(double now_steady) {
+  if (open_ && now_steady - opened_steady_ >= kStillBatchSeconds) return TakeOpen(open_);
+  return {};
+}
+
+std::vector<CameraStillBatchRecord> StillBatchAssembler::Close() { return TakeOpen(open_); }
+
+std::size_t StillBatchAssembler::buffered_stills() const {
+  return open_ ? open_->stills.size() : 0;
+}
+
+std::uint64_t StillBatchAssembler::buffered_bytes() const { return open_ ? open_->bytes : 0; }
+
 }  // namespace c3d
