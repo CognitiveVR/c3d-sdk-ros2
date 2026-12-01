@@ -102,6 +102,12 @@ class SessionRunner {
                                       const c3d::Vec3& ros_position, const c3d::Quat& ros_rotation,
                                       c3d::VideoChunkContext context, std::string access_unit,
                                       bool keyframe);
+  // One JPEG still, as Session::RecordCameraStill takes it. Virtual for the same reason as
+  // RecordCameraAccessUnit. False with no session.
+  virtual bool RecordCameraStill(const std::string& camera_id, std::uint64_t time_ms,
+                                 const std::string& frame_id, const c3d::Vec3& ros_position,
+                                 const c3d::Quat& ros_rotation, const c3d::CameraFov& fov,
+                                 std::string jpeg);
   void RecordLaserScan(const std::string& sensor_id, std::uint64_t time_ms, std::uint32_t seq,
                        const std::string& frame_id, const c3d::Vec3& ros_position,
                        const c3d::Quat& ros_rotation, const c3d::LaserScanData& scan);

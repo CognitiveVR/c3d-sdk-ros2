@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "c3d/h264_encoder.hpp"
+#include "c3d/jpeg.hpp"
 #include "c3d/scan_block.hpp"
 #include "c3d/spool.hpp"
 #include "c3d/transport.hpp"
@@ -327,8 +328,19 @@ struct AccessUnitCall {
   c3d::VideoUnitFate fate = c3d::VideoUnitFate::kDropped;
 };
 
-// A real runner, which also keeps every access unit it is handed: test_media cannot decode what the
-// session stores.
+struct StillCall {
+  std::string camera_id;
+  std::uint64_t time_ms = 0;
+  std::string frame_id;
+  c3d::Vec3 ros_position;
+  c3d::Quat ros_rotation;
+  c3d::CameraFov fov;
+  std::string jpeg;
+  bool kept = false;
+};
+
+// A real runner, which also keeps every access unit and still it is handed: test_media cannot
+// decode what the session stores.
 class RecordingRunner : public SessionRunner {
  public:
   using SessionRunner::SessionRunner;
@@ -352,10 +364,26 @@ class RecordingRunner : public SessionRunner {
     std::lock_guard<std::mutex> lock(mu_);
     return calls_;
   }
+  bool RecordCameraStill(const std::string& camera_id, std::uint64_t time_ms,
+                         const std::string& frame_id, const c3d::Vec3& ros_position,
+                         const c3d::Quat& ros_rotation, const c3d::CameraFov& fov,
+                         std::string jpeg) override {
+    StillCall call{camera_id, time_ms, frame_id, ros_position, ros_rotation, fov, jpeg};
+    call.kept = SessionRunner::RecordCameraStill(camera_id, time_ms, frame_id, ros_position,
+                                                 ros_rotation, fov, std::move(jpeg));
+    std::lock_guard<std::mutex> lock(mu_);
+    stills_.push_back(std::move(call));
+    return stills_.back().kept;
+  }
+  std::vector<StillCall> stills() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return stills_;
+  }
 
  private:
   mutable std::mutex mu_;
   std::vector<AccessUnitCall> calls_;
+  std::vector<StillCall> stills_;
 };
 
 class MediaTest : public ::testing::Test {
@@ -570,6 +598,37 @@ TEST(MediaConfig, EveryRefusalNamesTheParameter) {
   preset.preset = "veryfast";
   EXPECT_EQ(ValidateCameraConfig(preset), "");
 
+  CameraConfig mode = camera;
+  for (const char* refused : {"photo", "Stills", "", "jpeg"}) {
+    mode.mode = refused;
+    const std::string refusal = ValidateCameraConfig(mode);
+    EXPECT_NE(refusal.find("camera.front.mode"), std::string::npos) << refused << ": " << refusal;
+    EXPECT_NE(refusal.find("'video' or 'stills'"), std::string::npos) << refusal;
+  }
+  mode.mode = "stills";
+  EXPECT_EQ(ValidateCameraConfig(mode), "");
+  for (const double outside : {0.0, -1.0, 10.5, std::numeric_limits<double>::quiet_NaN()}) {
+    mode.still_rate_hz = outside;
+    const std::string refusal = ValidateCameraConfig(mode);
+    EXPECT_NE(refusal.find("camera.front.still_rate_hz"), std::string::npos)
+        << outside << ": " << refusal;
+    EXPECT_NE(refusal.find("at most 10"), std::string::npos) << refusal;
+  }
+  for (const double inside : {0.01, 1.0, 10.0}) {
+    mode.still_rate_hz = inside;
+    EXPECT_EQ(ValidateCameraConfig(mode), "") << inside;
+  }
+  for (const int outside : {0, 101, -5}) {
+    mode.still_jpeg_quality = outside;
+    EXPECT_NE(ValidateCameraConfig(mode).find("camera.front.still_jpeg_quality"),
+              std::string::npos)
+        << outside;
+  }
+  for (const int inside : {1, 80, 100}) {
+    mode.still_jpeg_quality = inside;
+    EXPECT_EQ(ValidateCameraConfig(mode), "") << inside;
+  }
+
   CameraConfig bitrate = camera;
   for (const int outside : {-1, 1000001, std::numeric_limits<int>::max()}) {
     bitrate.max_bitrate_kbps = outside;
@@ -588,6 +647,26 @@ TEST(MediaConfig, EveryRefusalNamesTheParameter) {
   // 0 is "never resize" and must stay legal.
   width.max_width_px = 0;
   EXPECT_EQ(ValidateCameraConfig(width), "");
+}
+
+// A robot whose cameras all record stills needs no ffmpeg; one video camera among them does.
+TEST(MediaConfig, OnlyACameraThatRecordsVideoNeedsTheEncoder) {
+  CameraConfig stills;
+  stills.name = "left";
+  stills.topic = "/left";
+  stills.mode = "stills";
+  std::string version;
+  EXPECT_EQ(cognitive3d_ros::ProbeCameraEncoders("/nonexistent/ffmpeg", {stills, stills},
+                                                 &version),
+            "");
+  CameraConfig video;
+  video.name = "front";
+  video.topic = "/front";
+  EXPECT_NE(cognitive3d_ros::ProbeCameraEncoders("/nonexistent/ffmpeg", {stills, video},
+                                                 &version),
+            "");
+  EXPECT_DOUBLE_EQ(stills.gate_rate_hz(), 1.0);
+  EXPECT_DOUBLE_EQ(video.gate_rate_hz(), 30.0);
 }
 
 TEST(MediaConfig, AFieldOfViewIsBothAnglesStrictlyBetween0And180OrNeither) {
@@ -1254,6 +1333,272 @@ TEST_F(MediaTest, ACompressedJpegIsDecodedNotPassedThrough) {
   EXPECT_FALSE(capture->PrepareFrame("sensor_msgs/msg/CompressedImage", Serialize(compressed),
                                      &frame, &why));
   EXPECT_NE(why.find("cannot decode"), std::string::npos) << why;
+}
+
+// ---------------------------------------------------------------------------
+// Stills mode
+// ---------------------------------------------------------------------------
+
+namespace {
+
+CameraConfig StillsCamera() {
+  CameraConfig config;
+  config.name = "left";
+  config.topic = "/left/image/compressed";
+  config.mode = "stills";
+  config.still_rate_hz = 10.0;
+  config.max_width_px = 640;
+  return config;
+}
+
+sensor_msgs::msg::CompressedImage CompressedJpeg(int width, int height, double stamp_s = 100.0) {
+  sensor_msgs::msg::CompressedImage compressed;
+  compressed.header.frame_id = "camera_link";
+  compressed.header.stamp.sec = static_cast<std::int32_t>(stamp_s);
+  compressed.format = "jpeg";
+  const std::string jpeg = MakeJpeg(width, height);
+  compressed.data.assign(jpeg.begin(), jpeg.end());
+  return compressed;
+}
+
+// An rgb8 image of noise, which a JPEG's quality setting changes the size of.
+sensor_msgs::msg::Image NoisyImage(int width, int height) {
+  sensor_msgs::msg::Image image = MakeImage(width, height, "rgb8");
+  std::uint32_t state = 12345;
+  for (auto& byte : image.data) {
+    state = state * 1664525u + 1013904223u;
+    byte = static_cast<std::uint8_t>(state >> 24);
+  }
+  return image;
+}
+
+}  // namespace
+
+// A JPEG that needs no scaling is the still, byte for byte, with the pose, time and frame of its
+// message, and no encoder is started for a stills camera.
+TEST_F(MediaTest, AStillsCameraSendsAPublishedJpegAsItCame) {
+  auto capture = OnFakes(StillsCamera());
+  const auto compressed = CompressedJpeg(320, 240);
+  const std::string published(compressed.data.begin(), compressed.data.end());
+
+  ASSERT_TRUE(capture->Handle("sensor_msgs/msg/CompressedImage", Serialize(compressed),
+                              environment_, *runner_));
+  EXPECT_EQ(fakes_.built(), 0u) << "a stills camera runs no encoder";
+  EXPECT_TRUE(runner_->calls().empty()) << "and records no video";
+
+  const auto stills = runner_->stills();
+  ASSERT_EQ(stills.size(), 1u);
+  EXPECT_TRUE(stills[0].kept);
+  EXPECT_EQ(stills[0].camera_id, "left");
+  EXPECT_EQ(stills[0].jpeg, published);
+  EXPECT_EQ(stills[0].time_ms, 1788383013500ull);
+  EXPECT_EQ(stills[0].frame_id, "camera_link");
+  // In ROS axes: the runner applies the pose convention.
+  EXPECT_DOUBLE_EQ(stills[0].ros_position.x, 1.0);
+  EXPECT_DOUBLE_EQ(stills[0].ros_position.y, 2.0);
+  EXPECT_DOUBLE_EQ(stills[0].ros_position.z, 3.0);
+
+  const CameraStats stats = capture->stats();
+  EXPECT_EQ(stats.frames, 1u);
+  EXPECT_EQ(stats.bytes, published.size());
+  EXPECT_EQ(stats.refused, 0u);
+  EXPECT_EQ(runner_->session()->stats().camera_stills, 1u);
+  EXPECT_EQ(runner_->session()->stats().camera_frames, 0u);
+}
+
+// A driver that pads its JPEGs with zeros to a fixed size makes stills the platform refuses as
+// published; such a still is encoded again, without the padding.
+TEST_F(MediaTest, AStillsCameraEncodesAgainAJpegPaddedWithZeros) {
+  auto capture = OnFakes(StillsCamera());
+  auto compressed = CompressedJpeg(320, 240);
+  const std::size_t picture = compressed.data.size();
+  compressed.data.resize(picture + 2 * 1024 * 1024, 0);
+
+  ASSERT_TRUE(capture->Handle("sensor_msgs/msg/CompressedImage", Serialize(compressed),
+                              environment_, *runner_));
+  const auto stills = runner_->stills();
+  ASSERT_EQ(stills.size(), 1u);
+  EXPECT_TRUE(stills[0].kept);
+  EXPECT_LT(stills[0].jpeg.size(), 2 * picture);
+  std::uint32_t width = 0, height = 0;
+  ASSERT_TRUE(c3d::JpegFrameSize(stills[0].jpeg, &width, &height));
+  EXPECT_EQ(width, 320u);
+  EXPECT_EQ(height, 240u);
+
+  // A little padding costs nothing and is sent as it came.
+  compressed.data.resize(picture + 1000);
+  ASSERT_TRUE(capture->Handle("sensor_msgs/msg/CompressedImage", Serialize(compressed),
+                              environment_, *runner_));
+  EXPECT_EQ(runner_->stills()[1].jpeg.size(), picture + 1000);
+}
+
+// A JPEG wider than max_width_px is decoded, scaled and encoded again; so is one in a format that
+// is not JPEG.
+TEST_F(MediaTest, AStillsCameraScalesAWiderJpegAndEncodesIt) {
+  CameraConfig config = StillsCamera();
+  config.max_width_px = 100;
+  auto capture = OnFakes(config);
+  const auto compressed = CompressedJpeg(320, 240);
+
+  ASSERT_TRUE(capture->Handle("sensor_msgs/msg/CompressedImage", Serialize(compressed),
+                              environment_, *runner_));
+  const auto stills = runner_->stills();
+  ASSERT_EQ(stills.size(), 1u);
+  EXPECT_NE(stills[0].jpeg, std::string(compressed.data.begin(), compressed.data.end()));
+  std::uint32_t width = 0, height = 0;
+  ASSERT_TRUE(c3d::JpegFrameSize(stills[0].jpeg, &width, &height));
+  EXPECT_EQ(width, 100u);
+  EXPECT_EQ(height, 74u) << "75 rows scaled, then cropped to even, as a video frame is";
+
+  // max_width_px 0 never scales: the same message is then sent as it came.
+  config.max_width_px = 0;
+  auto unscaled = OnFakes(config);
+  ASSERT_TRUE(unscaled->Handle("sensor_msgs/msg/CompressedImage", Serialize(compressed),
+                               environment_, *runner_));
+  EXPECT_EQ(runner_->stills()[1].jpeg,
+            std::string(compressed.data.begin(), compressed.data.end()));
+
+  // A PNG is no JPEG: decoded and encoded as one.
+  sensor_msgs::msg::CompressedImage png = compressed;
+  png.format = "png";
+  std::vector<std::uint8_t> buffer;
+  ASSERT_TRUE(cv::imencode(".png", cv::Mat(24, 32, CV_8UC3, cv::Scalar(1, 2, 3)), buffer));
+  png.data = buffer;
+  ASSERT_TRUE(unscaled->Handle("sensor_msgs/msg/CompressedImage", Serialize(png), environment_,
+                               *runner_));
+  ASSERT_TRUE(c3d::JpegFrameSize(runner_->stills()[2].jpeg, &width, &height));
+  EXPECT_EQ(width, 32u);
+  EXPECT_EQ(height, 24u);
+}
+
+TEST_F(MediaTest, AStillsCameraEncodesAnImageAtItsJpegQuality) {
+  const auto size_at = [this](int quality) {
+    CameraConfig config = StillsCamera();
+    config.still_jpeg_quality = quality;
+    auto capture = OnFakes(config);
+    EXPECT_TRUE(capture->Handle("sensor_msgs/msg/Image", Serialize(NoisyImage(64, 48)),
+                                environment_, *runner_));
+    const std::string jpeg = runner_->stills().back().jpeg;
+    std::uint32_t width = 0, height = 0;
+    EXPECT_TRUE(c3d::JpegFrameSize(jpeg, &width, &height));
+    EXPECT_EQ(width, 64u);
+    EXPECT_EQ(height, 48u);
+    return jpeg.size();
+  };
+  const std::size_t low = size_at(20);
+  const std::size_t high = size_at(95);
+  EXPECT_LT(low * 2, high) << low << " bytes at 20, " << high << " at 95";
+  EXPECT_EQ(fakes_.built(), 0u);
+}
+
+// still_rate_hz is the stills camera's rate, whatever rate_hz says.
+TEST_F(MediaTest, AStillsCameraIsGatedByStillRateHz) {
+  CameraConfig config = StillsCamera();
+  config.rate_hz = 1000.0;
+  config.still_rate_hz = 1.0;
+  auto capture = OnFakes(config);
+  EXPECT_TRUE(FrameAt(*capture, 0.0));
+  EXPECT_FALSE(FrameAt(*capture, 0.5));
+  EXPECT_TRUE(FrameAt(*capture, 1.0));
+  EXPECT_EQ(runner_->stills().size(), 2u);
+  EXPECT_EQ(capture->stats().frames, 2u);
+}
+
+TEST_F(MediaTest, AStillThatCannotBeMadeOrPosedIsCountedAndNotSent) {
+  auto capture = OnFakes(StillsCamera());
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image",
+                               Serialize(MakeImage(32, 32, "32FC1", "camera_link")),
+                               environment_, *runner_));
+  EXPECT_EQ(capture->stats().refused, 1u);
+  ASSERT_EQ(warnings_.size(), 1u);
+  EXPECT_NE(warnings_[0].find("DEPTH"), std::string::npos) << warnings_[0];
+
+  pose_available_ = false;
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/CompressedImage",
+                               Serialize(CompressedJpeg(320, 240)), environment_, *runner_));
+  EXPECT_EQ(capture->stats().pose_failures, 1u);
+  EXPECT_TRUE(runner_->stills().empty());
+  EXPECT_EQ(capture->stats().frames, 0u);
+}
+
+// A still larger than the platform takes is refused by the run, counted and said with its size;
+// doctor's measurement refuses the same message, and a frame the JPEG encoder cannot take is said
+// as that, not as a size.
+TEST_F(MediaTest, AStillTooLargeOrUnencodableIsRefusedAndSaidForWhatItIs) {
+  CameraConfig config = StillsCamera();
+  config.max_width_px = 0;
+  config.still_jpeg_quality = 100;
+  auto capture = OnFakes(config);
+  // A depth frame first: its warning must not silence the still's.
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image",
+                               Serialize(MakeImage(32, 32, "32FC1", "camera_link")),
+                               environment_, *runner_));
+  ASSERT_EQ(warnings_.size(), 1u);
+
+  const auto huge = Serialize(NoisyImage(3000, 3000));
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image", huge, environment_, *runner_));
+  ASSERT_EQ(runner_->stills().size(), 1u);
+  EXPECT_FALSE(runner_->stills()[0].kept);
+  EXPECT_GT(runner_->stills()[0].jpeg.size(), c3d::kMaxStillBytes);
+  EXPECT_EQ(capture->stats().refused, 2u);
+  EXPECT_EQ(capture->stats().frames, 0u);
+  ASSERT_EQ(warnings_.size(), 2u);
+  EXPECT_NE(warnings_[1].find("at most 12451840 bytes"), std::string::npos) << warnings_[1];
+  EXPECT_NE(warnings_[1].find("max_width_px"), std::string::npos) << warnings_[1];
+
+  std::uint32_t width = 0, height = 0;
+  std::uint64_t bytes = 0;
+  bool as_published = false;
+  std::string why;
+  EXPECT_FALSE(capture->MeasureStill("sensor_msgs/msg/Image", huge, &width, &height, &bytes,
+                                     &as_published, &why));
+  EXPECT_NE(why.find("at most 12451840 bytes"), std::string::npos) << why;
+
+  // Wider than a JPEG can be: the encoder refuses it, and the warning says so. It is a warning
+  // of its own, so the size warning already given does not silence it, and each is given once.
+  const auto wide = Serialize(MakeImage(65520, 2, "rgb8"));
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image", wide, environment_, *runner_));
+  EXPECT_EQ(capture->stats().refused, 3u);
+  ASSERT_EQ(warnings_.size(), 3u);
+  EXPECT_NE(warnings_[2].find("could not be encoded as a JPEG"), std::string::npos)
+      << warnings_[2];
+  EXPECT_EQ(warnings_[2].find("12451840"), std::string::npos) << warnings_[2];
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image", wide, environment_, *runner_));
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image", huge, environment_, *runner_));
+  EXPECT_EQ(capture->stats().refused, 5u);
+  EXPECT_EQ(warnings_.size(), 3u);
+}
+
+// What doctor reports for a stills camera is what the run would send.
+TEST_F(MediaTest, AStillIsMeasuredByTheCodePathTheRunTakes) {
+  CameraConfig config = StillsCamera();
+  auto capture = OnFakes(config);
+  const auto compressed = CompressedJpeg(320, 240);
+  std::uint32_t width = 0, height = 0;
+  std::uint64_t bytes = 0;
+  bool as_published = false;
+  std::string why;
+  ASSERT_TRUE(capture->MeasureStill("sensor_msgs/msg/CompressedImage", Serialize(compressed),
+                                    &width, &height, &bytes, &as_published, &why))
+      << why;
+  EXPECT_TRUE(as_published);
+  EXPECT_EQ(width, 320u);
+  EXPECT_EQ(height, 240u);
+  EXPECT_EQ(bytes, compressed.data.size());
+
+  ASSERT_TRUE(capture->MeasureStill("sensor_msgs/msg/Image", Serialize(MakeImage(32, 24, "rgb8")),
+                                    &width, &height, &bytes, &as_published, &why))
+      << why;
+  EXPECT_FALSE(as_published);
+  EXPECT_EQ(width, 32u);
+  EXPECT_EQ(height, 24u);
+  EXPECT_GT(bytes, 0u);
+
+  EXPECT_FALSE(capture->MeasureStill("sensor_msgs/msg/Image",
+                                     Serialize(MakeImage(32, 24, "32FC1")), &width, &height,
+                                     &bytes, &as_published, &why));
+  EXPECT_NE(why.find("DEPTH"), std::string::npos) << why;
+  EXPECT_TRUE(runner_->stills().empty()) << "measuring records nothing";
 }
 
 TEST_F(MediaTest, AFrameWithNoPoseIsDroppedAndCounted) {

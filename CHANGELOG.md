@@ -10,6 +10,17 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ### Added
 
+- A camera can be recorded as still images: `camera.<name>.mode: stills` sends JPEG stills, each
+  with the camera's pose, field of view and frame, which the platform stores apart from video.
+  `camera.<name>.still_rate_hz`, default 1 and at most 10, is its rate, and
+  `camera.<name>.still_jpeg_quality`, default 80, the quality of a still the node encodes. A
+  `CompressedImage` that is already a JPEG no wider than `max_width_px` is sent as published. A
+  stills camera runs no encoder, so it needs no `ffmpeg`. See
+  [Record a camera as stills](docs/camera-and-lidar.md#record-a-camera-as-stills).
+- Session properties per camera `c3d.ros.camera.<name>.mode`, and for a stills camera
+  `.jpeg_quality`, with `.codec` reading `jpeg`.
+- Configure refuses a camera or lidar name longer than 256 bytes, the longest id the platform
+  takes: every object of a longer one would be refused.
 - `ffmpeg_path`, the encoder binary, default `ffmpeg`, and per camera `camera.<name>.preset`,
   `camera.<name>.crf` and `camera.<name>.max_bitrate_kbps`, up to 1,000,000.
 - Session properties per camera `c3d.ros.camera.<name>.codec`, `.preset`, `.crf`,

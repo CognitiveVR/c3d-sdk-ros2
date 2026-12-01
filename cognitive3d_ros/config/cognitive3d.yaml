@@ -130,7 +130,10 @@
     # camera:
     #   front:
     #     topic: ""                     # Image or CompressedImage; required
+    #     mode: "video"                 # or stills: JPEG stills, stored apart from video
     #     rate_hz: 30.0                 # frames accepted per second; a chunk is 3 s of real time
+    #     still_rate_hz: 1.0            # stills mode: stills accepted per second, at most 10
+    #     still_jpeg_quality: 80        # stills mode: 1 to 100
     #     preset: "ultrafast"           # or veryfast
     #     crf: 28                       # 24 to 32; lower is higher quality and more bytes
     #     max_bitrate_kbps: 0           # 0 is no cap

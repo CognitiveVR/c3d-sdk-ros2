@@ -4,9 +4,11 @@
 #include <capnp/serialize-packed.h>
 #include <kj/io.h>
 
+#include <cmath>
 #include <cstring>
 
 #include "camera_payload.capnp.h"
+#include "camera_still_payload.capnp.h"
 #include "lidar_payload.capnp.h"
 
 namespace c3d {
@@ -76,6 +78,22 @@ cvr::capnp::CloudEncoding CloudEncodingOf(PointCloudEncoding encoding) {
   return encoding == PointCloudEncoding::kPlanarDeltaShuffleZstd
              ? cvr::capnp::CloudEncoding::PLANAR_DELTA_SHUFFLE_ZSTD
              : cvr::capnp::CloudEncoding::PLANAR_ZSTD;
+}
+
+// The platform refuses a payload whose pose has a non-finite component or a rotation further than
+// 0.01 from unit length; half that is kept here, clear of float rounding.
+bool IsSendablePose(const Pose& pose) {
+  const double components[] = {pose.position.x, pose.position.y, pose.position.z,
+                               pose.rotation.x, pose.rotation.y, pose.rotation.z,
+                               pose.rotation.w};
+  for (const double component : components) {
+    if (!std::isfinite(static_cast<float>(component))) return false;
+  }
+  const double norm = std::sqrt(pose.rotation.x * pose.rotation.x +
+                                pose.rotation.y * pose.rotation.y +
+                                pose.rotation.z * pose.rotation.z +
+                                pose.rotation.w * pose.rotation.w);
+  return std::fabs(norm - 1.0) <= 0.005;
 }
 
 std::string Pack(capnp::MessageBuilder& message) {
@@ -197,6 +215,31 @@ std::string SerializeCloudObject(const BinaryEnvelope& envelope, const CloudObje
     entry.setByteLength(static_cast<std::uint32_t>(block.size()));
     if (!block.empty()) std::memcpy(data.begin() + offset, block.data(), block.size());
     offset += block.size();
+  }
+  return Pack(message);
+}
+
+std::string SerializeCameraStills(const BinaryEnvelope& envelope,
+                                  const CameraStillBatchRecord& batch) {
+  capnp::MallocMessageBuilder message;
+  auto payload = message.initRoot<cvr::capnp::CameraStillPayload>();
+  WriteHeader(payload, envelope);
+  payload.setCameraId(Str(batch.camera_id));
+
+  auto stills = payload.initStills(static_cast<unsigned int>(batch.stills.size()));
+  for (unsigned int i = 0; i < batch.stills.size(); ++i) {
+    const CameraStill& still = batch.stills[i];
+    auto out = stills[i];
+    out.setTimeMs(still.time_ms);
+    out.setSeq(still.seq);
+    out.setFormat(cvr::capnp::ImageFormat::JPEG);
+    out.setWidth(still.width);
+    out.setHeight(still.height);
+    out.setImage(Bytes(still.jpeg));
+    if (IsSendablePose(still.pose)) WritePose(out.initPose(), still.pose);
+    out.setHfovDegrees(still.hfov_deg);
+    out.setVfovDegrees(still.vfov_deg);
+    if (!still.frame_id.empty()) out.setFrameId(Str(still.frame_id));
   }
   return Pack(message);
 }

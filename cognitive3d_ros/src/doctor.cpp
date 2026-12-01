@@ -1436,7 +1436,7 @@ CameraConfig SizedCamera(const MediaSensorFacts& facts) {
 // A lidar's measured sample, or a camera's estimate, at its rate; 0 when there is neither.
 double SensorBytesPerSecond(const MediaSensorFacts& facts) {
   if (!facts.sample_seen) return 0.0;
-  if (facts.kind == "camera") {
+  if (facts.kind == "camera" && !facts.stills) {
     return CameraBytesPerSecond(SizedCamera(facts), facts.prepared_width, facts.prepared_height);
   }
   return static_cast<double>(facts.encoded_bytes) * facts.rate_hz;
@@ -1517,7 +1517,15 @@ Check CheckMediaSensor(const MediaSensorFacts& facts) {
 
   std::ostringstream detail;
   detail << facts.topic << " [" << facts.type << "] qos=" << facts.qos << " frame=" << facts.frame;
-  if (camera) {
+  if (camera && facts.stills) {
+    detail << ", one still is " << facts.prepared_width << "x" << facts.prepared_height << " and "
+           << Bytes(facts.encoded_bytes) << " as JPEG ("
+           << (facts.still_as_published
+                   ? std::string("the published JPEG, sent as it came")
+                   : "encoded at still_jpeg_quality " + std::to_string(facts.still_jpeg_quality))
+           << "); about " << Bytes(static_cast<std::uint64_t>(SensorBytesPerSecond(facts)))
+           << "/s at " << facts.rate_hz << " stills a second, each stored as a record of its own";
+  } else if (camera) {
     const CameraConfig sized = SizedCamera(facts);
     const double chunk_s = CameraChunkSeconds(sized, facts.prepared_width, facts.prepared_height);
     if (chunk_s == 0.0) {
@@ -1738,7 +1746,10 @@ Check CheckMediaBandwidth(const std::vector<MediaSensorFacts>& facts) {
 Check CheckCameraEncoder(const CameraEncoderFacts& facts) {
   if (facts.cameras == 0) {
     return {"camera encoder (NOT CHECKED)", Severity::kOk,
-            "no camera is configured, so nothing runs " + facts.ffmpeg_path, ""};
+            std::string(facts.stills_cameras > 0 ? "every camera records stills"
+                                                 : "no camera is configured") +
+                ", so nothing runs " + facts.ffmpeg_path,
+            ""};
   }
   if (!facts.problem.empty()) {
     return CameraEncoderRefused(FfmpegProblem(facts.ffmpeg_path, facts.problem));

@@ -139,7 +139,9 @@ Make each decision from the survey, in one or two sentences, and record why.
   installed (`sudo apt install ffmpeg` when it is not): configure refuses a camera without it, and
   `doctor`'s `camera encoder` check says so first. Leave `preset: ultrafast` and `crf: 28` unless
   the human needs more detail per frame: `crf` runs 24 to 32, lower for quality and more bytes, and
-  `veryfast` costs about three times the CPU. See [Camera and lidar](https://github.com/CognitiveVR/c3d-sdk-ros2/blob/v1.1.0/docs/camera-and-lidar.md).
+  `veryfast` costs about three times the CPU. A camera the human wants as still pictures, not
+  video, takes `mode: stills` with `still_rate_hz`, 1 by default and at most 10, and needs no
+  `ffmpeg`. See [Camera and lidar](https://github.com/CognitiveVR/c3d-sdk-ros2/blob/v1.1.0/docs/camera-and-lidar.md).
 - **The robot's Dynamic Object.** Leave `robot_dynamic_object` off. Session Replay draws the robot
   from the pose timeline, and turning it on needs a mesh upload first.
 - **The device id.** A stable name unique to this robot.

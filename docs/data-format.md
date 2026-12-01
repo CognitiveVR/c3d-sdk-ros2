@@ -264,6 +264,32 @@ is, replaces the first copy, so a repeat never shows. A lidar's scan blocks and 
 are numbered apart, and kept apart, so a lidar whose topic changes message type mid-session
 repeats a `seq` without either replacing the other.
 
+## Camera stills
+
+A camera in stills mode is recorded as JPEG stills, which the platform stores apart from video
+under the same camera id. Stills upload in batches, one camera's per request, each a
+`CameraStillPayload` with `formatVersion` `"1.0"`, the stills payload's own version:
+
+| field | type | what |
+| -- | -- | -- |
+| `userId`, `sessionId`, `sceneId`, `sceneVersion`, `formatVersion`, `sessionStartMs`, `sdkVersion` | | The session the stills belong to, the scene version number, `"1.0"` and the SDK version |
+| `cameraId` | text | The configured camera name |
+| `stills` | list | 1 to 100 stills |
+
+Each still:
+
+| field | type | what |
+| -- | -- | -- |
+| `timeMs` | uint64 | When the picture was taken, epoch milliseconds |
+| `seq` | uint32 | The still's number: from 0 per camera per session, up by one per still. `cameraId`, `timeMs` and `seq` name a still, and one delivered twice replaces the first copy |
+| `format` | enum | `jpeg` |
+| `width`, `height` | uint32 | The size in the JPEG's frame header, in pixels |
+| `image` | bytes | The JPEG file, whole. A `CompressedImage` that was already a JPEG no wider than `max_width_px` is stored as published, metadata included |
+| `pose` | Pose | The camera's pose in the scene, as on a video frame |
+| `hfovDegrees`, `vfovDegrees` | float32 | The camera's field of view, full angles in degrees; 0 is not recorded |
+| `frameId` | text | The tf frame the pose was looked up for |
+| `properties` | list | Not written by this SDK |
+
 ## Lidar blocks
 
 A lidar record is one block of one sensor's scans or clouds. It is a `LidarPayload`:
@@ -449,10 +475,12 @@ reader that applies the point cloud rule to a laser scan draws the scan turned o
 ## Schemas
 
 The camera and lidar records are defined by Cap'n Proto schemas, and the node uploads them as
-packed Cap'n Proto messages, each with `formatVersion` `"2.0"`. The schemas are in the repository,
-in `core/capnp/camera_payload.capnp`, `core/capnp/lidar_payload.capnp` and
+packed Cap'n Proto messages, each with `formatVersion` `"2.0"`, except a batch of camera stills,
+whose `formatVersion` is `"1.0"`. The schemas are in the repository,
+in `core/capnp/camera_payload.capnp`, `core/capnp/camera_still_payload.capnp`,
+`core/capnp/lidar_payload.capnp` and
 `core/capnp/common_payload.capnp`, which holds the `Pose` all of them use. A camera object is a
-`CameraPayload` of `FrameMeta`. A lidar object is a `LidarPayload` holding a union of a `ScanBlock`
+`CameraPayload` of `FrameMeta`. A batch of stills is a `CameraStillPayload` of `Still`. A lidar object is a `LidarPayload` holding a union of a `ScanBlock`
 of `ScanEntry` or a `CloudBlock` of `CloudEntry`. A `Pose` that was never written reads as the
 identity rotation at the origin, because `qw` defaults to 1; a pose the node stores is always a real
 tf lookup.

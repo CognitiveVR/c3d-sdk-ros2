@@ -15,7 +15,16 @@ namespace cognitive3d_ros {
 struct CameraConfig {
   std::string name;
   std::string topic;
+  // "video" records H.264 chunks; "stills" records JPEG stills, which the platform stores apart
+  // from video under the same camera id. Stills use none of rate_hz, preset, crf,
+  // max_bitrate_kbps or replay_max_mb, and run no encoder. Every setting is validated in either
+  // mode.
+  std::string mode = "video";
   double rate_hz = 30.0;
+  // Stills a second in stills mode, above 0 and at most kMaxStillRateHz.
+  double still_rate_hz = 1.0;
+  // The JPEG quality a still is encoded at, 1 to 100. Not read for a still passed through.
+  int still_jpeg_quality = 80;
   // x264's speed preset: "ultrafast" or "veryfast", the two measured on a robot's
   // CPU. veryfast spends more CPU for fewer bytes.
   std::string preset = "ultrafast";
@@ -51,7 +60,14 @@ struct CameraConfig {
   QosOverride qos;
 
   bool fov_set() const { return hfov_degrees != 0.0 || vfov_degrees != 0.0; }
+  bool stills() const { return mode == "stills"; }
+  // The rate the camera's rate gate admits messages at.
+  double gate_rate_hz() const { return stills() ? still_rate_hz : rate_hz; }
 };
+
+// Each still is a record of its own on the platform, so a stills camera is rate limited harder
+// than a video one.
+constexpr double kMaxStillRateHz = 10.0;
 
 // The crf band the encoder's sizes and picture quality were measured over;
 // outside it neither is known.
@@ -122,8 +138,9 @@ std::string ValidateCameraConfig(const CameraConfig& camera);
 std::string FfmpegProblem(const std::string& ffmpeg_path, const std::string& why);
 extern const char* const kFfmpegRemedy;
 // c3d::ProbeFfmpeg, then c3d::ProbeFfmpegEncode once for each preset, crf and bitrate cap among
-// `cameras`: "" when every camera's settings encode, otherwise why not, naming the camera. Configure
-// and doctor both ask this.
+// the `cameras` that record video: "" when every one's settings encode, or when none records
+// video and so none needs ffmpeg; otherwise why not, naming the camera. Configure and doctor both
+// ask this.
 std::string ProbeCameraEncoders(const std::string& ffmpeg_path,
                                 const std::vector<CameraConfig>& cameras, std::string* version);
 

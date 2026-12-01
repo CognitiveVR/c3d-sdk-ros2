@@ -76,6 +76,8 @@ rm -f "$CAPTURE"/*.json "$CAPTURE"/*.bin "$CAPTURE"/*.partial 2>/dev/null || tru
 
 # Each camera chunk's stream, extracted by capnp_dump for ffmpeg to decode on its own.
 H264="$LOGS/h264"
+# Each camera still's JPEG, extracted the same way.
+STILLS="$LOGS/stills"
 
 echo "=== building the workspace ==="
 mkdir -p /tmp/ws/src
@@ -162,7 +164,7 @@ sleep 1
 echo
 echo "=== assertions ==="
 RUN_START="$RUN_START" RUN_END="$RUN_END" CAPTURE="$CAPTURE" LOGS="$LOGS" H264="$H264" \
-  CAMERA_PUBLISH_HZ="$CAMERA_PUBLISH_HZ" python3 - <<'PY'
+  STILLS="$STILLS" CAMERA_PUBLISH_HZ="$CAMERA_PUBLISH_HZ" python3 - <<'PY'
 import glob
 import importlib.util
 import json
@@ -199,6 +201,7 @@ def publisher(name):
 
 
 camera_files = sorted(glob.glob(os.path.join(capture, '*-camera.bin')))
+still_files = sorted(glob.glob(os.path.join(capture, '*-cameraStills.bin')))
 lidar_files = sorted(glob.glob(os.path.join(capture, '*-lidar.bin')))
 partials = glob.glob(os.path.join(capture, '*.partial'))
 # A leftover `.partial` matches no reader's glob, so the capture would be silently
@@ -207,13 +210,16 @@ partials = glob.glob(os.path.join(capture, '*.partial'))
 check(not partials, f'no .partial orphans left behind ({len(partials)} found)')
 check(bool(camera_files), f'camera chunks captured: {len(camera_files)}')
 check(bool(lidar_files), f'lidar blocks captured: {len(lidar_files)}')
-if not camera_files or not lidar_files:
+check(bool(still_files), f'camera still batches captured: {len(still_files)}')
+if not camera_files or not lidar_files or not still_files:
     sys.exit(1)
 
 document = json.loads(subprocess.check_output(
     [sys.executable, '/src/tools/capnp_dump.py', '--scan-ranges',
-     '--extract-h264', os.environ['H264'], *camera_files, *lidar_files]))
+     '--extract-h264', os.environ['H264'], '--extract-stills', os.environ['STILLS'],
+     *camera_files, *lidar_files, *still_files]))
 entries = document['files']
+still_batches = [e for e in entries if e['stream'] == 'cameraStills']
 cameras = [e for e in entries if e['stream'] == 'camera']
 lidars = [e for e in entries if e['stream'] == 'lidar']
 front = [c for c in cameras if c['cameraId'] == 'front']
@@ -354,10 +360,54 @@ check(any('[ok  ] camera/zoom field of view' in line and 'from /fake/camera/came
           for line in doctor_lines),
       'doctor says zoom takes its field of view from /fake/camera/camera_info')
 
+# The stills cameras: "left" takes the JPEG stream, each still narrower than its max_width_px
+# and so sent as published; "rear" takes the raw stream, resized and encoded here. Neither
+# sends a video chunk, and the video cameras send no still.
+STILL_RATE_HZ = 1.0
+stills = [s for b in still_batches for s in b['stills']]
+left = [s for s in stills if s['cameraId'] == 'left']
+rear = [s for s in stills if s['cameraId'] == 'rear']
+check(len(left) + len(rear) == len(stills) and not [c for c in cameras
+                                                   if c['cameraId'] in ('left', 'rear')],
+      'stills come from the stills cameras alone, and those cameras send no video')
+within(len(left), STILL_RATE_HZ, 'camera left stills')
+within(len(rear), STILL_RATE_HZ, 'camera rear stills')
+check(all(b['header']['formatVersion'] == '1.0' for b in still_batches),
+      'every batch of stills carries formatVersion 1.0, the stills payload\'s own')
+check(all(1 <= len(b['stills']) <= 100 for b in still_batches),
+      f'every batch holds 1 to 100 stills: {[len(b["stills"]) for b in still_batches]}')
+for name, group in (('left', left), ('rear', rear)):
+    seqs = [s['seq'] for s in group]
+    check(bool(seqs) and seqs == list(range(len(seqs))),
+          f'camera {name} stills are numbered from 0 with none missing or repeated: {seqs[:6]}...')
+check(all(s['format'] == 'jpeg' and s['sizeMatchesJpeg'] for s in stills),
+      'every still is a JPEG whose stated size is the one in its frame header')
+check(left and all((s['width'], s['height']) == (320, 240) for s in left),
+      f'left stills are the published 320x240: {sorted({(s["width"], s["height"]) for s in left})}')
+check(rear and all((s['width'], s['height']) == (160, 120) for s in rear),
+      f'rear stills are resized to 160x120: {sorted({(s["width"], s["height"]) for s in rear})}')
+check(all(s['pose'] is not None and s['frameId'] == 'base_link' for s in stills),
+      'every still carries its pose and its frame id')
+check(all(s['properties'] == 0 for s in stills), 'no still carries a property')
+# Each still decodes on its own to width x height pixels.
+undecodable = []
+for still in stills:
+    decoded = subprocess.run(
+        ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', still['extracted'],
+         '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    want = still['width'] * still['height']
+    if decoded.returncode != 0 or len(decoded.stdout) != want:
+        undecodable.append((still['cameraId'], still['seq'], decoded.returncode,
+                            len(decoded.stdout), want, decoded.stderr.decode()[-200:]))
+check(not undecodable,
+      f'every still decodes with ffmpeg to width x height grey bytes ({len(stills)} stills): '
+      f'{undecodable[:3]}')
+
 # The clock rule. Under sim time a stamp starts near zero, and a session whose
 # record timestamps do that is accepted with a 200 and never appears -- so this is
 # the assertion that would catch ROS time reaching the wire.
-times = [r['time'] for r in frames + scans + clouds]
+times = [r['time'] for r in frames + scans + clouds] + [s['timeMs'] for s in stills]
 check(all(run_start * 1000 - 5000 <= t <= run_end * 1000 + 5000 for t in times),
       f'every record time is inside the run window ({min(times)} .. {max(times)})')
 
@@ -379,6 +429,8 @@ if gaze:
           f'the camera stream joins the gaze stream on {gaze_session}')
     check(gaze_session == lidars[0]['header']['sessionId'],
           f'the lidar stream joins the gaze stream on {gaze_session}')
+    check(all(b['header']['sessionId'] == gaze_session for b in still_batches),
+          f'the camera stills stream joins the gaze stream on {gaze_session}')
     # A robot has no eyes: a gaze record is a position and a rotation, and a gaze point would be
     # counted by the platform's gaze analytics as somewhere the robot looked.
     records = [r for path in gaze for r in json.load(open(path))['body'].get('data', [])]

@@ -194,6 +194,26 @@ TEST_F(ConfigureRefusals, AnFfmpegThatCannotEncodeWithTheCamerasSettingsRefusesC
   EXPECT_NE(refusal.find("Unrecognized option 'vsync'"), std::string::npos) << refusal;
 }
 
+// A camera's or a lidar's name is its id on the wire, and the platform refuses every object of an
+// id longer than 256 bytes, so configure refuses the name.
+TEST_F(ConfigureRefusals, ACameraOrLidarNameLongerThanThePlatformTakesIsRefused) {
+  const auto with_camera = [](const std::string& name) {
+    return Configure(*MakeNode(DryRun({{"cameras", std::vector<std::string>{name}},
+                                       {"camera." + name + ".topic", std::string("/image")}})));
+  };
+  const std::string refusal = with_camera(std::string(257, 'c'));
+  EXPECT_EQ(refusal.rfind("cameras contains a name of 257 bytes", 0), 0u) << refusal;
+  EXPECT_NE(refusal.find("at most 256 bytes"), std::string::npos) << refusal;
+  EXPECT_EQ(with_camera(std::string(256, 'c')), "");
+
+  const auto with_lidar = [](const std::string& name) {
+    return Configure(*MakeNode(DryRun({{"lidars", std::vector<std::string>{name}},
+                                       {"lidar." + name + ".topic", std::string("/scan")}})));
+  };
+  EXPECT_EQ(with_lidar(std::string(257, 'l')).rfind("lidars contains a name of 257 bytes", 0), 0u);
+  EXPECT_EQ(with_lidar(std::string(256, 'l')), "");
+}
+
 // A camera has no `jpeg_quality` or `format` field any more, and there are no flush keys: a 1.x
 // params file that carries one is refused naming the key and saying it was removed, rather than
 // configuring and applying nothing of it, or reading as a misspelling.
@@ -205,7 +225,7 @@ TEST_F(ConfigureRefusals, ARemovedKeyIsRefusedNamingItAsRemoved) {
     parameters.push_back(gone);
     const auto node = MakeNode(parameters);
     const std::string refusal = Configure(*node);
-    EXPECT_EQ(refusal.rfind(gone.get_name() + " was removed: a camera is encoded as H.264", 0), 0u)
+    EXPECT_EQ(refusal.rfind(gone.get_name() + " was removed: a camera is recorded as H.264 video", 0), 0u)
         << refusal;
     EXPECT_NE(refusal.find("preset and crf"), std::string::npos) << refusal;
     EXPECT_EQ(refusal.find("spelling"), std::string::npos) << refusal;
