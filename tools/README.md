@@ -85,7 +85,8 @@ session, and then asserts on what would actually have been transmitted:
   resolves them into a throwaway environment and the interpreter every other tool
   runs on stays clean. Everything that does not need the schemas (the planar
   point decoder, the color decoders, the inverse scan and cloud transforms, the
-  NAL unit splitter, the name-to-stream rule) is a plain function there, and
+  NAL unit splitter, the JPEG frame header reader, the name-to-stream rule) is a
+  plain function there, and
   `test_capnp_dump.py` covers that half unconditionally and skips the rest when
   `pycapnp` is absent. That is what keeps the standard-library-only CI job
   honest rather than merely green.
@@ -151,6 +152,7 @@ With a capture directory kept, the same bytes are readable by hand:
 uv run tools/capnp_dump.py /tmp/c3d_capture/*-camera.bin | head -40
 uv run tools/capnp_dump.py --extract-h264 /tmp/c3d_h264 /tmp/c3d_capture/*-camera.bin > /dev/null
 ffplay -f h264 "$(ls /tmp/c3d_h264/*.h264 | head -1)"     # one chunk, decoded on its own
+uv run tools/capnp_dump.py --extract-stills /tmp/c3d_stills /tmp/c3d_capture/*-cameraStills.bin | head -40
 python3 - <<'PY'
 import json, glob, collections
 c = collections.Counter()

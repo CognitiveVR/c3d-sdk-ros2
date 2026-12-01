@@ -3,9 +3,9 @@
 # requires-python = ">=3.10"
 # dependencies = ["pycapnp", "zstandard"]
 # ///
-"""Decode camera and lidar payload captures into one JSON document.
+"""Decode camera, camera stills and lidar payload captures into one JSON document.
 
-The two binary streams are packed Cap'n Proto bodies (docs/data-format.md), so a capture of
+The three binary streams are packed Cap'n Proto bodies (docs/data-format.md), so a capture of
 one is the only captured stream that `json.load` cannot read.
 This turns any number of them into a single document on stdout, `{"files": [...]}` with one
 entry per input, so a shell assertion reads the lot in one `json.load` rather than per file.
@@ -21,7 +21,8 @@ resolves them into a throwaway environment and the interpreter that runs every o
 clean.
 
 Everything that does not need the schemas -- the planar point decoder, the two colour decoders,
-the inverse scan and cloud transforms, the NAL unit splitter, the name-to-stream rule -- is a plain
+the inverse scan and cloud transforms, the NAL unit splitter, the JPEG frame header reader, the
+name-to-stream rule -- is a plain
 function here, and `import capnp` happens inside `load_schemas`. tools/test_capnp_dump.py covers
 that half unconditionally, which is what makes it worth running on a machine with no pycapnp.
 """
@@ -37,9 +38,10 @@ from pathlib import Path
 
 SCHEMA_DIR = Path(__file__).resolve().parent.parent / 'core' / 'capnp'
 
-# A capture's NAME is the only thing that says which schema decodes it: the two payload structs
-# open with the same eleven fields, ordinal for ordinal, so a body gives no discriminator to sniff.
-STREAM_SUFFIXES = (('-camera.bin', 'camera'), ('-lidar.bin', 'lidar'))
+# A capture's NAME is the only thing that says which schema decodes it: the payload structs open
+# with the same fields, ordinal for ordinal, so a body gives no discriminator to sniff.
+STREAM_SUFFIXES = (('-camera.bin', 'camera'), ('-lidar.bin', 'lidar'),
+                   ('-cameraStills.bin', 'cameraStills'))
 
 # The three enum-like PointCloud fields, and what each value costs per point. They are Text on
 # the wire and the gateway answers 400 to anything not spelled exactly like this.
@@ -84,8 +86,9 @@ def resolve_stream(name, override=None):
     stream = stream_for_filename(name)
     if stream is None:
         raise ValueError(
-            f'{name}: cannot tell whether this is a camera or a lidar capture. A capture is '
-            f'named "...-camera.bin" or "...-lidar.bin"; pass --stream to decode anything else.')
+            f'{name}: cannot tell whether this is a camera, a camera stills or a lidar capture. '
+            f'A capture is named "...-camera.bin", "...-cameraStills.bin" or "...-lidar.bin"; '
+            f'pass --stream to decode anything else.')
     return stream
 
 
@@ -347,8 +350,49 @@ def h264_filename(session_id, camera_id, seq):
     return '-'.join((safe_component(session_id), safe_component(camera_id), str(seq))) + '.h264'
 
 
+def still_filename(session_id, camera_id, seq):
+    """`<sessionId>-<cameraId>-<seq>.jpg`: one still's image, the JPEG file as it was sent."""
+    return '-'.join((safe_component(session_id), safe_component(camera_id), str(seq))) + '.jpg'
+
+
+def jpeg_frame_size(data):
+    """`(width, height)` from a JPEG's frame header, or None when `data` has none.
+
+    The platform's rule: FF D8 FF, then the marker segments walked by their lengths to the first
+    frame header (C0 to CF except C4, C8 and CC) before the image data or the end of the bytes.
+    """
+    if len(data) < 3 or data[0:3] != b'\xff\xd8\xff':
+        return None
+    at = 2
+    while at < len(data):
+        if data[at] != 0xFF:
+            return None
+        while at < len(data) and data[at] == 0xFF:
+            at += 1
+        if at >= len(data):
+            return None
+        marker = data[at]
+        at += 1
+        if 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            continue
+        if marker in (0xD9, 0xDA) or at + 2 > len(data):
+            return None
+        length = (data[at] << 8) | data[at + 1]
+        if length < 2 or at + length > len(data):
+            return None
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if length < 7:
+                return None
+            height = (data[at + 3] << 8) | data[at + 4]
+            width = (data[at + 5] << 8) | data[at + 6]
+            return (width, height) if width and height else None
+        at += length
+    return None
+
+
 def load_schemas(schema_dir):
-    """The camera and lidar schema modules. The only function here that needs pycapnp."""
+    """The camera, lidar and camera stills schema modules. The only function here that needs
+    pycapnp."""
     import capnp
     capnp.remove_import_hook()
     # `imports=` REPLACES pycapnp's default search path, so the schemas' own
@@ -360,11 +404,12 @@ def load_schemas(schema_dir):
     imports = [str(schema_dir), bundled]
     camera = capnp.load(str(schema_dir / 'camera_payload.capnp'), imports=imports)
     lidar = capnp.load(str(schema_dir / 'lidar_payload.capnp'), imports=imports)
-    return camera, lidar
+    stills = capnp.load(str(schema_dir / 'camera_still_payload.capnp'), imports=imports)
+    return camera, lidar, stills
 
 
 def header_json(payload):
-    """The seven session fields, which CameraPayload and LidarPayload share at the same ordinals."""
+    """The seven session fields, which every payload has at the same ordinals."""
     return {
         'userId': payload.userId,
         'sessionId': payload.sessionId,
@@ -435,6 +480,41 @@ def describe_camera(payload, extract_dir=None):
         path.write_bytes(data)
         entry['extracted'] = str(path)
     return entry
+
+
+def describe_stills(payload, extract_dir=None):
+    stills = []
+    for still in payload.stills:
+        image = bytes(still.image)
+        size = jpeg_frame_size(image)
+        record = {
+            'cameraId': payload.cameraId,
+            'timeMs': still.timeMs,
+            'seq': still.seq,
+            'format': str(still.format),
+            'width': still.width,
+            'height': still.height,
+            'imageBytes': len(image),
+            # What the platform checks: the stated size is the one in the JPEG's frame header.
+            'sizeMatchesJpeg': size == (still.width, still.height),
+            # Unset when the sender had none; never a pose it did not measure.
+            'pose': pose_json(still.pose) if still._has('pose') else None,
+            'hfovDegrees': still.hfovDegrees,
+            'vfovDegrees': still.vfovDegrees,
+            'frameId': still.frameId if still._has('frameId') else None,
+            'properties': len(still.properties),
+        }
+        if extract_dir is not None:
+            path = Path(extract_dir) / still_filename(payload.sessionId, payload.cameraId,
+                                                      still.seq)
+            path.write_bytes(image)
+            record['extracted'] = str(path)
+        stills.append(record)
+    return {
+        'header': header_json(payload),
+        'cameraId': payload.cameraId,
+        'stills': stills,
+    }
 
 
 def describe_lidar(payload, scan_ranges=False):
@@ -540,14 +620,19 @@ def cloud_block_json(block):
     }
 
 
-def decode_file(path, stream, schemas, extract_dir=None, scan_ranges=False):
-    camera, lidar = schemas
+def decode_file(path, stream, schemas, extract_dir=None, scan_ranges=False,
+                extract_stills_dir=None):
+    camera, lidar, stills = schemas
     raw = Path(path).read_bytes()
     entry = {'file': str(path), 'stream': stream, 'bytes': len(raw)}
     if stream == 'camera':
         payload = camera.CameraPayload.from_bytes_packed(
             raw, traversal_limit_in_words=TRAVERSAL_LIMIT_WORDS)
         entry.update(describe_camera(payload, extract_dir))
+    elif stream == 'cameraStills':
+        payload = stills.CameraStillPayload.from_bytes_packed(
+            raw, traversal_limit_in_words=TRAVERSAL_LIMIT_WORDS)
+        entry.update(describe_stills(payload, extract_stills_dir))
     else:
         payload = lidar.LidarPayload.from_bytes_packed(
             raw, traversal_limit_in_words=TRAVERSAL_LIMIT_WORDS)
@@ -557,13 +642,16 @@ def decode_file(path, stream, schemas, extract_dir=None, scan_ranges=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description='Decode camera and lidar payload captures into one JSON document.')
-    parser.add_argument('--stream', choices=('camera', 'lidar'),
+        description='Decode camera, camera stills and lidar payload captures into one JSON '
+                    'document.')
+    parser.add_argument('--stream', choices=('camera', 'lidar', 'cameraStills'),
                         help='decode every file as this stream instead of reading its name')
     parser.add_argument('--schema-dir', default=str(SCHEMA_DIR),
                         help='where the vendored .capnp schemas live (default: %(default)s)')
     parser.add_argument('--extract-h264', metavar='DIR',
                         help='also write every camera chunk\'s stream to DIR as a .h264')
+    parser.add_argument('--extract-stills', metavar='DIR',
+                        help='also write every camera still\'s image to DIR as a .jpg')
     parser.add_argument('--scan-ranges', action='store_true',
                         help='include each scan\'s decoded ranges and intensities')
     parser.add_argument('--indent', type=int, default=2, help='json indent (default: %(default)s)')
@@ -579,8 +667,11 @@ def main(argv=None):
 
     if args.extract_h264:
         os.makedirs(args.extract_h264, exist_ok=True)
+    if args.extract_stills:
+        os.makedirs(args.extract_stills, exist_ok=True)
     schemas = load_schemas(args.schema_dir)
-    decoded = [decode_file(name, stream, schemas, args.extract_h264, args.scan_ranges)
+    decoded = [decode_file(name, stream, schemas, args.extract_h264, args.scan_ranges,
+                           args.extract_stills)
                for name, stream in zip(args.files, streams)]
     json.dump({'files': decoded}, sys.stdout, indent=args.indent)
     sys.stdout.write('\n')

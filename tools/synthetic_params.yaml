@@ -42,12 +42,13 @@
           durability: "transient_local"
           depth: 1
 
-    # The two binary streams. Two cameras and two lidars, which is the shape the
-    # capture tier asserts on: a raw stream that is resized before it is encoded
-    # and a JPEG stream that is decoded first, a LaserScan stored as range codes,
-    # and a point cloud that goes through the voxel pass and zstd. Neither camera
-    # sets `preset` or `crf`, so the defaults are what the tier exercises.
-    cameras: ["front", "zoom"]
+    # The binary streams. Two video cameras, two stills cameras and two lidars, which
+    # is the shape the capture tier asserts on: a raw stream that is resized before
+    # it is encoded and a JPEG stream that is decoded first, the same two streams
+    # again as stills, a LaserScan stored as range codes, and a point cloud that goes
+    # through the voxel pass and zstd. Neither video camera sets `preset` or `crf`,
+    # so the defaults are what the tier exercises.
+    cameras: ["front", "zoom", "left", "rear"]
     camera:
       front:
         topic: "/fake/camera/image_raw"
@@ -65,6 +66,18 @@
       zoom:
         topic: "/fake/camera/image_raw/compressed"
         rate_hz: 2.0
+      # The JPEG stream as stills: each is narrower than max_width_px, so it is sent as
+      # published, byte for byte.
+      left:
+        topic: "/fake/camera/image_raw/compressed"
+        mode: "stills"
+        still_rate_hz: 1.0
+      # The raw stream as stills: resized like "front", then encoded as JPEG.
+      rear:
+        topic: "/fake/camera/image_raw"
+        mode: "stills"
+        still_rate_hz: 1.0
+        max_width_px: 160
     lidars: ["scan", "depth"]
     lidar:
       scan:

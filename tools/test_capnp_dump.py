@@ -17,6 +17,7 @@ import io
 import json
 import math
 import pathlib
+import struct
 import sys
 import tempfile
 import unittest
@@ -277,10 +278,50 @@ class CloudDecode(unittest.TestCase):
         self.assertEqual(len(points), 1)
 
 
+def jpeg_of_size(width, height, sof=0xC0, padding=4):
+    """SOI, an APP0 segment, a frame header naming the size, EOI. Not a decodable picture."""
+    app = bytes([0xFF, 0xE0]) + struct.pack('>H', padding + 2) + b'x' * padding
+    frame = bytes([0xFF, sof]) + struct.pack('>HBHH', 11, 8, height, width) + b'\x01\x01\x11\x00'
+    return b'\xff\xd8' + app + frame + b'\xff\xd9'
+
+
+class JpegFrameSize(unittest.TestCase):
+    def test_the_size_in_the_frame_header(self):
+        self.assertEqual(dump.jpeg_frame_size(jpeg_of_size(640, 360)), (640, 360))
+        self.assertEqual(dump.jpeg_frame_size(jpeg_of_size(1920, 1080, sof=0xC2)), (1920, 1080))
+        # Marker-looking bytes inside a segment are data: segments are walked by length.
+        padded = bytearray(jpeg_of_size(8, 6, padding=64))
+        padded[10:12] = b'\xff\xc0'
+        self.assertEqual(dump.jpeg_frame_size(bytes(padded)), (8, 6))
+
+    def test_the_platforms_own_test_jpeg(self):
+        path = MODULE_PATH.parent.parent / 'core' / 'test' / 'fixtures' / 'camera_stills' / 'still.jpg'
+        self.assertEqual(dump.jpeg_frame_size(path.read_bytes()), (8, 6))
+
+    def test_none_for_what_has_no_frame_header(self):
+        whole = jpeg_of_size(8, 6)
+        for name, data in (('empty', b''),
+                           ('a png', b'\x89PNG\r\n\x1a\n'),
+                           ('image data first', b'\xff\xd8\xff\xda\x00\x02'),
+                           ('cut in the frame header', whole[:-6]),
+                           ('a huffman table marker', jpeg_of_size(8, 6, sof=0xC4)),
+                           ('a width of 0', jpeg_of_size(0, 6)),
+                           ('a height of 0', jpeg_of_size(8, 0))):
+            with self.subTest(name):
+                self.assertIsNone(dump.jpeg_frame_size(data))
+
+    def test_a_stills_filename_cannot_steer_a_path(self):
+        self.assertEqual(dump.still_filename('1757000000_robot7', 'left', 12),
+                         '1757000000_robot7-left-12.jpg')
+        self.assertNotIn('/', dump.still_filename('../../etc', 'a/b', 0))
+
+
 class StreamFromFilename(unittest.TestCase):
-    def test_the_two_capture_suffixes(self):
+    def test_the_capture_suffixes(self):
         self.assertEqual(dump.stream_for_filename('000001-camera.bin'), 'camera')
         self.assertEqual(dump.stream_for_filename('000042-lidar.bin'), 'lidar')
+        self.assertEqual(dump.stream_for_filename('000043-cameraStills.bin'), 'cameraStills')
+        self.assertEqual(dump.resolve_stream('000043-cameraStills.bin'), 'cameraStills')
         self.assertEqual(dump.resolve_stream('000001-camera.bin'), 'camera')
         self.assertEqual(dump.resolve_stream('000042-lidar.bin'), 'lidar')
 
@@ -523,7 +564,7 @@ class RoundTripThroughTheSchemas(unittest.TestCase):
 
     def setUp(self):
         self.directory = pathlib.Path(tempfile.mkdtemp())
-        self.camera, self.lidar = dump.load_schemas(dump.SCHEMA_DIR)
+        self.camera, self.lidar, self.stills = dump.load_schemas(dump.SCHEMA_DIR)
 
     def write_header(self, payload):
         for field, value in self.HEADER.items():
@@ -809,6 +850,55 @@ class RoundTripThroughTheSchemas(unittest.TestCase):
         # The chunk's `data` exactly: a raw Annex-B stream that `ffmpeg -f h264` reads as it is.
         self.assertEqual(written.read_bytes(), ACCESS_UNIT_IDR + ACCESS_UNIT_P)
         self.assertEqual([path.name for path in target.iterdir()], [written.name])
+
+    FIXTURES = MODULE_PATH.parent.parent / 'core' / 'test' / 'fixtures' / 'camera_stills'
+
+    def test_the_platforms_stills_fixture_decodes_with_every_field(self):
+        capture = self.directory / '000009-cameraStills.bin'
+        capture.write_bytes((self.FIXTURES / 'valid-full.bin').read_bytes())
+        entry = self.run_cli([str(capture)])['files'][0]
+        self.assertEqual(entry['stream'], 'cameraStills')
+        self.assertEqual(entry['header']['formatVersion'], '1.0')
+        self.assertEqual(entry['cameraId'], 'main')
+        first, second = entry['stills']
+        self.assertEqual((first['seq'], second['seq']), (41, 42))
+        self.assertEqual(first['timeMs'], 1700000061250)
+        self.assertEqual(first['format'], 'jpeg')
+        self.assertEqual((first['width'], first['height']), (8, 6))
+        self.assertTrue(first['sizeMatchesJpeg'])
+        self.assertEqual(first['imageBytes'], (self.FIXTURES / 'still.jpg').stat().st_size)
+        self.assertAlmostEqual(first['pose'][4], 0.38268343, places=6)
+        self.assertEqual(first['frameId'], 'world')
+        self.assertEqual(first['hfovDegrees'], 64.5)
+        self.assertEqual(first['properties'], 4)
+        # A still sent without a pose or a frame id says so, not an identity pose and "".
+        self.assertIsNone(second['pose'])
+        self.assertIsNone(second['frameId'])
+
+    def test_a_still_whose_stated_size_is_not_its_jpegs_is_flagged(self):
+        payload = self.stills.CameraStillPayload.new_message()
+        self.write_header(payload)
+        payload.cameraId = 'left'
+        stills = payload.init('stills', 1)
+        stills[0].timeMs = 1757000001000
+        stills[0].format = 'jpeg'
+        stills[0].width = 6
+        stills[0].height = 8
+        stills[0].image = (self.FIXTURES / 'still.jpg').read_bytes()
+        entry = self.run_cli([str(self.write_capture(payload, '000001-cameraStills.bin'))])
+        self.assertFalse(entry['files'][0]['stills'][0]['sizeMatchesJpeg'])
+
+    def test_extract_stills_writes_each_image_as_a_jpeg(self):
+        capture = self.directory / '000009-cameraStills.bin'
+        capture.write_bytes((self.FIXTURES / 'valid-full.bin').read_bytes())
+        target = self.directory / 'stills'
+        entry = self.run_cli(['--extract-stills', str(target), str(capture)])['files'][0]
+        written = sorted(path.name for path in target.iterdir())
+        self.assertEqual(written, ['1700000000_navigator-7f3a-main-41.jpg',
+                                   '1700000000_navigator-7f3a-main-42.jpg'])
+        self.assertEqual(entry['stills'][0]['extracted'], str(target / written[0]))
+        self.assertEqual((target / written[0]).read_bytes(),
+                         (self.FIXTURES / 'still.jpg').read_bytes())
 
 
 if __name__ == '__main__':
