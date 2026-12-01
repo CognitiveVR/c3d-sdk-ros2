@@ -49,7 +49,7 @@ constexpr std::uint64_t kStillBatchMaxBytes = 8ull * 1024 * 1024;
 constexpr double kStillBatchSeconds = 3.0;
 // The most a still's per-camera number can be: the platform stores it as a signed 32-bit integer.
 constexpr std::uint32_t kMaxStillSeq = 2147483647u;
-// The longest camera id, lidar id or frame id the platform takes, in bytes.
+// The longest camera id, lidar id or still's frame id the platform takes, in bytes.
 constexpr std::size_t kMaxSensorIdBytes = 256;
 
 // The length Cap'n Proto's packed encoding gives `data` laid out from a word boundary, as a

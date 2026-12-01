@@ -376,7 +376,9 @@ class CameraCapture {
   // One per warning: a warning that shared another's flag would be silenced by it.
   bool frame_id_warned_ = false;
   bool refusal_warned_ = false;
-  bool still_refusal_warned_ = false;
+  bool still_unencodable_warned_ = false;
+  bool still_too_large_warned_ = false;
+  bool still_not_taken_warned_ = false;
   bool unstamped_warned_ = false;
   bool start_warned_ = false;
   bool chunk_warned_ = false;

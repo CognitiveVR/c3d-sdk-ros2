@@ -134,9 +134,9 @@ bool UsableSensorName(const std::string& name) {
 // whose id is longer than c3d::kMaxSensorIdBytes. Empty when `name` fits.
 std::string WireIdTooLong(const std::string& list, const std::string& name) {
   if (name.size() <= c3d::kMaxSensorIdBytes) return "";
-  return list + " contains a name of " + std::to_string(name.size()) + " bytes, '" +
-         name.substr(0, 24) + "...': a name is the id on the wire, and the platform takes one of "
-         "at most " + std::to_string(c3d::kMaxSensorIdBytes) + " bytes";
+  return list + " contains a name of " + std::to_string(name.size()) +
+         " bytes: a name is the id on the wire, and the platform takes one of at most " +
+         std::to_string(c3d::kMaxSensorIdBytes) + " bytes";
 }
 
 constexpr const char* kTopicConfigBlock = "topic_config";

@@ -1554,16 +1554,19 @@ TEST_F(MediaTest, AStillTooLargeOrUnencodableIsRefusedAndSaidForWhatItIs) {
                                      &as_published, &why));
   EXPECT_NE(why.find("at most 12451840 bytes"), std::string::npos) << why;
 
-  // Wider than a JPEG can be: the encoder refuses it, and the warning says so.
-  auto wide = OnFakes(config);
-  warnings_.clear();
-  EXPECT_FALSE(wide->Handle("sensor_msgs/msg/Image", Serialize(MakeImage(65520, 2, "rgb8")),
-                            environment_, *runner_));
-  EXPECT_EQ(wide->stats().refused, 1u);
-  ASSERT_EQ(warnings_.size(), 1u);
-  EXPECT_NE(warnings_[0].find("could not be encoded as a JPEG"), std::string::npos)
-      << warnings_[0];
-  EXPECT_EQ(warnings_[0].find("12451840"), std::string::npos) << warnings_[0];
+  // Wider than a JPEG can be: the encoder refuses it, and the warning says so. It is a warning
+  // of its own, so the size warning already given does not silence it, and each is given once.
+  const auto wide = Serialize(MakeImage(65520, 2, "rgb8"));
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image", wide, environment_, *runner_));
+  EXPECT_EQ(capture->stats().refused, 3u);
+  ASSERT_EQ(warnings_.size(), 3u);
+  EXPECT_NE(warnings_[2].find("could not be encoded as a JPEG"), std::string::npos)
+      << warnings_[2];
+  EXPECT_EQ(warnings_[2].find("12451840"), std::string::npos) << warnings_[2];
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image", wide, environment_, *runner_));
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image", huge, environment_, *runner_));
+  EXPECT_EQ(capture->stats().refused, 5u);
+  EXPECT_EQ(warnings_.size(), 3u);
 }
 
 // What doctor reports for a stills camera is what the run would send.
