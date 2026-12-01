@@ -126,7 +126,7 @@ has the details.
 
 ## Status
 
-Version 1.x follows semantic versioning: a breaking change comes only in a major release, and the
+The SDK follows semantic versioning: a breaking change comes only in a major release, and the
 [Changelog](CHANGELOG.md) says how to migrate. Anything the documentation marks as provisional may
 also change in a minor release, with a migration note in the Changelog.
 

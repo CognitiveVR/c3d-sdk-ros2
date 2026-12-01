@@ -21,11 +21,11 @@ with you.
 
 ## Supported versions
 
-Fixes are released for the latest 1.x minor version only; upgrade to it to receive them.
+Fixes are released for the latest minor version only; upgrade to it to receive them.
 
 | version | receives fixes |
 | -- | -- |
-| latest 1.x minor | yes |
+| latest minor | yes |
 | older versions | no |
 
 ## How the SDK handles credentials and data
