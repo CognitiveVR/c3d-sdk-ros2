@@ -8,6 +8,12 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-01
+
+The platform now stores camera frames, laser scans and point clouds in the formats of this release
+only. From SDK 1.x it refuses all three with a 400, and the node discards them: upgrade every
+robot that records a camera or a lidar.
+
 ### Added
 
 - A camera can be recorded as still images: `camera.<name>.mode: stills` sends JPEG stills, each
@@ -76,8 +82,8 @@ marks as provisional may change in a minor release, and its entry here says how 
   file that sets one, naming the key. Migrate: delete them.
 - **BREAKING:** The camera and lidar payloads carry `formatVersion` `"2.0"`, under the schemas
   `CameraPayload` with `FrameMeta`, and `LidarPayload` with `ScanBlock` and `CloudBlock`. Migrate:
-  deploy a gateway that reads them before this release; one that does not cannot read the
-  camera and lidar streams.
+  nothing on the robot. The Cognitive3D platform reads them; a gateway of your own, set with
+  `gateway`, has to read them too.
 - The `cognitive3d-ros` deb recommends `ffmpeg`, the camera encoder, and does not depend on it:
   a robot with a camera installs it with the SDK, as [Install](docs/install.md) shows.
 - A camera on a `CompressedImage` topic is decoded and encoded again as H.264. Its JPEG is no
@@ -153,5 +159,6 @@ Cognitive3D dashboard. Start with the [Quickstart](docs/quickstart.md).
 - The verifiers are diagnostics on an unversioned API, and the installed C++ headers are not a
   supported API: either can change in any release.
 
+[2.0.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v2.0.0
 [1.1.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v1.1.0
 [1.0.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v1.0.0

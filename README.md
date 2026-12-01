@@ -111,7 +111,7 @@ own repository's `.claude/skills/`, which shares it with your team, or into `~/.
 yourself:
 
 ```bash
-git clone --depth 1 --branch v1.1.0 https://github.com/CognitiveVR/c3d-sdk-ros2.git /tmp/c3d-sdk-ros2
+git clone --depth 1 --branch v2.0.0 https://github.com/CognitiveVR/c3d-sdk-ros2.git /tmp/c3d-sdk-ros2
 mkdir -p .claude/skills
 cp -r /tmp/c3d-sdk-ros2/.claude/skills/integrate-cognitive3d-ros2 .claude/skills/
 ```
@@ -126,7 +126,7 @@ has the details.
 
 ## Status
 
-Version 1.x follows semantic versioning: a breaking change comes only in a major release, and the
+The SDK follows semantic versioning: a breaking change comes only in a major release, and the
 [Changelog](CHANGELOG.md) says how to migrate. Anything the documentation marks as provisional may
 also change in a minor release, with a migration note in the Changelog.
 
