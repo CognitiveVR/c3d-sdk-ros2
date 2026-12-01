@@ -74,9 +74,12 @@ Ingest DefaultIngestForType(const std::string& type, double* rate_hz_out) {
     ingest = Ingest::kRefuse;
   } else if (type == "nav_msgs/msg/Odometry" || type == "sensor_msgs/msg/JointState" ||
              type == "sensor_msgs/msg/Imu" || type == "std_msgs/msg/Float32" ||
-             type == "std_msgs/msg/Int32MultiArray") {
-    // The robot's motion and its plain sensors, at the pose timeline's default
-    // rate. A `topic_config` rate sets another per topic.
+             type == "std_msgs/msg/Int32MultiArray" || type == "geometry_msgs/msg/Twist" ||
+             type == "geometry_msgs/msg/TwistStamped") {
+    // The robot's motion, the commands it is given and its plain sensors, at the
+    // pose timeline's default rate: a command recorded slower than the odometry
+    // it is compared with cannot be laid against it. A `topic_config` rate sets
+    // another per topic.
     ingest = Ingest::kDownsample;
     rate = 30.0;
   } else if (type == "sensor_msgs/msg/BatteryState") {

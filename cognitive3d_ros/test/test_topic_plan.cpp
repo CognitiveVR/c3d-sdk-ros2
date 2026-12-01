@@ -185,8 +185,8 @@ TEST(TopicPlan, ParseIngestRejectsGarbage) {
   EXPECT_FALSE(ParseIngest("everything_please", &out));
 }
 
-// The rates the documentation states for each message type. The robot's motion and its plain
-// sensors record at the pose timeline's 30 Hz; batteries and laser scan summaries at 1 Hz, as does
+// The rates the documentation states for each message type. The robot's motion, its velocity
+// commands and its plain sensors record at the pose timeline's 30 Hz; batteries and laser scan summaries at 1 Hz, as does
 // every other type, tf among them.
 TEST(TopicPlan, TypeDefaultRates) {
   const auto rate_of = [](const std::string& type) {
@@ -196,12 +196,13 @@ TEST(TopicPlan, TypeDefaultRates) {
   };
   for (const char* type : {"nav_msgs/msg/Odometry", "sensor_msgs/msg/JointState",
                            "sensor_msgs/msg/Imu", "std_msgs/msg/Float32",
-                           "std_msgs/msg/Int32MultiArray"}) {
+                           "std_msgs/msg/Int32MultiArray", "geometry_msgs/msg/Twist",
+                           "geometry_msgs/msg/TwistStamped"}) {
     EXPECT_DOUBLE_EQ(rate_of(type), 30.0) << type;
   }
   for (const char* type : {"sensor_msgs/msg/BatteryState", "sensor_msgs/msg/LaserScan",
                            "nav2_msgs/msg/BehaviorTreeLog", "tf2_msgs/msg/TFMessage",
-                           "geometry_msgs/msg/Twist"}) {
+                           "geometry_msgs/msg/PoseStamped"}) {
     EXPECT_DOUBLE_EQ(rate_of(type), 1.0) << type;
   }
 }
