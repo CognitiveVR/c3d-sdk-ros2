@@ -64,7 +64,7 @@ under it says what to do. This abridged run found nothing fatal:
 ```text
 cognitive3d_ros 2.0.0 doctor (ROS 2 jazzy, rmw_fastrtps_cpp)
 
-  [ok  ] build                        cognitive3d_ros's node, the one the launch file runs while cognitive3d_ros_nav2 is not installed; translating 9 message type(s): action_msgs/msg/GoalStatusArray, ...
+  [ok  ] build                        cognitive3d_ros's node, the one the launch file runs while cognitive3d_ros_nav2 is not installed; translating 11 message type(s): action_msgs/msg/GoalStatusArray, ...
   [ok  ] configuration                accepted; scene <your-scene-uuid> version <your-scene-version>, device <your-device-id>
   [ok  ] application key              set (ending ...9y8z)
   [ok  ] wall clock                   set

@@ -97,13 +97,14 @@ simulated second under `sim_time_on_wire`). Left out, it is the message type's d
 
 | message type | default |
 | -- | -- |
-| `nav_msgs/msg/Odometry`, `sensor_msgs/msg/JointState`, `sensor_msgs/msg/Imu`, `std_msgs/msg/Float32`, `std_msgs/msg/Int32MultiArray` | 30 Hz |
+| `nav_msgs/msg/Odometry`, `sensor_msgs/msg/JointState`, `sensor_msgs/msg/Imu`, `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped`, `std_msgs/msg/Float32`, `std_msgs/msg/Int32MultiArray` | 30 Hz |
 | `sensor_msgs/msg/LaserScan`, `sensor_msgs/msg/BatteryState` | 1 Hz |
 | `nav2_msgs/msg/BehaviorTreeLog` | 1 Hz, the window its transition rate is averaged over |
 
-Each battery topic is held to its own rate. A status or health change on a message the limit
-drops is recorded from the next message it passes, if it still holds. Diagnostics and action status
-topics have no rate limit: every message is read for the changes it carries.
+Each battery topic and each velocity command topic is held to its own rate. A status or health
+change on a message the limit drops is recorded from the next message it passes, if it still holds.
+Diagnostics and action status topics have no rate limit: every message is read for the changes it
+carries.
 
 A sensor series also skips a value that has moved by 0.001 or less since its previous sample,
 unless 2 seconds have passed, so a steady series carries one sample every 2 seconds.
@@ -189,6 +190,7 @@ A topic of any other type is subscribed and counted, its line in the periodic re
 | `sensor_msgs/msg/Imu` | `imu.roll_degrees`, `imu.pitch_degrees`, `imu.yaw_rate_degrees_per_second`, `imu.acceleration_meters_per_second_squared` (the magnitude, gravity included). An estimate whose covariance marks it absent (REP-145) is skipped, not recorded as zero. The IMU never feeds the pose timeline. |
 | `sensor_msgs/msg/JointState` | `joints.count`, `joints.effort_rms`, `joints.effort_max`, `joints.velocity_max` |
 | `sensor_msgs/msg/LaserScan` | `scan.range_min_meters` and `scan.range_mean_meters` over valid returns, and `scan.valid_fraction`. The ranges themselves are recorded only by a lidar stream. |
+| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_mps`, the commanded speed in the plane (meters per second, never negative), and `cmd.angular_rps`, the commanded yaw rate (radians per second, signed); see [Velocity commands](#velocity-commands) |
 | `sensor_msgs/msg/BatteryState` | `battery.percent` (0 to 100), `battery.voltage`, `battery.current`, `battery.temperature`, and the events `robot.power.status_changed` and `robot.power.health_changed` |
 | `diagnostic_msgs/msg/DiagnosticArray` | the events `robot.diagnostic.degraded` and `robot.diagnostic.recovered` when a status changes level, and `robot.diagnostic.degraded` for a status first seen unhealthy |
 | `std_msgs/msg/Float32` | one series; see [Series names](#series-names) |
@@ -201,6 +203,26 @@ keeps `battery.*`, and each further one records `battery.<topic>.*`, its slashes
 `battery.robot1.aux_battery.percent`. Which topic keeps the bare name is decided by arrival order
 in each session, so on a robot with two batteries the bare series can belong to a different battery
 from one session to the next.
+
+### Velocity commands
+
+A velocity command topic is recorded only when it is in `topics`: no command topic is taken by its
+type. `cmd.linear_mps` and `cmd.angular_rps` are what the robot was told to do, in the units and
+with the signs of `odom.speed` and `odom.yaw_rate`, which are what it did. A `Twist` and a
+`TwistStamped`, which Nav2 publishes with `enable_stamped_cmd_vel`, record the same series; a
+`TwistStamped`'s own stamp is not read.
+
+Allowlist the topic the base obeys, the last one in the chain, when you want one command to compare
+with the odometry. A second command topic records under its own name. The first command topic a
+session receives keeps `cmd.*`, and each further one records `cmd.<topic>.*`, its slashes turned
+into dots: `cmd.cmd_vel_nav.linear_mps`. Which topic keeps the bare name is decided by arrival
+order in each session, so with two command topics allowlisted the bare series can belong to a
+different one from one session to the next.
+
+A command topic is silent while nothing commands the robot, and the node records no zero for a
+topic that has stopped. A steady command on a live topic is stored every 2 seconds, as any series
+is, so a command series with no sample for longer than that is a topic that stopped publishing,
+not a command that held. Read a gap as no command.
 
 ### One topic per type for odometry, IMU, joint states and scans
 
