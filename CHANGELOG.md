@@ -82,8 +82,8 @@ robot that records a camera or a lidar.
   file that sets one, naming the key. Migrate: delete them.
 - **BREAKING:** The camera and lidar payloads carry `formatVersion` `"2.0"`, under the schemas
   `CameraPayload` with `FrameMeta`, and `LidarPayload` with `ScanBlock` and `CloudBlock`. Migrate:
-  deploy a gateway that reads them before this release; one that does not cannot read the
-  camera and lidar streams.
+  nothing on the robot. The Cognitive3D platform reads them; a gateway of your own, set with
+  `gateway`, has to read them too.
 - The `cognitive3d-ros` deb recommends `ffmpeg`, the camera encoder, and does not depend on it:
   a robot with a camera installs it with the SDK, as [Install](docs/install.md) shows.
 - A camera on a `CompressedImage` topic is decoded and encoded again as H.264. Its JPEG is no

@@ -21,8 +21,9 @@ anything, and verify the result against the platform rather than against what wa
 - Never read, print, store or commit a credential. Ask the human to export the keys, and refer to
   them by variable name only: `C3D_APPLICATION_API_KEY`, `C3D_ORG_API_KEY`. A key never goes in a
   params file, a launch file or a report.
-- Check the installed version first, with `ros2 pkg xml -t version cognitive3d_ros`. If it is not
-  1.0.x, tell the human, and follow the docs at that version's tag instead of these links.
+- Check the installed version first, with `ros2 pkg xml -t version cognitive3d_ros`.
+  If it is not 2.0.x, tell the human, and follow the docs at that version's tag instead of these
+  links.
 - Do not move the robot yourself. Ask the human to drive it, or get their explicit go-ahead.
 - Report every `doctor` FAIL and note to the human verbatim, never as a summary.
 - Add the node to the robot's own application launch, not to a vendor bringup the human may later
