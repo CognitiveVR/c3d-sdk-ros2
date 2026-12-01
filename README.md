@@ -77,7 +77,7 @@ misplaced or filed under another project. `doctor` finds most of them before you
 | Batteries and diagnostics | every `BatteryState` and `DiagnosticArray` topic, found by type |
 | Objectives | action servers' goal outcomes, Nav2's and the iRobot Create 3's by default |
 | Events | diagnostics and battery changes, localization jumps, Nav2 recoveries, and your own, published on `~/events` |
-| Camera video and lidar scans | camera frames as H.264 chunks encoded by the host's `ffmpeg`, laser scans as compressed blocks and point clouds as delta coded objects, all posed in the scene, from topics you name; off by default |
+| Camera video, stills and lidar scans | camera frames as H.264 chunks encoded by the host's `ffmpeg`, or as JPEG stills at a low rate, laser scans as compressed blocks and point clouds as delta coded objects, all posed in the scene, from topics you name; off by default |
 | The SDK's own health | spool, upload and pose counters, in every session |
 
 ## Documentation

@@ -6,13 +6,16 @@ seconds or as a `PointCloud2` that is downsampled, delta coded and packed into o
 and every scan carries the pose of its sensor in the scene, so Session Replay can show what the
 robot saw from where it saw it. Both streams are off by default.
 
+A camera can be recorded as still images instead of video: JPEG stills at a low rate, which the
+platform stores apart from video. See [Record a camera as stills](#record-a-camera-as-stills).
+
 [Data format](data-format.md#camera-chunks) describes what is stored.
 
 ## Record a camera
 
 Name each camera in `cameras` and give it a topic. The name is a label you choose: it is the camera
 id on every stored chunk and keys the camera's counters, so a robot whose topic is renamed keeps
-its history joined. It must not be empty or contain `.` or `/`.
+its history joined. It must not be empty, contain `.` or `/`, or be longer than 256 bytes.
 
 ```yaml
 /**:
@@ -41,6 +44,52 @@ topic's type is read from the ROS graph, and must be `sensor_msgs/msg/Image` or
 The encoder needs even dimensions, so a frame with an odd width or height loses its last column or
 row. The stored width and height are the frame's own, after any scaling and cropping.
 
+### Record a camera as stills
+
+Set `mode: "stills"` on a camera to record it as JPEG still images instead of video. Each
+message the camera's rate lets through becomes one still, sent with the camera's pose, its field
+of view and its tf frame.
+
+```yaml
+/**:
+  ros__parameters:
+    cameras: ["front", "left"]
+    camera:
+      front:
+        topic: "/front/image_raw"          # video, as above
+      left:
+        topic: "/left/image_raw/compressed"
+        mode: "stills"
+        still_rate_hz: 1.0        # stills per second, at most 10
+        still_jpeg_quality: 80    # 1 to 100, for a still the node encodes
+        max_width_px: 640         # wider pictures are scaled down; 0 never resizes
+```
+
+- **A `CompressedImage` that is already a JPEG** no wider than `max_width_px` is sent as the
+  camera published it, byte for byte. Nothing is decoded, so it costs almost no CPU, and any
+  metadata in the file, EXIF included, is stored with it. Strip what must not be uploaded at the
+  source.
+- **Anything else**, a wider JPEG, a `CompressedImage` in another format or an `Image`, is
+  converted and scaled as a video frame is, then encoded as JPEG at `still_jpeg_quality`. So is
+  a JPEG its driver padded with more than about a megabyte of zeros, which the platform does not
+  take as published. The depth encodings are refused, as for video.
+
+A stills camera uses `still_rate_hz` in place of `rate_hz`, and none of `preset`, `crf`,
+`max_bitrate_kbps` or `replay_max_mb`. Configure still checks every camera setting in either mode,
+so a value left over from the other mode has to be a valid one. A stills camera runs no encoder,
+so a robot whose cameras all record stills needs no `ffmpeg`.
+
+The platform stores each still as a record of its own, where a video chunk holds every frame of 3
+seconds. That is why the rate is capped at 10 stills per second and defaults to 1: use stills for
+a view you want to look at now and then, and video for one you want to play back. The platform
+takes a still of at most 12,451,840 bytes. A published JPEG larger than that is encoded again at
+`still_jpeg_quality`, and a still that is larger once encoded is dropped and counted in the
+camera's `refused` series; `doctor` fails such a camera.
+
+Stills are numbered per camera from 0 each session and sent in batches: a batch closes 3 seconds
+after its first still, at 100 stills, or before it would pass 8 MiB. A still's number is never
+used twice in a session, and a batch sent twice replaces itself.
+
 ### How a camera is encoded
 
 Frames are encoded as H.264 by the host's `ffmpeg`, which the node runs as a child process, using
@@ -59,9 +108,9 @@ quiet gap. A camera whose 3-second chunk the node estimates at more than
 estimate fits, chosen when its encoder starts from the size of the frame it starts on and logged
 once. The estimate is `doctor`'s, from the frame size, `crf` and `rate_hz`, capped by
 `max_bitrate_kbps` when that is set; `preset` is not in it. A camera at which not even a 1-second
-chunk fits is refused: with `max_width_px` set, configure refuses it, sizing the frame as a 16:9
-one that wide; with `max_width_px: 0`, the node refuses it at its first frame, logs it once and
-counts its frames in `refused`. Either way the message names `max_width_px`, `crf` and
+chunk fits is refused at its first frame: the node logs it once and counts its frames in
+`refused`. Configure cannot refuse it sooner, because `max_width_px` is a ceiling and a narrower
+camera is never scaled up to it. The message names `max_width_px`, `crf` and
 `max_bitrate_kbps`, the parameters that make the chunks smaller. Under `sim_time_on_wire`, 3 seconds of real time is 3 x the
 real-time factor seconds on the wire. `rate_hz` caps the frames fed to the encoder, as it caps
 every sensor's records: it does not set a chunk's length, so a camera that delivers 15 frames a
@@ -84,8 +133,8 @@ a larger one is dropped and counted in `c3d.camera_access_units_dropped`.
 
 Where 28 frames of the camera's size, as yuv420p, do not fit in `replay_max_mb`, a restart could
 lose the frames that memory cannot keep, so the encoder caps its bitrate by default at 6 MiB over
-the chunk's length, 16,777 kilobits per second for a 3-second chunk, with a buffer of one second
-of that rate, so a chunk reaches about 8 MiB at most. At the default 192 MiB that is
+the chunk's length, 16,777 kilobits per second for a 3-second chunk, with a buffer of 1.5 MiB
+whatever the chunk's length, so a chunk reaches about 7.5 MiB at most. At the default 192 MiB that is
 a frame of more than about 4.8 million pixels, so a 4K camera recorded with `max_width_px: 0` is
 capped and a 1440p one is not.
 `max_bitrate_kbps` always wins over the default. A camera whose chunks reach 8 MiB 3 times in a
@@ -248,6 +297,8 @@ limit.
 
 Under `sim_time_on_wire`, the limit runs on the session's simulated clock, so `rate_hz` counts per
 simulated second; see [Sessions](sessions.md).
+
+A camera in stills mode is limited the same way by `still_rate_hz`, 1 unless you set it.
 
 A message the limit drops costs a deserialization, not an encode. Nothing else limits these streams
 on the way to the platform: the configuration is the limit, so size it as described in
@@ -433,7 +484,8 @@ shorter than 3 seconds.
 
 Configure refuses, naming the parameter:
 
-- a name in `cameras` or `lidars` that is empty, contains `.` or `/`, or appears twice
+- a name in `cameras` or `lidars` that is empty, contains `.` or `/`, is longer than 256 bytes,
+  or appears twice
 - a `camera.<name>.*` or `lidar.<name>.*` key whose name is not in `cameras` or `lidars`, or whose
   field is not one the camera or lidar has, such as `hfov_deg` for `hfov_degrees` or a lidar
   `qos.*` key
@@ -441,13 +493,13 @@ Configure refuses, naming the parameter:
 - a `rate_hz` of 0 or less
 - a negative `camera.<name>.max_width_px`, a `preset` other than `ultrafast` or `veryfast`, a `crf`
   outside 24 to 32, or a `max_bitrate_kbps` that is negative or above 1,000,000
+- a `camera.<name>.mode` other than `video` or `stills`, a `still_rate_hz` of 0 or less or above
+  10, or a `still_jpeg_quality` outside 1 to 100
 - a `camera.<name>.format` or `camera.<name>.jpeg_quality`, or any of `camera_flush_s`,
   `camera_flush_bytes`, `lidar_flush_s` and `lidar_flush_bytes`: the refusal names the key and says
   it was removed
-- a camera with `max_width_px` set at which not even a 1-second chunk is estimated under 6 MiB; see
-  [How a camera is encoded](#how-a-camera-is-encoded)
-- a camera configured while the binary named by `ffmpeg_path` cannot run, lists no `libx264`
-  encoder, or cannot encode two frames with a camera's `preset`, `crf` and `max_bitrate_kbps`: the
+- a camera that records video configured while the binary named by `ffmpeg_path` cannot run,
+  lists no `libx264` encoder, or cannot encode two frames with a camera's `preset`, `crf` and `max_bitrate_kbps`: the
   refusal names the binary, the camera and what `ffmpeg` said, and says `sudo apt install ffmpeg`
 - a `pointcloud.voxel_leaf_m` below 0 or above 65 meters, a `pointcloud.max_points` below 1 or
   above the most points whose worst case encoding stays under 8 MiB, so that one cloud never
@@ -485,7 +537,9 @@ properties:
 | -- | -- |
 | `c3d.ros.cameras`, `c3d.ros.lidars` | The configured names, comma-separated |
 | `c3d.ros.camera.<name>.topic` | The camera's topic |
-| `c3d.ros.camera.<name>.rate_hertz`, `.max_width_pixels` | The camera's settings in force, defaults included |
+| `c3d.ros.camera.<name>.mode` | `video` or `stills` |
+| `c3d.ros.camera.<name>.rate_hertz`, `.max_width_pixels` | The camera's settings in force, defaults included. For a stills camera the rate is its `still_rate_hz` |
+| `c3d.ros.camera.<name>.codec`, `.jpeg_quality` | For a stills camera: `jpeg`, and its `still_jpeg_quality`. It records none of the properties in the next row |
 | `c3d.ros.camera.<name>.codec`, `.preset`, `.crf`, `.max_bitrate_kilobits_per_second`, `.chunk_seconds` | How the camera is encoded: `h264`, the preset and `crf` in force, the bitrate cap with 0 for none, and the chunk length in seconds. The last two are the configured values when the session starts, and the ones the encoder runs with once the node chooses others. Each chunk's `encoderSettings` names its own |
 | `c3d.ros.camera.<name>.hfov_degrees`, `.vfov_degrees` | The field of view parameters, 0 when unset. Each chunk carries its own field of view; see [A camera's field of view](#a-cameras-field-of-view) |
 | `c3d.ros.camera.<name>.fov_source` | The source the camera is configured to take its chunks' field of view from: `parameter`, `camera_info`, or `none`. `camera_info` does not say that a CameraInfo arrived: a chunk whose first frame precedes the first one carries none |
@@ -503,10 +557,10 @@ series, except where a row says otherwise:
 
 | series | counts |
 | -- | -- |
-| `c3d.camera.<name>.frames`, `c3d.lidar.<name>.scans` | Frames, and scans or clouds, stored |
-| `c3d.camera.<name>.bytes`, `c3d.lidar.<name>.bytes` | Bytes of encoded video, scan or cloud data stored |
+| `c3d.camera.<name>.frames`, `c3d.lidar.<name>.scans` | Frames or stills, and scans or clouds, stored |
+| `c3d.camera.<name>.bytes`, `c3d.lidar.<name>.bytes` | Bytes of encoded video, stills, scan or cloud data stored |
 | `c3d.camera.<name>.pose_failures`, `c3d.lidar.<name>.pose_failures` | Records dropped because their pose could not be looked up |
-| `c3d.camera.<name>.refused`, `c3d.lidar.<name>.refused` | Messages the node would not encode or could not read |
+| `c3d.camera.<name>.refused`, `c3d.lidar.<name>.refused` | Messages the node would not encode or could not read, and stills the session did not take |
 | `c3d.camera.<name>.dropped_backlog` | Frames the encoder could not take: its queue was full, no encoder could start, or the frame came during the 5 seconds after an encoder crashed or was killed, when none is started |
 | `c3d.camera.<name>.dropped_at_stop` | Frames the encoder had accepted and could not finish when it was stopped. Counted since the node was configured, not since the session started, because the stop that ends a session comes after that session's last sample |
 | `c3d.camera.<name>.dropped_no_session` | Encoded frames that arrived when no session was open. Counted since the node was configured, for the same reason. It reads 0 when the node stops the encoder before it ends a session, as it does on every path |

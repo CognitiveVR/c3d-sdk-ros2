@@ -57,6 +57,9 @@ TEST(Url, TheBinaryStreamsAreSessionKeyedAndCarryNoSceneInThePath) {
             "https://data.cognitive3d.com/v0/camera");
   EXPECT_EQ(BuildUrl("https", "data.cognitive3d.com", "0", Stream::kLidar, "SCENEGUID", "2"),
             "https://data.cognitive3d.com/v0/lidar");
+  EXPECT_EQ(BuildUrl("https", "data.cognitive3d.com", "0", Stream::kCameraStills, "SCENEGUID",
+                     "2"),
+            "https://data.cognitive3d.com/v0/cameraStills");
 }
 
 TEST(Headers, AuthSchemeIsApiKeyData) {
@@ -87,13 +90,17 @@ TEST(PartBase, EachJsonStreamStartsWhereTheUnitySdkStartsIt) {
   EXPECT_EQ(PartBase(Stream::kSensors), 1u);
 }
 
-TEST(StreamNames, TheTwoBinaryStreamsAreNamedAndFlagged) {
+TEST(StreamNames, TheBinaryStreamsAreNamedAndFlagged) {
   // The name is the url segment, the chunk-id suffix the spool sorts and evicts
   // by, and what StreamFromName reads back on recovery -- one string, three jobs.
   EXPECT_STREQ(StreamName(Stream::kCamera), "camera");
   EXPECT_STREQ(StreamName(Stream::kLidar), "lidar");
+  EXPECT_STREQ(StreamName(Stream::kCameraStills), "cameraStills");
   EXPECT_TRUE(IsBinaryStream(Stream::kCamera));
   EXPECT_TRUE(IsBinaryStream(Stream::kLidar));
+  EXPECT_TRUE(IsBinaryStream(Stream::kCameraStills));
+  // Shed with the video and the scans, before the pose timeline.
+  EXPECT_EQ(StreamPriority(Stream::kCameraStills), StreamPriority(Stream::kCamera));
   for (Stream s : {Stream::kGaze, Stream::kEvents, Stream::kSensors, Stream::kDynamics}) {
     EXPECT_FALSE(IsBinaryStream(s)) << StreamName(s);
   }
@@ -106,6 +113,8 @@ TEST(FormatVersion, SensorsAndTheBinaryStreamsAreAtFormatVersionTwo) {
   EXPECT_STREQ(FormatVersion(Stream::kDynamics), "1.0");
   EXPECT_STREQ(FormatVersion(Stream::kCamera), "2.0");
   EXPECT_STREQ(FormatVersion(Stream::kLidar), "2.0");
+  // The stills payload is versioned apart from the camera video payload.
+  EXPECT_STREQ(FormatVersion(Stream::kCameraStills), "1.0");
 }
 
 // ---------------------------------------------------------------------------

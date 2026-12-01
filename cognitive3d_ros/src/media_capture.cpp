@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "c3d/jpeg.hpp"
 #include "c3d/scan_block.hpp"
 #include "cognitive3d_ros/image_codec.hpp"
 #include "cognitive3d_ros/pointcloud_fields.hpp"
@@ -144,6 +145,18 @@ std::string Bgr24Of(const std::string& yuv420p, int width, int height) {
   cv::Mat bgr;
   cv::cvtColor(yuv, bgr, cv::COLOR_YUV2BGR_I420);
   return std::string(reinterpret_cast<const char*>(bgr.data), bgr.total() * bgr.elemSize());
+}
+
+// Empty when OpenCV cannot encode it.
+std::string JpegOf(const PreparedFrame& frame, int quality) {
+  const cv::Mat bgr(frame.height, frame.width, CV_8UC3, const_cast<char*>(frame.bgr24.data()));
+  std::vector<std::uint8_t> encoded;
+  try {
+    if (!cv::imencode(".jpg", bgr, encoded, {cv::IMWRITE_JPEG_QUALITY, quality})) return {};
+  } catch (const cv::Exception&) {
+    return {};
+  }
+  return std::string(encoded.begin(), encoded.end());
 }
 
 constexpr std::uint64_t kMebibyte = 1024ull * 1024ull;
@@ -329,6 +342,9 @@ void CameraCapture::Reset() {
   held_.Clear();
   frame_id_warned_ = false;
   refusal_warned_ = false;
+  still_unencodable_warned_ = false;
+  still_too_large_warned_ = false;
+  still_not_taken_warned_ = false;
   unstamped_warned_ = false;
   start_warned_ = false;
   chunk_warned_ = false;
@@ -418,22 +434,100 @@ bool CameraCapture::AcceptHeader(const std_msgs::msg::Header& header,
                           " publishes frames with a zero header stamp: they are placed at their "
                           "arrival and posed at the latest transform");
   }
-  return gate_.Accept(ArrivalSeconds(environment), config_.rate_hz);
+  return gate_.Accept(ArrivalSeconds(environment), config_.gate_rate_hz());
+}
+
+bool CameraCapture::ResolveFrame(const std_msgs::msg::Header& header,
+                                 const MediaEnvironment& environment, std::string* frame_id) {
+  if (ResolveFrameId(config_.frame, header, frame_id)) return true;
+  AddToStats(&CameraStats::pose_failures);
+  if (!frame_id_warned_ && environment.warn_once) {
+    frame_id_warned_ = true;
+    environment.warn_once("camera '" + config_.name + "' on " + config_.topic +
+                          " publishes an empty header.frame_id and no camera." + config_.name +
+                          ".frame is set, so no pose can be resolved for its frames");
+  }
+  return false;
+}
+
+void CameraCapture::WarnOfSilentCameraInfo(const c3d::CameraFov& fov,
+                                           const MediaEnvironment& environment) {
+  // A CameraInfo topic nothing publishes leaves every record of the session without a field of
+  // view, which the session's fov_source does not show. Not said of a publisher that has not
+  // sent yet: its first CameraInfo reaches the records after it.
+  if (wants_camera_info() && !c3d::IsKnownCameraFov(fov) && environment.publishers &&
+      environment.warn_once && environment.publishers(config_.camera_info_topic) == 0) {
+    environment.warn_once("camera '" + config_.name + "': its frames take their field of view "
+                          "from " + config_.camera_info_topic + ", which has no publisher, so "
+                          "they carry none. Set camera." + config_.name + ".hfov_degrees and "
+                          "vfov_degrees, or point camera." + config_.name +
+                          ".camera_info_topic at the driver's CameraInfo");
+  }
+}
+
+bool CameraCapture::EmitStill(const std_msgs::msg::Header& header, std::string jpeg,
+                              PreparedFrame frame, const MediaEnvironment& environment,
+                              SessionRunner& runner) {
+  std::string frame_id;
+  if (!ResolveFrame(header, environment, &frame_id)) return false;
+
+  const std::uint64_t time_ms = WireMilliseconds(environment, header);
+  auto record = [this, frame_id, time_ms, jpeg = std::move(jpeg), frame = std::move(frame)](
+                    const c3d::Vec3& position, const c3d::Quat& rotation,
+                    const MediaEnvironment& environment, SessionRunner& runner) mutable {
+    if (!runner.active()) {
+      AddToStats(&CameraStats::dropped_no_session);
+      return false;
+    }
+    const bool first_of_session = seq_ == 0;
+    const c3d::CameraFov fov = CurrentFov();
+    if (seq_++ > 0 && time_ms < last_time_ms_) AddToStats(&CameraStats::backward_stamps);
+    last_time_ms_ = time_ms;
+    // Encoded here, once the still has its pose: one tf could not place costs no encode.
+    if (jpeg.empty()) jpeg = JpegOf(frame, config_.still_jpeg_quality);
+    const std::uint64_t bytes = jpeg.size();
+    const bool kept = runner.RecordCameraStill(config_.name, time_ms, frame_id, position,
+                                               rotation, fov, std::move(jpeg));
+    if (kept) {
+      AddToStats(&CameraStats::frames);
+      AddToStats(&CameraStats::bytes, bytes);
+    } else {
+      AddToStats(&CameraStats::refused);
+      const std::string camera = "camera '" + config_.name + "' on " + config_.topic + ": ";
+      const auto warn_once = [&environment](bool* said, const std::string& text) {
+        if (*said || !environment.warn_once) return;
+        *said = true;
+        environment.warn_once(text);
+      };
+      if (bytes == 0) {
+        warn_once(&still_unencodable_warned_, camera + "a frame could not be encoded as a JPEG, "
+                                                       "so its still was not recorded");
+      } else if (bytes > c3d::kMaxStillBytes) {
+        warn_once(&still_too_large_warned_,
+                  camera + "a still of " + std::to_string(bytes) + " bytes was not recorded. A "
+                  "still is a JPEG of at most " + std::to_string(c3d::kMaxStillBytes) +
+                  " bytes; set camera." + config_.name +
+                  ".max_width_px or lower still_jpeg_quality");
+      } else {
+        warn_once(&still_not_taken_warned_, camera + "the session did not take a still of " +
+                                            std::to_string(bytes) +
+                                            " bytes; see c3d.records_dropped");
+      }
+    }
+    if (first_of_session) WarnOfSilentCameraInfo(fov, environment);
+    return kept;
+  };
+  std::uint64_t pose_failures = 0;
+  const bool recorded = held_.Offer(frame_id, header.stamp, std::move(record), environment,
+                                    runner, &pose_failures);
+  if (pose_failures > 0) AddToStats(&CameraStats::pose_failures, pose_failures);
+  return recorded;
 }
 
 bool CameraCapture::Emit(const std_msgs::msg::Header& header, PreparedFrame frame,
                          const MediaEnvironment& environment, SessionRunner& runner) {
   std::string frame_id;
-  if (!ResolveFrameId(config_.frame, header, &frame_id)) {
-    AddToStats(&CameraStats::pose_failures);
-    if (!frame_id_warned_ && environment.warn_once) {
-      frame_id_warned_ = true;
-      environment.warn_once("camera '" + config_.name + "' on " + config_.topic +
-                            " publishes an empty header.frame_id and no camera." + config_.name +
-                            ".frame is set, so no pose can be resolved for its frames");
-    }
-    return false;
-  }
+  if (!ResolveFrame(header, environment, &frame_id)) return false;
 
   const std::uint64_t time_ms = WireMilliseconds(environment, header);
   auto record = [this, frame_id, time_ms, frame = std::move(frame)](
@@ -457,18 +551,7 @@ bool CameraCapture::Emit(const std_msgs::msg::Header& header, PreparedFrame fram
     context.hfov_deg = fov.hfov_deg;
     context.vfov_deg = fov.vfov_deg;
     const bool fed = FeedFrame(std::move(frame), entry, context, environment, runner);
-    // A CameraInfo topic nothing publishes leaves every frame of the session without a field of
-    // view, which the session's fov_source does not show. Not said of a publisher that has not
-    // sent yet: its first CameraInfo reaches the frames after it.
-    if (first_of_session && wants_camera_info() && !c3d::IsKnownCameraFov(fov) &&
-        environment.publishers && environment.warn_once &&
-        environment.publishers(config_.camera_info_topic) == 0) {
-      environment.warn_once("camera '" + config_.name + "': its frames take their field of view "
-                            "from " + config_.camera_info_topic + ", which has no publisher, so "
-                            "they carry none. Set camera." + config_.name + ".hfov_degrees and "
-                            "vfov_degrees, or point camera." + config_.name +
-                            ".camera_info_topic at the driver's CameraInfo");
-    }
+    if (first_of_session) WarnOfSilentCameraInfo(fov, environment);
     return fed;
   };
   std::uint64_t pose_failures = 0;
@@ -691,14 +774,15 @@ CameraCapture::Started CameraCapture::StartEncoder(std::uint16_t width, std::uin
   settings.preset = config_.preset;
   settings.crf = config_.crf;
   // An operator's cap always wins. Without one, a frame size whose replay the store cannot hold, or
-  // a camera whose chunks kept reaching the byte cap, gets one sized to the chunk, with a buffer of
-  // one second of it: a chunk is then at most its rate over the chunk plus that second, about
-  // kMaxVideoChunkBytes at 3 s, where twice the rate would let a busy chunk reach 10 MiB.
+  // a camera whose chunks kept reaching the byte cap, gets one sized to the chunk, with a buffer
+  // that does not grow with the rate: a chunk is then at most kCameraChunkTargetBytes plus that
+  // buffer, under kMaxVideoChunkBytes at every chunk length, including an encoder's first chunk,
+  // which starts with the buffer full.
   settings.max_bitrate_kbps = config_.max_bitrate_kbps;
   if (settings.max_bitrate_kbps == 0 &&
       (escalated_cap || ReplayNeedsBitrateCap(config_, width, height))) {
     settings.max_bitrate_kbps = DefaultCameraBitrateKbps(chunk_s);
-    settings.bufsize_kbps = settings.max_bitrate_kbps;
+    settings.bufsize_kbps = kDefaultCameraBufferKbps;
   }
   settings.width = width;
   settings.height = height;
@@ -1093,9 +1177,108 @@ bool CameraCapture::PrepareFrame(const std::string& type,
   return false;
 }
 
+bool CameraCapture::PrepareCompressedStill(const sensor_msgs::msg::CompressedImage& compressed,
+                                           std::string* jpeg, PreparedFrame* frame,
+                                           std::string* why) const {
+  // A JPEG that needs no scaling is the still, byte for byte: decoding it to encode it again
+  // would cost the CPU twice and the picture a generation.
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::string published(compressed.data.begin(), compressed.data.end());
+  if (c3d::JpegFrameSize(published, &width, &height) &&
+      (config_.max_width_px == 0 || width <= static_cast<std::uint32_t>(config_.max_width_px)) &&
+      published.size() <= c3d::kMaxStillBytes &&
+      // A JPEG a driver padded with zeros to a fixed size is encoded again without them.
+      !c3d::StillsPackTooSmall(published.size(), c3d::PackedBytes(published))) {
+    *jpeg = std::move(published);
+    return true;
+  }
+  jpeg->clear();
+  return PrepareCompressed(compressed, frame, why);
+}
+
+bool CameraCapture::MeasureStill(const std::string& type,
+                                 const rclcpp::SerializedMessage& message, std::uint32_t* width,
+                                 std::uint32_t* height, std::uint64_t* bytes, bool* as_published,
+                                 std::string* why) const {
+  std::string jpeg;
+  PreparedFrame frame;
+  if (type == "sensor_msgs/msg/CompressedImage") {
+    sensor_msgs::msg::CompressedImage compressed;
+    if (!Deserialize(message, &compressed)) {
+      *why = "the message could not be deserialized as a CompressedImage";
+      return false;
+    }
+    if (!PrepareCompressedStill(compressed, &jpeg, &frame, why)) return false;
+  } else if (type == "sensor_msgs/msg/Image") {
+    sensor_msgs::msg::Image image;
+    if (!Deserialize(message, &image)) {
+      *why = "the message could not be deserialized as an Image";
+      return false;
+    }
+    if (!PrepareImage(image, &frame, why)) return false;
+  } else {
+    *why = "type " + type + " is not an image";
+    return false;
+  }
+  *as_published = !jpeg.empty();
+  if (jpeg.empty()) jpeg = JpegOf(frame, config_.still_jpeg_quality);
+  if (!c3d::JpegFrameSize(jpeg, width, height)) {
+    *why = "the frame could not be encoded as a JPEG";
+    return false;
+  }
+  // What the session refuses is refused here, or doctor would pass a camera that records nothing.
+  if (jpeg.size() > c3d::kMaxStillBytes) {
+    *why = "one still is " + std::to_string(jpeg.size()) + " bytes as JPEG, and the platform "
+           "takes a still of at most " + std::to_string(c3d::kMaxStillBytes) + " bytes. Set "
+           "camera." + config_.name + ".max_width_px or lower still_jpeg_quality";
+    return false;
+  }
+  *bytes = jpeg.size();
+  return true;
+}
+
+bool CameraCapture::HandleStill(const std::string& type,
+                                const rclcpp::SerializedMessage& message,
+                                const MediaEnvironment& environment, SessionRunner& runner) {
+  std_msgs::msg::Header header;
+  std::string jpeg;
+  PreparedFrame frame;
+  std::string why;
+  bool prepared = false;
+
+  if (type == "sensor_msgs/msg/CompressedImage") {
+    sensor_msgs::msg::CompressedImage compressed;
+    if (!Deserialize(message, &compressed)) return false;
+    if (!AcceptHeader(compressed.header, environment)) return false;
+    header = compressed.header;
+    prepared = PrepareCompressedStill(compressed, &jpeg, &frame, &why);
+  } else if (type == "sensor_msgs/msg/Image") {
+    sensor_msgs::msg::Image image;
+    if (!Deserialize(message, &image)) return false;
+    if (!AcceptHeader(image.header, environment)) return false;
+    header = image.header;
+    prepared = PrepareImage(image, &frame, &why);
+  } else {
+    return false;
+  }
+
+  if (!prepared) {
+    AddToStats(&CameraStats::refused);
+    if (!refusal_warned_ && environment.warn_once) {
+      refusal_warned_ = true;
+      environment.warn_once("camera '" + config_.name + "' on " + config_.topic +
+                            " records nothing: " + why);
+    }
+    return false;
+  }
+  return EmitStill(header, std::move(jpeg), std::move(frame), environment, runner);
+}
+
 bool CameraCapture::Handle(const std::string& type, const rclcpp::SerializedMessage& message,
                            const MediaEnvironment& environment, SessionRunner& runner) {
   if (runner.session() == nullptr) return false;
+  if (config_.stills()) return HandleStill(type, message, environment, runner);
 
   std_msgs::msg::Header header;
   PreparedFrame frame;

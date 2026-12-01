@@ -14,6 +14,7 @@ add_executable(c3d_core_tests
   test_sensor_blocks.cpp
   test_h264_encoder.cpp
   test_binary_streams.cpp
+  test_camera_stills.cpp
   test_upload_stall.cpp
   test_transport_curl.cpp
   test_sigpipe_block.cpp
@@ -35,7 +36,8 @@ target_include_directories(c3d_core_tests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR})
 # The environment cases are shared with tools/test_c3d_api_env.py, which reads the same file.
 target_compile_definitions(c3d_core_tests PRIVATE
-  C3D_ENVIRONMENT_CASES="${CMAKE_CURRENT_SOURCE_DIR}/environment_cases.json")
+  C3D_ENVIRONMENT_CASES="${CMAKE_CURRENT_SOURCE_DIR}/environment_cases.json"
+  C3D_CAMERA_STILL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/camera_stills")
 # A hung test fails at the timeout instead of holding the run; the slowest takes about 13 s.
 gtest_discover_tests(c3d_core_tests PROPERTIES TIMEOUT 120)
 

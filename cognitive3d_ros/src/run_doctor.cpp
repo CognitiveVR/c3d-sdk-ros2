@@ -311,7 +311,7 @@ std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
   };
 
   for (std::size_t i = 0; i < cameras.size(); ++i) {
-    add("camera", cameras[i].name, cameras[i].topic, cameras[i].rate_hz,
+    add("camera", cameras[i].name, cameras[i].topic, cameras[i].gate_rate_hz(),
         cognitive3d_ros::IsCameraType, cameras[i].qos, i);
   }
   for (std::size_t i = 0; i < lidars.size(); ++i) {
@@ -391,7 +391,19 @@ std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
         const cognitive3d_ros::CameraCapture capture(cameras[probe->index],
                                                      node->resolved_ffmpeg_path());
         cognitive3d_ros::PreparedFrame frame;
-        if (capture.PrepareFrame(sensor.type, *probe->sample, &frame, &why)) {
+        if (cameras[probe->index].stills()) {
+          // Measured, as a lidar's sample is: a still's size is a fact about one message.
+          std::uint32_t width = 0;
+          std::uint32_t height = 0;
+          sensor.stills = true;
+          sensor.still_jpeg_quality = cameras[probe->index].still_jpeg_quality;
+          if (capture.MeasureStill(sensor.type, *probe->sample, &width, &height, &bytes,
+                                   &sensor.still_as_published, &why)) {
+            sensor.prepared_width = static_cast<std::uint16_t>(std::min<std::uint32_t>(width, 65535));
+            sensor.prepared_height =
+                static_cast<std::uint16_t>(std::min<std::uint32_t>(height, 65535));
+          }
+        } else if (capture.PrepareFrame(sensor.type, *probe->sample, &frame, &why)) {
           sensor.prepared_width = frame.width;
           sensor.prepared_height = frame.height;
         }
@@ -947,7 +959,13 @@ int RunDoctor(int argc, char** argv, const NodeFactory& make, const std::string&
 
   {
     cognitive3d_ros::doctor::CameraEncoderFacts encoder;
-    encoder.cameras = node->resolved_cameras().size();
+    for (const auto& camera : node->resolved_cameras()) {
+      if (camera.stills()) {
+        ++encoder.stills_cameras;
+      } else {
+        ++encoder.cameras;
+      }
+    }
     encoder.ffmpeg_path = node->resolved_ffmpeg_path();
     if (encoder.cameras > 0) {
       encoder.problem = cognitive3d_ros::ProbeCameraEncoders(

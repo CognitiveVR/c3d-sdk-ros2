@@ -8,8 +8,8 @@
 
 namespace c3d {
 
-// The seven header fields both payloads share, at the same ordinals. Written out
-// once here and twice on the wire, because Cap'n Proto has no inheritance.
+// The seven header fields every payload shares, at the same ordinals. Written out
+// once here and once per schema on the wire, because Cap'n Proto has no inheritance.
 struct BinaryEnvelope {
   std::string user_id;
   std::string session_id;
@@ -33,6 +33,10 @@ std::string SerializeCameraChunk(const BinaryEnvelope& envelope, const CameraChu
 std::string SerializeScanBlock(const BinaryEnvelope& envelope, const ScanBlockRecord& block,
                                const scanblock::EncodedScanBlock& encoded);
 std::string SerializeCloudObject(const BinaryEnvelope& envelope, const CloudObjectRecord& object);
+// A CameraStillPayload. A still's pose is written only when it is one the platform takes: every
+// component finite and the rotation of unit length. Its frame id is written only when not empty.
+std::string SerializeCameraStills(const BinaryEnvelope& envelope,
+                                  const CameraStillBatchRecord& batch);
 
 // The cameraId of a packed CameraPayload; empty when `packed` is not one.
 std::string CameraIdOfPayload(const std::string& packed);

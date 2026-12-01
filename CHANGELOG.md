@@ -8,7 +8,7 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-11-25
+## [2.0.0] - 2026-12-01
 
 The platform now stores camera frames, laser scans and point clouds in the formats of this release
 only. From SDK 1.x it refuses all three with a 400, and the node discards them: upgrade every
@@ -16,6 +16,17 @@ robot that records a camera or a lidar.
 
 ### Added
 
+- A camera can be recorded as still images: `camera.<name>.mode: stills` sends JPEG stills, each
+  with the camera's pose, field of view and frame, which the platform stores apart from video.
+  `camera.<name>.still_rate_hz`, default 1 and at most 10, is its rate, and
+  `camera.<name>.still_jpeg_quality`, default 80, the quality of a still the node encodes. A
+  `CompressedImage` that is already a JPEG no wider than `max_width_px` is sent as published. A
+  stills camera runs no encoder, so it needs no `ffmpeg`. See
+  [Record a camera as stills](docs/camera-and-lidar.md#record-a-camera-as-stills).
+- Session properties per camera `c3d.ros.camera.<name>.mode`, and for a stills camera
+  `.jpeg_quality`, with `.codec` reading `jpeg`.
+- Configure refuses a camera or lidar name longer than 256 bytes, the longest id the platform
+  takes: every object of a longer one would be refused.
 - `ffmpeg_path`, the encoder binary, default `ffmpeg`, and per camera `camera.<name>.preset`,
   `camera.<name>.crf` and `camera.<name>.max_bitrate_kbps`, up to 1,000,000.
 - Session properties per camera `c3d.ros.camera.<name>.codec`, `.preset`, `.crf`,
@@ -29,9 +40,9 @@ robot that records a camera or a lidar.
   `size_restarts`, with `dropped_replay` for any it could not keep. `camera.<name>.replay_max_mb`,
   default 192, bounds the memory that keeps them.
 - A camera whose 3 second chunk is estimated over 6 MiB gets chunks of 1 to 3 seconds, chosen when
-  its encoder starts and logged once. One at which not even 1 second fits is refused: by
-  configure with `max_width_px` set, at its first frame otherwise, counted in `refused`. `doctor`'s
-  `camera/<name>` check prints the chunk length and fails such a camera.
+  its encoder starts and logged once. One at which not even 1 second fits is refused at its first
+  frame, counted in `refused`. `doctor`'s `camera/<name>` check prints the chunk length and fails
+  such a camera.
 - Without `max_bitrate_kbps`, a camera whose replay does not fit in `replay_max_mb`, 4K at the
   default, runs with a bitrate cap of 6 MiB over its chunk length. A camera whose chunks reach
   8 MiB 3 times in a session gets chunks half as long, down to 1 second, then that cap.

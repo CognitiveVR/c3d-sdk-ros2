@@ -577,6 +577,16 @@ TEST(DoctorChecks, TheCameraEncoderCheckIsFatalOnlyWhenACameraIsConfigured) {
   const Check no_camera = CheckCameraEncoder(facts);
   EXPECT_EQ(no_camera.severity, Severity::kOk);
   EXPECT_NE(no_camera.name.find("(NOT CHECKED)"), std::string::npos) << no_camera.name;
+  EXPECT_NE(no_camera.detail.find("no camera is configured"), std::string::npos)
+      << no_camera.detail;
+
+  // Cameras that record stills run no encoder.
+  facts.stills_cameras = 2;
+  const Check stills_only = CheckCameraEncoder(facts);
+  EXPECT_EQ(stills_only.severity, Severity::kOk);
+  EXPECT_NE(stills_only.name.find("(NOT CHECKED)"), std::string::npos) << stills_only.name;
+  EXPECT_NE(stills_only.detail.find("every camera records stills"), std::string::npos)
+      << stills_only.detail;
 
   facts.cameras = 2;
   const Check fatal = CheckCameraEncoder(facts);
@@ -638,6 +648,53 @@ TEST(DoctorChecks, TheCameraSizeIsAnEstimateFromResolutionAndCrf) {
   EXPECT_NE(check.detail.find("crf 24"), std::string::npos) << check.detail;
   EXPECT_NE(check.detail.find("chunks of 3 s, about 900.0 KB each"), std::string::npos)
       << check.detail;
+}
+
+// A stills camera's size is measured from one message, as a lidar's is, and is its still's bytes
+// times its still_rate_hz: none of the video estimate, its chunks or its bitrate cap is said.
+TEST(DoctorChecks, AStillsCameraIsSizedFromOneMeasuredStill) {
+  MediaSensorFacts camera;
+  camera.kind = "camera";
+  camera.name = "left";
+  camera.topic = "/left/image/compressed";
+  camera.rate_hz = 10.0;
+  camera.topic_present = true;
+  camera.type = "sensor_msgs/msg/CompressedImage";
+  camera.type_handled = true;
+  camera.qos = "best_effort/volatile/keep_last(1)";
+  camera.frame = "camera_left";
+  camera.frame_resolves = true;
+  camera.sample_seen = true;
+  camera.stills = true;
+  camera.still_as_published = true;
+  camera.prepared_width = 640;
+  camera.prepared_height = 360;
+  camera.encoded_bytes = 20480;
+  Check check = CheckMediaSensor(camera);
+  EXPECT_EQ(check.severity, Severity::kOk);
+  EXPECT_NE(check.detail.find("one still is 640x360 and 20.0 KB as JPEG"), std::string::npos)
+      << check.detail;
+  EXPECT_NE(check.detail.find("the published JPEG, sent as it came"), std::string::npos)
+      << check.detail;
+  EXPECT_NE(check.detail.find("about 200.0 KB/s at 10 stills a second"), std::string::npos)
+      << check.detail;
+  EXPECT_EQ(check.detail.find("chunks"), std::string::npos) << check.detail;
+  EXPECT_EQ(check.detail.find("crf"), std::string::npos) << check.detail;
+
+  camera.still_as_published = false;
+  camera.still_jpeg_quality = 80;
+  check = CheckMediaSensor(camera);
+  EXPECT_NE(check.detail.find("encoded at still_jpeg_quality 80"), std::string::npos)
+      << check.detail;
+
+  // A sample that could not be made a still fails, as a frame that cannot be prepared does.
+  camera.prepared_width = 0;
+  camera.prepared_height = 0;
+  camera.encoded_bytes = 0;
+  camera.encode_error = "encoding '32FC1' is DEPTH";
+  check = CheckMediaSensor(camera);
+  EXPECT_EQ(check.severity, Severity::kFatal);
+  EXPECT_NE(check.detail.find("DEPTH"), std::string::npos) << check.detail;
 }
 
 // Doctor sizes a camera's chunks from its live sample by the node's own rule: the chunk length it
