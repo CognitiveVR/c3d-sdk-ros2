@@ -50,6 +50,16 @@ constexpr double kStillBatchSeconds = 3.0;
 // The most a still's per-camera number can be: the platform stores it as a signed 32-bit integer.
 constexpr std::uint32_t kMaxStillSeq = 2147483647u;
 
+// The length Cap'n Proto's packed encoding gives `data` laid out from a word boundary, as a
+// message's Data field is. Packing shortens runs of zero bytes and leaves everything else its
+// length or a little more.
+std::uint64_t PackedBytes(const std::string& data);
+// Whether the platform would refuse a body holding `bytes` of images that pack to `packed_bytes`:
+// it refuses one that unpacks to more than 1 MiB and to more than twice its packed length, which
+// a JPEG padded with zeros can be. Both bounds are kept clear of by the room the rest of a batch
+// takes.
+bool StillsPackTooSmall(std::uint64_t bytes, std::uint64_t packed_bytes);
+
 struct SensorEntry {
   std::uint64_t time_ms = 0;
   std::uint32_t seq = 0;
@@ -212,18 +222,20 @@ struct CameraStill {
 struct CameraStillBatchRecord {
   std::string camera_id;
   std::vector<CameraStill> stills;
-  std::uint64_t bytes = 0;  // the sum of the stills' JPEG sizes
+  std::uint64_t bytes = 0;         // the sum of the stills' JPEG sizes
+  std::uint64_t packed_bytes = 0;  // the sum of their PackedBytes
 };
 
 class StillBatchAssembler {
  public:
   explicit StillBatchAssembler(std::string camera_id);
   // Numbers the still, from 0 per assembler and up by one per still appended, and appends it.
-  // Closes the open batch first when the still would take its images past kStillBatchMaxBytes or
-  // when kStillBatchSeconds have passed since its first still; closes again at once when the batch
-  // holds kMaxStillsPerBatch. Returns 0, 1 or 2 batches. A still with no bytes, with more than
-  // kMaxStillBytes, or past kMaxStillSeq is refused: nothing is returned, appended or numbered, and
-  // `*appended`, when given, is false.
+  // Closes the open batch first when the still would take its images past kStillBatchMaxBytes,
+  // when with it the batch would pack too small (StillsPackTooSmall), or when kStillBatchSeconds
+  // have passed since its first still; closes again at once when the batch holds
+  // kMaxStillsPerBatch. Returns 0, 1 or 2 batches. A still with no bytes, with more than
+  // kMaxStillBytes, that packs too small alone, or past kMaxStillSeq is refused: nothing is
+  // returned, appended or numbered, and `*appended`, when given, is false.
   std::vector<CameraStillBatchRecord> Append(CameraStill still, double now_steady,
                                              bool* appended = nullptr);
   // Closes the open batch once kStillBatchSeconds have passed since its first still.

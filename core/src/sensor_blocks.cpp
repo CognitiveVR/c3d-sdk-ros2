@@ -209,6 +209,45 @@ std::uint64_t CloudObjectAssembler::buffered_bytes() const {
   return open_ ? open_->bytes : 0;
 }
 
+std::uint64_t PackedBytes(const std::string& data) {
+  const std::size_t words = (data.size() + 7) / 8;
+  // Bytes of word `w` that are zero; the last word is padded with zeros.
+  const auto zeros = [&data](std::size_t w) {
+    int count = 0;
+    for (std::size_t at = w * 8; at < w * 8 + 8; ++at) {
+      count += (at >= data.size() || data[at] == 0) ? 1 : 0;
+    }
+    return count;
+  };
+  std::uint64_t packed = 0;
+  std::size_t w = 0;
+  while (w < words) {
+    const int zero_bytes = zeros(w++);
+    packed += 1 + static_cast<std::uint64_t>(8 - zero_bytes);  // the tag, then the non-zero bytes
+    if (zero_bytes == 8) {
+      // One count byte covers up to 255 more all-zero words.
+      for (int run = 0; run < 255 && w < words && zeros(w) == 8; ++run) ++w;
+      packed += 1;
+    } else if (zero_bytes == 0) {
+      // One count byte, then up to 255 more words copied as they are: those with fewer than
+      // two zero bytes.
+      packed += 1;
+      for (int run = 0; run < 255 && w < words && zeros(w) < 2; ++run) {
+        ++w;
+        packed += 8;
+      }
+    }
+  }
+  return packed;
+}
+
+bool StillsPackTooSmall(std::uint64_t bytes, std::uint64_t packed_bytes) {
+  // The platform's bounds are 1 MiB and 2 times; these leave room for a batch's envelope and
+  // its per-still fields, which are mostly zeros.
+  constexpr std::uint64_t kFloorBytes = 1024ull * 1024 - 64ull * 1024;
+  return bytes > kFloorBytes && bytes * 10 > packed_bytes * 19;
+}
+
 StillBatchAssembler::StillBatchAssembler(std::string camera_id)
     : camera_id_(std::move(camera_id)) {}
 
@@ -219,8 +258,12 @@ std::vector<CameraStillBatchRecord> StillBatchAssembler::Append(CameraStill stil
   if (still.jpeg.empty() || still.jpeg.size() > kMaxStillBytes || next_seq_ > kMaxStillSeq) {
     return {};
   }
+  const std::uint64_t packed = PackedBytes(still.jpeg);
+  if (StillsPackTooSmall(still.jpeg.size(), packed)) return {};
   std::vector<CameraStillBatchRecord> out;
   if (open_ && (open_->bytes + still.jpeg.size() > kStillBatchMaxBytes ||
+                StillsPackTooSmall(open_->bytes + still.jpeg.size(),
+                                   open_->packed_bytes + packed) ||
                 now_steady - opened_steady_ >= kStillBatchSeconds)) {
     out = TakeOpen(open_);
   }
@@ -231,6 +274,7 @@ std::vector<CameraStillBatchRecord> StillBatchAssembler::Append(CameraStill stil
   }
   still.seq = next_seq_++;
   open_->bytes += still.jpeg.size();
+  open_->packed_bytes += packed;
   open_->stills.push_back(std::move(still));
   if (appended) *appended = true;
   if (open_->stills.size() >= kMaxStillsPerBatch) {

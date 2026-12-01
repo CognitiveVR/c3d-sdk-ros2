@@ -5,6 +5,7 @@
 #include <capnp/serialize-packed.h>
 #include <kj/io.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -266,6 +267,129 @@ TEST(StillBatchAssembler, ABatchClosesThreeSecondsAfterItsFirstStill) {
   ASSERT_EQ(closed.size(), 1u);
   EXPECT_EQ(closed[0].stills.size(), 1u);
   EXPECT_EQ(stills.buffered_stills(), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// Packing
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Cap'n Proto's own packer over `data` as whole words.
+std::uint64_t PackedByCapnp(std::string data) {
+  data.resize((data.size() + 7) / 8 * 8, '\0');
+  kj::VectorOutputStream raw;
+  {
+    kj::BufferedOutputStreamWrapper buffered(raw);
+    capnp::_::PackedOutputStream packed(buffered);
+    packed.write(data.data(), data.size());
+  }
+  return raw.getArray().size();
+}
+
+// A JPEG header in front of `zeros` zero bytes, as a driver that pads its frames makes.
+std::string PaddedJpeg(std::size_t zeros) { return JpegOfSize(8, 6) + std::string(zeros, '\0'); }
+
+// What the platform reads of a body before anything else: the bytes its segment table declares.
+std::uint64_t DeclaredBytes(const std::string& packed_body) {
+  kj::ArrayInputStream in(kj::ArrayPtr<const kj::byte>(
+      reinterpret_cast<const kj::byte*>(packed_body.data()), packed_body.size()));
+  capnp::PackedMessageReader reader(in);
+  std::uint64_t words = 0;
+  for (unsigned int i = 0;; ++i) {
+    const auto segment = reader.getSegment(i);
+    if (segment == nullptr) break;
+    words += segment.size();
+  }
+  return words * 8;
+}
+
+bool PlatformWouldRefuse(const std::string& packed_body) {
+  const std::uint64_t declared = DeclaredBytes(packed_body);
+  return declared > std::max<std::uint64_t>(2 * packed_body.size(), 1024ull * 1024);
+}
+
+}  // namespace
+
+TEST(PackedBytes, IsTheLengthCapnpsPackerGives) {
+  std::string mixed;
+  std::uint32_t state = 7;
+  for (int i = 0; i < 5000; ++i) {
+    state = state * 1664525u + 1013904223u;
+    // Runs of zeros, runs of noise and sparse words, at lengths that are not whole words.
+    const int kind = (state >> 28) % 3;
+    const std::size_t length = (state >> 8) % 37;
+    for (std::size_t j = 0; j < length; ++j) {
+      state = state * 1664525u + 1013904223u;
+      mixed.push_back(kind == 0 ? '\0'
+                                : kind == 1 ? static_cast<char>((state >> 24) | 1)
+                                            : ((state >> 20) % 3 == 0 ? '\x55' : '\0'));
+    }
+  }
+  const std::vector<std::string> cases = {
+      "",
+      "a",
+      std::string(8, '\0'),
+      std::string(8 * 300, '\0'),
+      std::string(8 * 300, 'x'),
+      // One word past what a single count byte covers, for each kind of run.
+      std::string(8 * 257, 'x'),
+      std::string(8 * 257, '\0'),
+      std::string(1000, 'x') + std::string(1000, '\0') + std::string(77, 'y'),
+      RealJpeg(),
+      PaddedJpeg(100000),
+      mixed,
+  };
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    EXPECT_EQ(PackedBytes(cases[i]), PackedByCapnp(cases[i])) << "case " << i;
+  }
+}
+
+TEST(StillBatchAssembler, AStillPaddedWithZerosPastThePlatformsRuleIsRefused) {
+  EXPECT_FALSE(StillsPackTooSmall(900 * 1024, 10)) << "under the floor, whatever it packs to";
+  EXPECT_TRUE(StillsPackTooSmall(2 * 1024 * 1024, 1024 * 1024));
+  EXPECT_FALSE(StillsPackTooSmall(2 * 1024 * 1024, 1100 * 1024));
+
+  StillBatchAssembler stills("left");
+  bool appended = true;
+  EXPECT_TRUE(stills.Append(StillOf(PaddedJpeg(2 * 1024 * 1024)), 10.0, &appended).empty());
+  EXPECT_FALSE(appended);
+  // The same padding under the floor is kept: the platform takes it.
+  stills.Append(StillOf(PaddedJpeg(500 * 1024)), 10.0, &appended);
+  EXPECT_TRUE(appended);
+  EXPECT_EQ(stills.Close()[0].stills[0].seq, 0u);
+}
+
+// Stills that each pass can fail together: the batch is closed before the one that would take it
+// past the platform's rule, and every body sent is one the platform reads.
+TEST(StillBatchAssembler, ABatchIsClosedBeforeItWouldPackTooSmall) {
+  StillBatchAssembler stills("left");
+  std::vector<CameraStillBatchRecord> closed;
+  for (int i = 0; i < 6; ++i) {
+    for (auto& batch : stills.Append(StillOf(PaddedJpeg(400 * 1024)), 10.0)) {
+      closed.push_back(std::move(batch));
+    }
+  }
+  for (auto& batch : stills.Close()) closed.push_back(std::move(batch));
+  ASSERT_EQ(closed.size(), 3u) << "two padded stills a batch";
+  std::size_t total = 0;
+  for (CameraStillBatchRecord& batch : closed) {
+    EXPECT_EQ(batch.stills.size(), 2u);
+    total += batch.stills.size();
+    for (CameraStill& still : batch.stills) {
+      ASSERT_TRUE(JpegFrameSize(still.jpeg, &still.width, &still.height));
+    }
+    EXPECT_FALSE(PlatformWouldRefuse(SerializeCameraStills(FixtureEnvelope(), batch)));
+  }
+  EXPECT_EQ(total, 6u);
+
+  // Without the rule the six would have been one body, which the platform refuses.
+  CameraStillBatchRecord together;
+  together.camera_id = "left";
+  for (CameraStillBatchRecord& batch : closed) {
+    for (CameraStill& still : batch.stills) together.stills.push_back(still);
+  }
+  EXPECT_TRUE(PlatformWouldRefuse(SerializeCameraStills(FixtureEnvelope(), together)));
 }
 
 // ---------------------------------------------------------------------------
@@ -590,11 +714,13 @@ TEST_F(CameraStillSessionTest, WhatIsNotASendableStillIsDroppedAndCounted) {
   EXPECT_FALSE(Record("left", std::string("\x89PNG\r\n\x1a\n", 8)));
   EXPECT_FALSE(Record("left", ""));
   EXPECT_FALSE(Record("left", JpegOfBytes(static_cast<std::size_t>(kMaxStillBytes) + 1)));
+  // Padded with zeros past what the platform reads.
+  EXPECT_FALSE(Record("left", JpegOfSize(8, 6) + std::string(2 * 1024 * 1024, '\0')));
   // Seconds where milliseconds belong, and a time past 2100: the platform refuses the whole
   // batch over either.
   EXPECT_FALSE(Record("left", RealJpeg(), 1788383013ull));
   EXPECT_FALSE(Record("left", RealJpeg(), 4102444800001ull));
-  EXPECT_EQ(session_->stats().records_dropped, dropped_before + 5);
+  EXPECT_EQ(session_->stats().records_dropped, dropped_before + 6);
   EXPECT_EQ(session_->stats().camera_stills, 0u);
   session_->Flush();
   session_->PumpUploads();

@@ -227,7 +227,8 @@ class Session {
   // same `camera_id`.
   //
   // False, with the still counted in Stats::records_dropped, when `jpeg` is not a JPEG
-  // file with a frame header, is larger than kMaxStillBytes, or `time_ms` is not a
+  // file with a frame header, is larger than kMaxStillBytes, is so padded with zeros
+  // that the platform would refuse it (StillsPackTooSmall), or `time_ms` is not a
   // wall-clock time the platform takes; false and uncounted when no session is active.
   // `fov` is treated as RecordCameraAccessUnit treats a chunk's. An empty `frame_id` is
   // not sent.
