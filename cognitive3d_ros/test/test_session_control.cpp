@@ -3143,6 +3143,9 @@ TEST(NodeMediaProperties, EveryConfiguredCameraAndLidarRecordsTheConfigInForce) 
   overrides.push_back({"camera.rear.max_bitrate_kbps", 1500});
   overrides.push_back({"camera.side.topic", std::string("/side/image_raw/compressed")});
   overrides.push_back({"camera.side.camera_info_topic", std::string("")});
+  overrides.push_back({"camera.side.mode", std::string("stills")});
+  overrides.push_back({"camera.side.still_rate_hz", 2.0});
+  overrides.push_back({"camera.side.still_jpeg_quality", 70});
   overrides.push_back({"lidars", std::vector<std::string>{"scan", "depth", "raw"}});
   overrides.push_back({"lidar.scan.topic", std::string("/scan")});
   overrides.push_back({"lidar.scan.intensities", true});
@@ -3250,6 +3253,17 @@ void ExpectMediaProperties(const nlohmann::json& sent) {
   expect("c3d.ros.camera.rear.vfov_degrees", 45.5);
   expect("c3d.ros.camera.rear.fov_source", "parameter");
   expect("c3d.ros.camera.rear.camera_info_topic", "/rear/camera_info");
+  // A stills camera says so, with its own rate and quality and none of the video settings.
+  expect("c3d.ros.camera.front.mode", "video");
+  expect("c3d.ros.camera.side.mode", "stills");
+  expect("c3d.ros.camera.side.rate_hertz", 2.0);
+  expect("c3d.ros.camera.side.codec", "jpeg");
+  expect("c3d.ros.camera.side.jpeg_quality", 70);
+  for (const std::string video_only :
+       {"preset", "crf", "max_bitrate_kilobits_per_second", "chunk_seconds"}) {
+    EXPECT_FALSE(sent.contains("c3d.ros.camera.side." + video_only))
+        << video_only << " in " << dumped;
+  }
   expect("c3d.ros.camera.side.fov_source", "none");
   expect("c3d.ros.camera.side.camera_info_topic", "");
   expect("c3d.ros.cameras", "front,rear,side");

@@ -205,7 +205,7 @@ TEST_F(ConfigureRefusals, ARemovedKeyIsRefusedNamingItAsRemoved) {
     parameters.push_back(gone);
     const auto node = MakeNode(parameters);
     const std::string refusal = Configure(*node);
-    EXPECT_EQ(refusal.rfind(gone.get_name() + " was removed: a camera is encoded as H.264", 0), 0u)
+    EXPECT_EQ(refusal.rfind(gone.get_name() + " was removed: a camera is recorded as H.264 video", 0), 0u)
         << refusal;
     EXPECT_NE(refusal.find("preset and crf"), std::string::npos) << refusal;
     EXPECT_EQ(refusal.find("spelling"), std::string::npos) << refusal;

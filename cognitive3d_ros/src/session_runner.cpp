@@ -106,6 +106,17 @@ c3d::VideoUnitFate SessionRunner::RecordCameraAccessUnit(
                                           keyframe);
 }
 
+bool SessionRunner::RecordCameraStill(const std::string& camera_id, std::uint64_t time_ms,
+                                      const std::string& frame_id,
+                                      const c3d::Vec3& ros_position,
+                                      const c3d::Quat& ros_rotation, const c3d::CameraFov& fov,
+                                      std::string jpeg) {
+  if (!session_) return false;
+  return session_->RecordCameraStill(camera_id, time_ms, frame_id,
+                                     ScenePose(ros_position, ros_rotation, convention_), fov,
+                                     std::move(jpeg));
+}
+
 void SessionRunner::RecordLaserScan(const std::string& sensor_id, std::uint64_t time_ms,
                                     std::uint32_t seq, const std::string& frame_id,
                                     const c3d::Vec3& ros_position, const c3d::Quat& ros_rotation,

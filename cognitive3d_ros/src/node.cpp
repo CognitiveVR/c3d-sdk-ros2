@@ -181,7 +181,8 @@ constexpr const char* kRemovedFlushKeyWhy =
     "Delete the key";
 constexpr const char* kRemovedCameraFields[] = {"format", "jpeg_quality"};
 constexpr const char* kRemovedCameraFieldWhy =
-    " was removed: a camera is encoded as H.264, its quality set by preset and crf. Delete the key";
+    " was removed: a camera is recorded as H.264 video, its quality set by preset and crf, or as "
+    "stills with mode: stills, their quality set by still_jpeg_quality. Delete the key";
 
 // A scene id is a UUID, 8-4-4-4-12 hex digits in either case. The collector answers 200 for one
 // that names no scene and discards the session, so a placeholder left in a params file is refused.
@@ -1013,6 +1014,10 @@ bool Cognitive3DNode::LoadMediaConfig(std::string* error) {
     DeclareDouble(key + ".rate_hz", 30.0);
     // Declared from the struct so the two sets of defaults cannot drift apart.
     const CameraConfig defaults;
+    if (!has_parameter(key + ".mode")) declare_parameter<std::string>(key + ".mode", defaults.mode);
+    DeclareDouble(key + ".still_rate_hz", defaults.still_rate_hz);
+    if (!has_parameter(key + ".still_jpeg_quality"))
+      declare_parameter<int>(key + ".still_jpeg_quality", defaults.still_jpeg_quality);
     if (!has_parameter(key + ".preset"))
       declare_parameter<std::string>(key + ".preset", defaults.preset);
     if (!has_parameter(key + ".crf")) declare_parameter<int>(key + ".crf", defaults.crf);
@@ -1091,7 +1096,9 @@ bool Cognitive3DNode::LoadMediaConfig(std::string* error) {
       if (error) *error = UnresolvableTopicName(key + ".topic", camera_topic);
       return false;
     }
+    camera.mode = get_parameter(key + ".mode").as_string();
     camera.rate_hz = get_parameter(key + ".rate_hz").as_double();
+    camera.still_rate_hz = get_parameter(key + ".still_rate_hz").as_double();
     camera.preset = get_parameter(key + ".preset").as_string();
     // Narrowed only once in range: an int64 wraps into an int silently, and a wrapped value can
     // land back inside the range ValidateCameraConfig accepts.
@@ -1108,6 +1115,8 @@ bool Cognitive3DNode::LoadMediaConfig(std::string* error) {
       return false;
     }
     camera.max_width_px = static_cast<int>(narrowed);
+    if (!ReadInt(key + ".still_jpeg_quality", 1, 100, &narrowed, error)) return false;
+    camera.still_jpeg_quality = static_cast<int>(narrowed);
     camera.frame = get_parameter(key + ".frame").as_string();
     camera.hfov_degrees = get_parameter(key + ".hfov_degrees").as_double();
     camera.vfov_degrees = get_parameter(key + ".vfov_degrees").as_double();
@@ -1817,13 +1826,20 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
       names += camera.name;
       const std::string prefix = "c3d.ros.camera." + camera.name + ".";
       session->SetProperty(prefix + "topic", camera.topic);
-      session->SetProperty(prefix + "rate_hertz", camera.rate_hz);
+      session->SetProperty(prefix + "mode", camera.mode);
+      session->SetProperty(prefix + "rate_hertz", camera.gate_rate_hz());
       session->SetProperty(prefix + "max_width_pixels", camera.max_width_px);
-      session->SetProperty(prefix + "codec", std::string("h264"));
-      session->SetProperty(prefix + "preset", camera.preset);
-      session->SetProperty(prefix + "crf", camera.crf);
-      session->SetProperty(prefix + "max_bitrate_kilobits_per_second", camera.max_bitrate_kbps);
-      session->SetProperty(prefix + "chunk_seconds", c3d::kVideoChunkSeconds);
+      if (camera.stills()) {
+        session->SetProperty(prefix + "codec", std::string("jpeg"));
+        session->SetProperty(prefix + "jpeg_quality", camera.still_jpeg_quality);
+      } else {
+        session->SetProperty(prefix + "codec", std::string("h264"));
+        session->SetProperty(prefix + "preset", camera.preset);
+        session->SetProperty(prefix + "crf", camera.crf);
+        session->SetProperty(prefix + "max_bitrate_kilobits_per_second",
+                             camera.max_bitrate_kbps);
+        session->SetProperty(prefix + "chunk_seconds", c3d::kVideoChunkSeconds);
+      }
       // The parameters in force, 0 when unset, and where each chunk's field of view comes
       // from. The angles themselves travel with each chunk; these say how they were chosen.
       session->SetProperty(prefix + "hfov_degrees", camera.hfov_degrees);

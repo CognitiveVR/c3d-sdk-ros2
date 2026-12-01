@@ -495,8 +495,14 @@ struct MediaSensorFacts {
   std::string frame;  // the frame a pose will be looked up for, empty when unknown
   bool frame_resolves = false;
   bool sample_seen = false;
-  // A lidar's: one sample's encoded size.
+  // A lidar's: one sample's encoded size. A stills camera's: one still's JPEG size.
   std::uint64_t encoded_bytes = 0;
+  // A camera in stills mode: `rate_hz` is its still_rate_hz, `prepared_width` and
+  // `prepared_height` the still's size, and none of crf, max_bitrate_kbps or replay_max_mb is
+  // read. `still_as_published` is whether the still is the published JPEG, sent as it came.
+  bool stills = false;
+  bool still_as_published = false;
+  int still_jpeg_quality = 0;
   // A camera's: what one sample prepares to, 0 by 0 when it could not be, and the
   // crf in force.
   std::uint16_t prepared_width = 0;
@@ -547,10 +553,12 @@ constexpr double kMediaBandwidthWarnBytesPerSecond = 2.0 * 1024 * 1024;
 Check CheckMediaBandwidth(const std::vector<MediaSensorFacts>& facts);
 
 // Whether the binary `ffmpeg_path` names can encode the configured cameras.
-// FATAL only with a camera configured: without one nothing runs it, and a robot
-// that records no video needs no ffmpeg.
+// FATAL only with a camera that records video configured: without one nothing runs
+// it, and a robot that records no video needs no ffmpeg.
 struct CameraEncoderFacts {
+  // Cameras that record video, and cameras in stills mode.
   std::size_t cameras = 0;
+  std::size_t stills_cameras = 0;
   std::string ffmpeg_path;
   // c3d::ProbeFfmpeg's answer: empty when it runs and lists libx264.
   std::string problem;

@@ -113,11 +113,12 @@ class HeldRecords {
 };
 
 struct CameraStats {
-  // Access units a chunk took, and their encoded bytes.
+  // Access units a chunk took, or stills a batch took, and their encoded bytes.
   std::uint64_t frames = 0;
   std::uint64_t bytes = 0;
   std::uint64_t pose_failures = 0;
-  std::uint64_t refused = 0;  // encodings we will not convert, and decode failures
+  // Encodings we will not convert, decode failures, and stills the session would not take.
+  std::uint64_t refused = 0;
   // Posed frames never fed: the encoder's queue was full, no encoder could start, or the frame
   // came while a restart's backoff ran.
   std::uint64_t dropped_backlog = 0;
@@ -216,6 +217,11 @@ class ReplayStore {
 // One configured camera: the rate gate, the frame preparation, the encoder and the per-sensor
 // counters.
 //
+// In stills mode there is no encoder: each message the gate admits becomes one JPEG, handed to the
+// session on the callback thread. A CompressedImage that is already a JPEG no wider than
+// max_width_px, and not one the platform would refuse for its zero padding, is sent as published;
+// anything else is converted as a video frame is and encoded at still_jpeg_quality.
+//
 // The encoder runs on threads of its own and hands each frame back as an access unit; this class
 // pairs each with the pose and time its frame was fed with, and records it into the session. The
 // node's one callback thread feeds, starts and stops the encoder; the encoder's reader thread
@@ -264,8 +270,9 @@ class CameraCapture {
   void HandleCameraInfo(const sensor_msgs::msg::CameraInfo& info,
                         const MediaEnvironment& environment);
 
-  // True when a frame was fed to the encoder; false also for one held for its pose, which
-  // ServiceHeld feeds. Its access unit reaches the session from the encoder's reader thread.
+  // True when a frame was fed to the encoder, or in stills mode when a still reached the session;
+  // false also for one held for its pose, which ServiceHeld feeds. A frame's access unit reaches
+  // the session from the encoder's reader thread.
   // `type` is the graph's type name, so a topic that changes publisher mid-run is handled rather
   // than assumed.
   bool Handle(const std::string& type, const rclcpp::SerializedMessage& message,
@@ -280,6 +287,13 @@ class CameraCapture {
   // step with the run silently.
   bool PrepareFrame(const std::string& type, const rclcpp::SerializedMessage& message,
                     PreparedFrame* out, std::string* why) const;
+
+  // What a camera in stills mode WOULD send for one message, by the code path the run takes, with
+  // no gate, no pose, no session and no counter touched: the still's size in pixels and in bytes,
+  // and whether it is the published JPEG, sent as it came, or one encoded here.
+  bool MeasureStill(const std::string& type, const rclcpp::SerializedMessage& message,
+                    std::uint32_t* width, std::uint32_t* height, std::uint64_t* bytes,
+                    bool* as_published, std::string* why) const;
 
   // Finish(timeout_s), then releases the instance, so there is no encoder afterwards and the next
   // frame starts a new one with a keyframe. The last access units reach the session before this
@@ -314,6 +328,21 @@ class CameraCapture {
                          std::string* why) const;
   bool Emit(const std_msgs::msg::Header& header, PreparedFrame frame,
             const MediaEnvironment& environment, SessionRunner& runner);
+  // A camera in stills mode: Handle, to the point a still is offered for its pose.
+  bool HandleStill(const std::string& type, const rclcpp::SerializedMessage& message,
+                   const MediaEnvironment& environment, SessionRunner& runner);
+  // A CompressedImage as a still: `jpeg` when it is a JPEG that can be sent as published;
+  // otherwise `frame`, to be encoded, with `jpeg` left empty.
+  bool PrepareCompressedStill(const sensor_msgs::msg::CompressedImage& compressed,
+                              std::string* jpeg, PreparedFrame* frame, std::string* why) const;
+  // One still: `jpeg` as it is sent, or empty, when `frame` is encoded once the still is posed.
+  bool EmitStill(const std_msgs::msg::Header& header, std::string jpeg, PreparedFrame frame,
+                 const MediaEnvironment& environment, SessionRunner& runner);
+  // The frame a record is posed in; false, counted and said once, when there is none.
+  bool ResolveFrame(const std_msgs::msg::Header& header, const MediaEnvironment& environment,
+                    std::string* frame_id);
+  // Says once that the CameraInfo topic a session's first record looked to has no publisher.
+  void WarnOfSilentCameraInfo(const c3d::CameraFov& fov, const MediaEnvironment& environment);
   // The rate gate on the message's arrival, saying once when its stamp is zero.
   bool AcceptHeader(const std_msgs::msg::Header& header, const MediaEnvironment& environment);
   // One posed frame: the restart rules, then the encoder. True when the encoder took it.

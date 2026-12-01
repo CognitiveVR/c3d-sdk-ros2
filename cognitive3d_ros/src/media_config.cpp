@@ -85,8 +85,24 @@ std::string ValidateCameraConfig(const CameraConfig& camera) {
     return where + "topic is unset: a name in `cameras` with no topic records nothing while the "
                    "run looks configured";
   }
+  if (camera.mode != "video" && camera.mode != "stills") {
+    return where + "mode must be 'video' or 'stills', got '" + camera.mode + "'";
+  }
   if (!Finite(camera.rate_hz) || camera.rate_hz <= 0.0) {
     return where + "rate_hz must be a positive number of frames per second";
+  }
+  if (!Finite(camera.still_rate_hz) || camera.still_rate_hz <= 0.0 ||
+      camera.still_rate_hz > kMaxStillRateHz) {
+    std::ostringstream os;
+    os << where << "still_rate_hz must be above 0 and at most " << kMaxStillRateHz
+       << " stills per second, got " << camera.still_rate_hz
+       << "; each still is stored as a record of its own, so a camera that needs more is "
+          "recorded as video";
+    return os.str();
+  }
+  if (camera.still_jpeg_quality < 1 || camera.still_jpeg_quality > 100) {
+    return where + "still_jpeg_quality must be from 1 to 100, got " +
+           std::to_string(camera.still_jpeg_quality);
   }
   if (camera.preset != "ultrafast" && camera.preset != "veryfast") {
     return where + "preset must be 'ultrafast' or 'veryfast', got '" + camera.preset + "'";
@@ -136,10 +152,14 @@ std::string FfmpegProblem(const std::string& ffmpeg_path, const std::string& why
 
 std::string ProbeCameraEncoders(const std::string& ffmpeg_path,
                                 const std::vector<CameraConfig>& cameras, std::string* version) {
+  bool any_video = false;
+  for (const CameraConfig& camera : cameras) any_video = any_video || !camera.stills();
+  if (!any_video) return "";
   const std::string unusable = c3d::ProbeFfmpeg(ffmpeg_path, version);
   if (!unusable.empty()) return unusable;
   std::set<std::tuple<std::string, int, int>> probed;
   for (const CameraConfig& camera : cameras) {
+    if (camera.stills()) continue;
     if (!probed.emplace(camera.preset, camera.crf, camera.max_bitrate_kbps).second) continue;
     c3d::H264EncoderSettings settings;
     settings.ffmpeg_path = ffmpeg_path;
