@@ -735,6 +735,47 @@ TEST_F(CameraStillSessionTest, WhatIsNotASendableStillIsDroppedAndCounted) {
   EXPECT_EQ(packed.payload().getStills()[0].getSeq(), 0u);
 }
 
+// The platform refuses a whole batch over a camera id or a frame id longer than 256 bytes. A still
+// from a camera so named is not taken; one with such a frame id is sent without it.
+TEST_F(CameraStillSessionTest, AnIdLongerThanThePlatformTakesNeverReachesABatch) {
+  Build();
+  const std::uint64_t dropped_before = session_->stats().records_dropped;
+  EXPECT_FALSE(Record(std::string(kMaxSensorIdBytes + 1, 'c'), RealJpeg()));
+  EXPECT_FALSE(Record("", RealJpeg()));
+  EXPECT_EQ(session_->stats().records_dropped, dropped_before + 2);
+  EXPECT_TRUE(Record(std::string(kMaxSensorIdBytes, 'c'), RealJpeg()));
+
+  EXPECT_TRUE(session_->RecordCameraStill("left", 1788383013123ull,
+                                          std::string(kMaxSensorIdBytes + 1, 'f'), SomePose(),
+                                          CameraFov{}, RealJpeg()));
+  EXPECT_TRUE(session_->RecordCameraStill("left", 1788383013223ull,
+                                          std::string(kMaxSensorIdBytes, 'f'), SomePose(),
+                                          CameraFov{}, RealJpeg()));
+  session_->Flush();
+  session_->PumpUploads();
+  ASSERT_EQ(StillRequests().size(), 2u);
+  for (const auto& request : StillRequests()) {
+    PackedStills packed(request.body);
+    const auto payload = packed.payload();
+    EXPECT_LE(std::string(payload.getCameraId().cStr()).size(), kMaxSensorIdBytes);
+    if (std::string(payload.getCameraId().cStr()) != "left") continue;
+    ASSERT_EQ(payload.getStills().size(), 2u);
+    EXPECT_FALSE(payload.getStills()[0].hasFrameId());
+    ASSERT_TRUE(payload.getStills()[1].hasFrameId());
+    EXPECT_EQ(std::string(payload.getStills()[1].getFrameId().cStr()).size(), kMaxSensorIdBytes);
+  }
+}
+
+// A caller that has the packed length already hands it in, and it is the one the rule reads.
+TEST(StillBatchAssembler, APackedLengthHandedInIsTheOneUsed) {
+  StillBatchAssembler stills("left");
+  CameraStill padded = StillOf(PaddedJpeg(2 * 1024 * 1024));
+  padded.packed_bytes = padded.jpeg.size();  // claims it does not pack at all
+  bool appended = false;
+  stills.Append(std::move(padded), 10.0, &appended);
+  EXPECT_TRUE(appended);
+}
+
 TEST_F(CameraStillSessionTest, AnUnusableFieldOfViewIsSentAsNoneAndSaidOnce) {
   Build();
   EXPECT_TRUE(Record("left", RealJpeg(), 1788383013123ull, CameraFov{200.0f, 45.0f}));

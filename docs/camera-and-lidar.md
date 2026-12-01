@@ -15,7 +15,7 @@ platform stores apart from video. See [Record a camera as stills](#record-a-came
 
 Name each camera in `cameras` and give it a topic. The name is a label you choose: it is the camera
 id on every stored chunk and keys the camera's counters, so a robot whose topic is renamed keeps
-its history joined. It must not be empty or contain `.` or `/`.
+its history joined. It must not be empty, contain `.` or `/`, or be longer than 256 bytes.
 
 ```yaml
 /**:
@@ -74,15 +74,17 @@ of view and its tf frame.
   a JPEG its driver padded with more than about a megabyte of zeros, which the platform does not
   take as published. The depth encodings are refused, as for video.
 
-A stills camera reads `still_rate_hz` in place of `rate_hz`, and none of `preset`, `crf`,
-`max_bitrate_kbps` or `replay_max_mb`. It runs no encoder, so a robot whose cameras all record
-stills needs no `ffmpeg`.
+A stills camera uses `still_rate_hz` in place of `rate_hz`, and none of `preset`, `crf`,
+`max_bitrate_kbps` or `replay_max_mb`. Configure still checks every camera setting in either mode,
+so a value left over from the other mode has to be a valid one. A stills camera runs no encoder,
+so a robot whose cameras all record stills needs no `ffmpeg`.
 
 The platform stores each still as a record of its own, where a video chunk holds every frame of 3
 seconds. That is why the rate is capped at 10 stills per second and defaults to 1: use stills for
 a view you want to look at now and then, and video for one you want to play back. The platform
-takes a still of at most 12,451,840 bytes; a larger one is dropped and counted in the camera's
-`refused` series.
+takes a still of at most 12,451,840 bytes. A published JPEG larger than that is encoded again at
+`still_jpeg_quality`, and a still that is larger once encoded is dropped and counted in the
+camera's `refused` series; `doctor` fails such a camera.
 
 Stills are numbered per camera from 0 each session and sent in batches: a batch closes 3 seconds
 after its first still, at 100 stills, or before it would pass 8 MiB. A still's number is never
@@ -482,7 +484,8 @@ shorter than 3 seconds.
 
 Configure refuses, naming the parameter:
 
-- a name in `cameras` or `lidars` that is empty, contains `.` or `/`, or appears twice
+- a name in `cameras` or `lidars` that is empty, contains `.` or `/`, is longer than 256 bytes,
+  or appears twice
 - a `camera.<name>.*` or `lidar.<name>.*` key whose name is not in `cameras` or `lidars`, or whose
   field is not one the camera or lidar has, such as `hfov_deg` for `hfov_degrees` or a lidar
   `qos.*` key
@@ -557,7 +560,7 @@ series, except where a row says otherwise:
 | `c3d.camera.<name>.frames`, `c3d.lidar.<name>.scans` | Frames or stills, and scans or clouds, stored |
 | `c3d.camera.<name>.bytes`, `c3d.lidar.<name>.bytes` | Bytes of encoded video, stills, scan or cloud data stored |
 | `c3d.camera.<name>.pose_failures`, `c3d.lidar.<name>.pose_failures` | Records dropped because their pose could not be looked up |
-| `c3d.camera.<name>.refused`, `c3d.lidar.<name>.refused` | Messages the node would not encode or could not read |
+| `c3d.camera.<name>.refused`, `c3d.lidar.<name>.refused` | Messages the node would not encode or could not read, and stills the session did not take |
 | `c3d.camera.<name>.dropped_backlog` | Frames the encoder could not take: its queue was full, no encoder could start, or the frame came during the 5 seconds after an encoder crashed or was killed, when none is started |
 | `c3d.camera.<name>.dropped_at_stop` | Frames the encoder had accepted and could not finish when it was stopped. Counted since the node was configured, not since the session started, because the stop that ends a session comes after that session's last sample |
 | `c3d.camera.<name>.dropped_no_session` | Encoded frames that arrived when no session was open. Counted since the node was configured, for the same reason. It reads 0 when the node stops the encoder before it ends a session, as it does on every path |

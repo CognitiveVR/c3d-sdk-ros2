@@ -342,6 +342,7 @@ void CameraCapture::Reset() {
   held_.Clear();
   frame_id_warned_ = false;
   refusal_warned_ = false;
+  still_refusal_warned_ = false;
   unstamped_warned_ = false;
   start_warned_ = false;
   chunk_warned_ = false;
@@ -490,13 +491,21 @@ bool CameraCapture::EmitStill(const std_msgs::msg::Header& header, std::string j
       AddToStats(&CameraStats::bytes, bytes);
     } else {
       AddToStats(&CameraStats::refused);
-      if (!refusal_warned_ && environment.warn_once) {
-        refusal_warned_ = true;
-        environment.warn_once("camera '" + config_.name + "' on " + config_.topic +
-                              ": a still of " + std::to_string(bytes) + " bytes was not "
-                              "recorded. A still is a JPEG of at most " +
-                              std::to_string(c3d::kMaxStillBytes) + " bytes; set camera." +
-                              config_.name + ".max_width_px or lower still_jpeg_quality");
+      if (!still_refusal_warned_ && environment.warn_once) {
+        still_refusal_warned_ = true;
+        const std::string camera = "camera '" + config_.name + "' on " + config_.topic + ": ";
+        if (bytes == 0) {
+          environment.warn_once(camera + "a frame could not be encoded as a JPEG, so its still "
+                                         "was not recorded");
+        } else if (bytes > c3d::kMaxStillBytes) {
+          environment.warn_once(camera + "a still of " + std::to_string(bytes) + " bytes was "
+                                "not recorded. A still is a JPEG of at most " +
+                                std::to_string(c3d::kMaxStillBytes) + " bytes; set camera." +
+                                config_.name + ".max_width_px or lower still_jpeg_quality");
+        } else {
+          environment.warn_once(camera + "the session did not take a still of " +
+                                std::to_string(bytes) + " bytes; see c3d.records_dropped");
+        }
       }
     }
     if (first_of_session) WarnOfSilentCameraInfo(fov, environment);
@@ -1210,6 +1219,13 @@ bool CameraCapture::MeasureStill(const std::string& type,
   if (jpeg.empty()) jpeg = JpegOf(frame, config_.still_jpeg_quality);
   if (!c3d::JpegFrameSize(jpeg, width, height)) {
     *why = "the frame could not be encoded as a JPEG";
+    return false;
+  }
+  // What the session refuses is refused here, or doctor would pass a camera that records nothing.
+  if (jpeg.size() > c3d::kMaxStillBytes) {
+    *why = "one still is " + std::to_string(jpeg.size()) + " bytes as JPEG, and the platform "
+           "takes a still of at most " + std::to_string(c3d::kMaxStillBytes) + " bytes. Set "
+           "camera." + config_.name + ".max_width_px or lower still_jpeg_quality";
     return false;
   }
   *bytes = jpeg.size();

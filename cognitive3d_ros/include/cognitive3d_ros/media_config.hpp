@@ -16,8 +16,9 @@ struct CameraConfig {
   std::string name;
   std::string topic;
   // "video" records H.264 chunks; "stills" records JPEG stills, which the platform stores apart
-  // from video under the same camera id. Stills read none of rate_hz, preset, crf,
-  // max_bitrate_kbps or replay_max_mb, and run no encoder.
+  // from video under the same camera id. Stills use none of rate_hz, preset, crf,
+  // max_bitrate_kbps or replay_max_mb, and run no encoder. Every setting is validated in either
+  // mode.
   std::string mode = "video";
   double rate_hz = 30.0;
   // Stills a second in stills mode, above 0 and at most kMaxStillRateHz.

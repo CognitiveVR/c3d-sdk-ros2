@@ -19,6 +19,8 @@ marks as provisional may change in a minor release, and its entry here says how 
   [Record a camera as stills](docs/camera-and-lidar.md#record-a-camera-as-stills).
 - Session properties per camera `c3d.ros.camera.<name>.mode`, and for a stills camera
   `.jpeg_quality`, with `.codec` reading `jpeg`.
+- Configure refuses a camera or lidar name longer than 256 bytes, the longest id the platform
+  takes: every object of a longer one would be refused.
 - `ffmpeg_path`, the encoder binary, default `ffmpeg`, and per camera `camera.<name>.preset`,
   `camera.<name>.crf` and `camera.<name>.max_bitrate_kbps`, up to 1,000,000.
 - Session properties per camera `c3d.ros.camera.<name>.codec`, `.preset`, `.crf`,

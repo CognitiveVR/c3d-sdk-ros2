@@ -130,6 +130,15 @@ bool UsableSensorName(const std::string& name) {
          name.find('/') == std::string::npos;
 }
 
+// A camera's or a lidar's name is its id on the wire, and the platform refuses every object of one
+// whose id is longer than c3d::kMaxSensorIdBytes. Empty when `name` fits.
+std::string WireIdTooLong(const std::string& list, const std::string& name) {
+  if (name.size() <= c3d::kMaxSensorIdBytes) return "";
+  return list + " contains a name of " + std::to_string(name.size()) + " bytes, '" +
+         name.substr(0, 24) + "...': a name is the id on the wire, and the platform takes one of "
+         "at most " + std::to_string(c3d::kMaxSensorIdBytes) + " bytes";
+}
+
 constexpr const char* kTopicConfigBlock = "topic_config";
 
 // The refusal for a `topic_config` key under none of the keys the `topics` entries give. Nothing
@@ -1005,6 +1014,10 @@ bool Cognitive3DNode::LoadMediaConfig(std::string* error) {
       }
       return false;
     }
+    if (const std::string too_long = WireIdTooLong("cameras", name); !too_long.empty()) {
+      if (error) *error = too_long;
+      return false;
+    }
     if (!cameras_listed.insert(name).second) {
       if (error) *error = "cameras names '" + name + "' twice";
       return false;
@@ -1049,6 +1062,10 @@ bool Cognitive3DNode::LoadMediaConfig(std::string* error) {
                  "': a lidar name must be non-empty and carry no '.' or '/', because it is both "
                  "a parameter key (lidar.<name>.topic) and the sensorId on the wire";
       }
+      return false;
+    }
+    if (const std::string too_long = WireIdTooLong("lidars", name); !too_long.empty()) {
+      if (error) *error = too_long;
       return false;
     }
     if (!lidars_listed.insert(name).second) {

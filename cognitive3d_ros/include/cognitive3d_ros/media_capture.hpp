@@ -290,7 +290,8 @@ class CameraCapture {
 
   // What a camera in stills mode WOULD send for one message, by the code path the run takes, with
   // no gate, no pose, no session and no counter touched: the still's size in pixels and in bytes,
-  // and whether it is the published JPEG, sent as it came, or one encoded here.
+  // and whether it is the published JPEG, sent as it came, or one encoded here. False, with why,
+  // for a message the run would record no still from.
   bool MeasureStill(const std::string& type, const rclcpp::SerializedMessage& message,
                     std::uint32_t* width, std::uint32_t* height, std::uint64_t* bytes,
                     bool* as_published, std::string* why) const;
@@ -375,6 +376,7 @@ class CameraCapture {
   // One per warning: a warning that shared another's flag would be silenced by it.
   bool frame_id_warned_ = false;
   bool refusal_warned_ = false;
+  bool still_refusal_warned_ = false;
   bool unstamped_warned_ = false;
   bool start_warned_ = false;
   bool chunk_warned_ = false;

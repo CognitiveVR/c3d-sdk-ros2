@@ -1521,6 +1521,51 @@ TEST_F(MediaTest, AStillThatCannotBeMadeOrPosedIsCountedAndNotSent) {
   EXPECT_EQ(capture->stats().frames, 0u);
 }
 
+// A still larger than the platform takes is refused by the run, counted and said with its size;
+// doctor's measurement refuses the same message, and a frame the JPEG encoder cannot take is said
+// as that, not as a size.
+TEST_F(MediaTest, AStillTooLargeOrUnencodableIsRefusedAndSaidForWhatItIs) {
+  CameraConfig config = StillsCamera();
+  config.max_width_px = 0;
+  config.still_jpeg_quality = 100;
+  auto capture = OnFakes(config);
+  // A depth frame first: its warning must not silence the still's.
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image",
+                               Serialize(MakeImage(32, 32, "32FC1", "camera_link")),
+                               environment_, *runner_));
+  ASSERT_EQ(warnings_.size(), 1u);
+
+  const auto huge = Serialize(NoisyImage(3000, 3000));
+  EXPECT_FALSE(capture->Handle("sensor_msgs/msg/Image", huge, environment_, *runner_));
+  ASSERT_EQ(runner_->stills().size(), 1u);
+  EXPECT_FALSE(runner_->stills()[0].kept);
+  EXPECT_GT(runner_->stills()[0].jpeg.size(), c3d::kMaxStillBytes);
+  EXPECT_EQ(capture->stats().refused, 2u);
+  EXPECT_EQ(capture->stats().frames, 0u);
+  ASSERT_EQ(warnings_.size(), 2u);
+  EXPECT_NE(warnings_[1].find("at most 12451840 bytes"), std::string::npos) << warnings_[1];
+  EXPECT_NE(warnings_[1].find("max_width_px"), std::string::npos) << warnings_[1];
+
+  std::uint32_t width = 0, height = 0;
+  std::uint64_t bytes = 0;
+  bool as_published = false;
+  std::string why;
+  EXPECT_FALSE(capture->MeasureStill("sensor_msgs/msg/Image", huge, &width, &height, &bytes,
+                                     &as_published, &why));
+  EXPECT_NE(why.find("at most 12451840 bytes"), std::string::npos) << why;
+
+  // Wider than a JPEG can be: the encoder refuses it, and the warning says so.
+  auto wide = OnFakes(config);
+  warnings_.clear();
+  EXPECT_FALSE(wide->Handle("sensor_msgs/msg/Image", Serialize(MakeImage(65520, 2, "rgb8")),
+                            environment_, *runner_));
+  EXPECT_EQ(wide->stats().refused, 1u);
+  ASSERT_EQ(warnings_.size(), 1u);
+  EXPECT_NE(warnings_[0].find("could not be encoded as a JPEG"), std::string::npos)
+      << warnings_[0];
+  EXPECT_EQ(warnings_[0].find("12451840"), std::string::npos) << warnings_[0];
+}
+
 // What doctor reports for a stills camera is what the run would send.
 TEST_F(MediaTest, AStillIsMeasuredByTheCodePathTheRunTakes) {
   CameraConfig config = StillsCamera();

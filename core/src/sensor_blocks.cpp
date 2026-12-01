@@ -258,7 +258,8 @@ std::vector<CameraStillBatchRecord> StillBatchAssembler::Append(CameraStill stil
   if (still.jpeg.empty() || still.jpeg.size() > kMaxStillBytes || next_seq_ > kMaxStillSeq) {
     return {};
   }
-  const std::uint64_t packed = PackedBytes(still.jpeg);
+  const std::uint64_t packed =
+      still.packed_bytes != 0 ? still.packed_bytes : PackedBytes(still.jpeg);
   if (StillsPackTooSmall(still.jpeg.size(), packed)) return {};
   std::vector<CameraStillBatchRecord> out;
   if (open_ && (open_->bytes + still.jpeg.size() > kStillBatchMaxBytes ||

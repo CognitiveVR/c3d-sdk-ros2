@@ -2283,7 +2283,8 @@ bool Session::RecordCameraStill(const std::string& camera_id, std::uint64_t time
   CameraStill still;
   still.time_ms = time_ms;
   still.pose = pose;
-  still.frame_id = frame_id;
+  // The platform refuses a batch over a frame id longer than this; a still without one is kept.
+  if (frame_id.size() <= kMaxSensorIdBytes) still.frame_id = frame_id;
   if (fov_known) {
     still.hfov_deg = fov.hfov_deg;
     still.vfov_deg = fov.vfov_deg;
@@ -2292,12 +2293,15 @@ bool Session::RecordCameraStill(const std::string& camera_id, std::uint64_t time
   // still whose stated size is not its JPEG's.
   const bool is_jpeg = JpegFrameSize(jpeg, &still.width, &still.height);
   const bool wall_clock = time_ms >= kEarliestStillMs && time_ms <= kLatestStillMs;
+  const bool camera_named = !camera_id.empty() && camera_id.size() <= kMaxSensorIdBytes;
+  // Scanned here, outside the lock: it reads every byte of the still.
+  still.packed_bytes = is_jpeg ? PackedBytes(jpeg) : 0;
   bool warn_fov = false;
   bool appended = false;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     if (!impl_->active) return false;
-    if (!is_jpeg || !wall_clock) {
+    if (!is_jpeg || !wall_clock || !camera_named) {
       ++impl_->stats.records_dropped;
       return false;
     }

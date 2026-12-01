@@ -228,10 +228,11 @@ class Session {
   //
   // False, with the still counted in Stats::records_dropped, when `jpeg` is not a JPEG
   // file with a frame header, is larger than kMaxStillBytes, is so padded with zeros
-  // that the platform would refuse it (StillsPackTooSmall), or `time_ms` is not a
-  // wall-clock time the platform takes; false and uncounted when no session is active.
-  // `fov` is treated as RecordCameraAccessUnit treats a chunk's. An empty `frame_id` is
-  // not sent.
+  // that the platform would refuse it (StillsPackTooSmall), `time_ms` is not a
+  // wall-clock time the platform takes, or `camera_id` is empty or longer than
+  // kMaxSensorIdBytes; false and uncounted when no session is active. `fov` is treated
+  // as RecordCameraAccessUnit treats a chunk's. A `frame_id` that is empty or longer
+  // than kMaxSensorIdBytes is not sent.
   bool RecordCameraStill(const std::string& camera_id, std::uint64_t time_ms,
                          const std::string& frame_id, const Pose& pose, const CameraFov& fov,
                          std::string jpeg);

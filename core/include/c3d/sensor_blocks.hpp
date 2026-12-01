@@ -49,6 +49,8 @@ constexpr std::uint64_t kStillBatchMaxBytes = 8ull * 1024 * 1024;
 constexpr double kStillBatchSeconds = 3.0;
 // The most a still's per-camera number can be: the platform stores it as a signed 32-bit integer.
 constexpr std::uint32_t kMaxStillSeq = 2147483647u;
+// The longest camera id, lidar id or frame id the platform takes, in bytes.
+constexpr std::size_t kMaxSensorIdBytes = 256;
 
 // The length Cap'n Proto's packed encoding gives `data` laid out from a word boundary, as a
 // message's Data field is. Packing shortens runs of zero bytes and leaves everything else its
@@ -217,6 +219,8 @@ struct CameraStill {
   std::uint32_t width = 0, height = 0;     // the JPEG frame header's
   float hfov_deg = 0.0f, vfov_deg = 0.0f;  // 0 by 0 is not recorded, as in CameraFov
   std::string jpeg;
+  // PackedBytes(jpeg) when the caller has it already; 0 has StillBatchAssembler compute it.
+  std::uint64_t packed_bytes = 0;
 };
 
 struct CameraStillBatchRecord {
