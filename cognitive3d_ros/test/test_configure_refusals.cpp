@@ -241,6 +241,41 @@ TEST_F(ConfigureRefusals, ARemovedKeyIsRefusedNamingItAsRemoved) {
   }
 }
 
+// A 1.x params file carries several removed keys at once: one refusal names them all, so the
+// file is corrected in one pass rather than a configure per key.
+TEST_F(ConfigureRefusals, EveryRemovedKeyAFileSetsIsNamedInOneRefusal) {
+  {
+    auto parameters = SharedNodeParameters();
+    parameters.push_back(rclcpp::Parameter("lidar_flush_bytes", 4096));
+    parameters.push_back(rclcpp::Parameter("camera_flush_s", 3.0));
+    parameters.push_back(rclcpp::Parameter("lidar_flush_s", 3.0));
+    parameters.push_back(rclcpp::Parameter("camera.front.format", std::string("jpeg")));
+    const auto node = MakeNode(parameters);
+    const std::string refusal = Configure(*node);
+    EXPECT_EQ(refusal.rfind("camera_flush_s, lidar_flush_s, lidar_flush_bytes were removed: ", 0),
+              0u)
+        << refusal;
+    EXPECT_NE(refusal.find("Delete the keys. camera.front.format was removed: a camera is "
+                           "recorded as H.264 video"),
+              std::string::npos)
+        << refusal;
+    EXPECT_EQ(refusal.find("camera_flush_bytes"), std::string::npos) << refusal;
+  }
+  {
+    auto parameters = SharedNodeParameters();
+    parameters.push_back(rclcpp::Parameter("camera.front.jpeg_quality", 80));
+    parameters.push_back(rclcpp::Parameter("camera.front.format", std::string("jpeg")));
+    const auto node = MakeNode(parameters);
+    const std::string refusal = Configure(*node);
+    EXPECT_EQ(refusal.rfind("camera.front.format, camera.front.jpeg_quality were removed: a "
+                            "camera is recorded as H.264 video",
+                            0),
+              0u)
+        << refusal;
+    EXPECT_NE(refusal.find("Delete the keys"), std::string::npos) << refusal;
+  }
+}
+
 // A camera's field of view is two full angles or none. One angle alone is half a frustum, and an
 // angle of 0 or less, 180 or more, or not a number is not a camera's: each is refused naming the
 // parameter rather than sent as a frustum nobody measured, or silently as none.

@@ -37,6 +37,10 @@ constexpr std::uint64_t kMaxScanBlockCodeBytes = 8ull * 1024 * 1024;
 // The most one encoded cloud may hold, which a lidar's pointcloud.max_points is bounded to by
 // pointcloud::MaxPointsWithin: a cloud this large is an object of its own.
 constexpr std::uint64_t kMaxCloudBytes = 8ull * 1024 * 1024;
+// The most scans a block or clouds an object holds before it is closed, whatever the stamps do.
+// Each costs up to 64 bytes of time, seq and pose beside its codes, so they stay near 1 MiB and
+// the whole under kMaxObjectBytes.
+constexpr std::size_t kMaxBlockEntries = 16384;
 // The idle closes have no constant here: the caller passes them in from its configuration.
 
 // A batch of camera stills is one request. The platform takes at most kMaxStillsPerBatch stills in
@@ -153,11 +157,11 @@ class ScanBlockAssembler {
   // `rays` of them. Closes the open block first when entry.time_ms >= start_ms +
   // kScanBlockMilliseconds, when scanblock::GeometryOf(scan) differs from the block's (ray count
   // included; time_increment and scan_time never: they travel per scan), when the scan's
-  // intensity presence differs from the block's, when frame_id differs, or when the scan would
+  // intensity presence differs from the block's, when frame_id differs, when the scan would
   // take the block's codes -- 2 bytes a ray, twice that with intensities -- past
-  // kMaxScanBlockCodeBytes; then appends. A scan with no ranges, or with more than
-  // scanblock::kMaxRaysPerScan, is refused: nothing is returned or appended and the idle time does
-  // not restart. The caller counts the refusal as a drop.
+  // kMaxScanBlockCodeBytes, or when the block holds kMaxBlockEntries scans; then appends. A scan
+  // with no ranges, or with more than scanblock::kMaxRaysPerScan, is refused: nothing is returned
+  // or appended and the idle time does not restart. The caller counts the refusal as a drop.
   std::vector<ScanBlockRecord> Append(const SensorEntry& entry, const std::string& frame_id,
                                       const LaserScanData& scan, double now_steady);
   // Closes the open block once `idle_s` have passed since the last Append.
@@ -192,9 +196,10 @@ class CloudObjectAssembler {
  public:
   explicit CloudObjectAssembler(std::string sensor_id);
   // Closes the open object first when bytes + cloud.data.size() > kCloudObjectMaxBytes, when
-  // entry.time_ms >= start_ms + kCloudObjectMilliseconds, or when any format field or frame_id
-  // differs; appends; then closes again at once if the object has reached the cap, which a cloud
-  // as large as the cap does alone. Returns 0, 1 or 2 objects.
+  // entry.time_ms >= start_ms + kCloudObjectMilliseconds, when it holds kMaxBlockEntries clouds,
+  // or when any format field or frame_id differs; appends; then closes again at once if the
+  // object has reached the byte cap, which a cloud as large as the cap does alone. Returns 0, 1
+  // or 2 objects.
   std::vector<CloudObjectRecord> Append(const SensorEntry& entry, const std::string& frame_id,
                                         const EncodedPointCloud& cloud, double now_steady);
   // Closes the open object once `idle_s` have passed since the last Append.

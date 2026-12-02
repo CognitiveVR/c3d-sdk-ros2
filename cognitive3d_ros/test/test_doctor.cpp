@@ -613,6 +613,16 @@ TEST(DoctorChecks, TheCameraEncoderCheckIsFatalOnlyWhenACameraIsConfigured) {
   EXPECT_EQ(refused[0].severity, Severity::kFatal);
   EXPECT_EQ(refused[0].detail,
             cognitive3d_ros::FfmpegProblem("/nonexistent", "cannot run /nonexistent"));
+
+  // An encode failure's reason holds "; " and ffmpeg's stderr: still one check, nothing cut.
+  const std::string encode_failure = cognitive3d_ros::FfmpegProblem(
+      "ffmpeg", "it cannot encode camera 'front' (preset ultrafast, crf 28): ffmpeg exited 1; 2 "
+                "accepted frames never came back as access units; stderr: Unknown encoder");
+  const auto encode_refused =
+      ChecksForConfigurationRefusal(encode_failure + ". " + cognitive3d_ros::kFfmpegRemedy);
+  ASSERT_EQ(encode_refused.size(), 1u);
+  EXPECT_EQ(encode_refused[0].name, "camera encoder");
+  EXPECT_EQ(encode_refused[0].detail, encode_failure);
   EXPECT_NE(refused[0].remedy.find("sudo apt install ffmpeg"), std::string::npos);
 }
 

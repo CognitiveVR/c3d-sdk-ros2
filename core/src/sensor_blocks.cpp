@@ -122,7 +122,8 @@ std::vector<ScanBlockRecord> ScanBlockAssembler::Append(const SensorEntry& entry
   if (open_ && (entry.time_ms >= open_->start_ms + kScanBlockMilliseconds ||
                 !(scanblock::GeometryOf(scan) == scanblock::GeometryOf(open_->scans.front())) ||
                 intensities != open_->intensities || frame_id != open_->frame_id ||
-                (open_->scans.size() + 1) * code_bytes > kMaxScanBlockCodeBytes)) {
+                (open_->scans.size() + 1) * code_bytes > kMaxScanBlockCodeBytes ||
+                open_->scans.size() >= kMaxBlockEntries)) {
     out = TakeOpen(open_);
   }
   if (!open_) {
@@ -163,6 +164,7 @@ std::vector<CloudObjectRecord> CloudObjectAssembler::Append(const SensorEntry& e
   std::vector<CloudObjectRecord> out;
   if (open_ && (open_->bytes + cloud.data.size() > kCloudObjectMaxBytes ||
                 entry.time_ms >= open_->start_ms + kCloudObjectMilliseconds ||
+                open_->entries.size() >= kMaxBlockEntries ||
                 !SameFormat(*open_, frame_id, cloud))) {
     out = TakeOpen(open_);
   }

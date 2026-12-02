@@ -255,6 +255,7 @@ dropped, with the camera's frames until the next keyframe, and counted in
 The platform refuses an object larger than 10 MiB, and the SDK deletes an object the platform
 refuses, so it builds none that large: a chunk's `data` closes at 8 MiB, a scan block's codes at
 8 MiB, and `max_points` bounds one cloud to 8 MiB, which leaves room for the rest of the payload.
+A scan block or a cloud object also closes at 16,384 entries, which keeps the entries near 1 MiB.
 
 Camera and lidar objects upload one at a time, each naming its session id, device id, scene id,
 scene version number and SDK version. The per-sensor `seq` numbers them from 0 per camera or lidar
@@ -307,8 +308,8 @@ followed by exactly one of `scans`, a `ScanBlock`, or `clouds`, a `CloudBlock`.
 ### Laser scan blocks
 
 A `ScanBlock` holds the scans of one `LaserScan` sensor over about 3 seconds of stamps. A block
-also closes before its codes, 2 bytes a ray and twice that with intensities, would pass 8 MiB, so a
-lidar whose stamps stop advancing still makes bounded blocks. Its header is the scans' geometry,
+also closes before its codes, 2 bytes a ray and twice that with intensities, would pass 8 MiB, and
+at 16,384 scans, so a lidar whose stamps stop advancing still makes bounded blocks. Its header is the scans' geometry,
 which every scan in the block shares; a scan with different geometry, or with a different number
 of rays, starts a new block:
 
@@ -374,8 +375,8 @@ that is not finite stored as 0; there is no sentinel.
 ### Point cloud objects
 
 A `CloudBlock` holds one `PointCloud2` sensor's clouds, packed into one object that closes at 2 MiB
-of data or 5 seconds of stamps, whichever comes first. A cloud larger than 2 MiB is an object of
-its own, and its data is at most 8 MiB. The header describes every cloud in the object as written:
+of data, 5 seconds of stamps or 16,384 clouds, whichever comes first. A cloud larger than 2 MiB is
+an object of its own, and its data is at most 8 MiB. The header describes every cloud in the object as written:
 
 | field | type | what |
 | -- | -- | -- |

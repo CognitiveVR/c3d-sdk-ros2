@@ -205,7 +205,8 @@ std::string ValidateLidarConfig(const LidarConfig& lidar) {
            std::to_string(c3d::kMaxCloudBytes / (1024 * 1024)) +
            " MiB, and the platform refuses an object over " +
            std::to_string(c3d::kMaxObjectBytes / (1024 * 1024)) + " MiB. Set it to at most " +
-           std::to_string(ceiling) + ", or raise voxel_leaf_m to send fewer points";
+           std::to_string(ceiling) +
+           ", and raise voxel_leaf_m if the sensor's clouds then exceed it";
   }
   if (cloud.zstd_level < 0 || cloud.zstd_level > 22) {
     return where + "pointcloud.zstd_level must be between 0 (uncompressed) and 22";

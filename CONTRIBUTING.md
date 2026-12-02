@@ -150,12 +150,23 @@ reader to it. Update these in the same pull request as the bump:
 `git grep -n -F '<old-minor>' -- README.md docs .claude/skills`, with the old minor version such as
 `1.0`, finds them. Leave the version where it is history: every `CHANGELOG.md` entry.
 
+`main` holds one commit per release. A release reaches it as a `release/<x.y.z>` branch: one
+commit on `main` whose tree is `development`'s, merged by pull request.
+
+```bash
+git fetch origin
+git branch release/1.1.0 "$(git commit-tree 'origin/development^{tree}' -p origin/main \
+  -m '1.1.0: record at 30 Hz by default')"
+git diff --exit-code origin/development release/1.1.0
+git push origin release/1.1.0
+```
+
 The order is always bump, merge, dry run, then tag:
 
 1. In the bump pull request, also turn `## [Unreleased]` in `CHANGELOG.md` into the release's
    section, dated: `## [1.1.0] - 2026-11-02`. Add a new, empty `## [Unreleased]` above it.
-2. Once it has merged and `development` has been merged into `main`, dry-run the release on
-   `main`:
+2. Once it has merged, and the release branch made from `development` has been merged into
+   `main`, dry-run the release on `main`:
    `gh workflow run release.yml --ref main -f version=1.1.0`. The dry run makes every check the
    release makes but the date, so it can run before the heading is dated, and builds and
    smoke-tests every deb, arm64 included. It creates no release.
