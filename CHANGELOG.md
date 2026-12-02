@@ -14,7 +14,9 @@ marks as provisional may change in a minor release, and its entry here says how 
   `geometry_msgs/msg/TwistStamped` topic records `cmd.linear_mps`, the commanded speed in the
   plane in meters per second, and `cmd.angular_rps`, the commanded yaw rate in radians per second,
   at up to 30 Hz, beside the `odom.speed` and `odom.yaw_rate` the robot achieved. A second command
-  topic records as `cmd.<topic>.*`. No command topic is taken by its type: add it to `topics`.
+  topic records as `cmd.<topic>.*`. A command of zero that follows a recorded command to move is
+  recorded even when the rate would drop it, so a publisher faster than the rate that ends on one
+  stop ends its series there. No command topic is taken by its type: add it to `topics`.
   Until now such a topic was subscribed and counted, and recorded nothing. See
   [Velocity commands](docs/recording.md#velocity-commands).
 

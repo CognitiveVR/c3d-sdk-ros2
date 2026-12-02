@@ -190,7 +190,7 @@ A topic of any other type is subscribed and counted, its line in the periodic re
 | `sensor_msgs/msg/Imu` | `imu.roll_degrees`, `imu.pitch_degrees`, `imu.yaw_rate_degrees_per_second`, `imu.acceleration_meters_per_second_squared` (the magnitude, gravity included). An estimate whose covariance marks it absent (REP-145) is skipped, not recorded as zero. The IMU never feeds the pose timeline. |
 | `sensor_msgs/msg/JointState` | `joints.count`, `joints.effort_rms`, `joints.effort_max`, `joints.velocity_max` |
 | `sensor_msgs/msg/LaserScan` | `scan.range_min_meters` and `scan.range_mean_meters` over valid returns, and `scan.valid_fraction`. The ranges themselves are recorded only by a lidar stream. |
-| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_mps`, the commanded speed in the plane (meters per second, never negative), and `cmd.angular_rps`, the commanded yaw rate (radians per second, signed); see [Velocity commands](#velocity-commands) |
+| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_mps`, the commanded speed in the horizontal plane (meters per second, never negative), and `cmd.angular_rps`, the commanded yaw rate (radians per second, signed). A stop is recorded whatever the rate; see [Velocity commands](#velocity-commands) |
 | `sensor_msgs/msg/BatteryState` | `battery.percent` (0 to 100), `battery.voltage`, `battery.current`, `battery.temperature`, and the events `robot.power.status_changed` and `robot.power.health_changed` |
 | `diagnostic_msgs/msg/DiagnosticArray` | the events `robot.diagnostic.degraded` and `robot.diagnostic.recovered` when a status changes level, and `robot.diagnostic.degraded` for a status first seen unhealthy |
 | `std_msgs/msg/Float32` | one series; see [Series names](#series-names) |
@@ -207,22 +207,36 @@ from one session to the next.
 ### Velocity commands
 
 A velocity command topic is recorded only when it is in `topics`: no command topic is taken by its
-type. `cmd.linear_mps` and `cmd.angular_rps` are what the robot was told to do, in the units and
-with the signs of `odom.speed` and `odom.yaw_rate`, which are what it did. A `Twist` and a
-`TwistStamped`, which Nav2 publishes with `enable_stamped_cmd_vel`, record the same series; a
-`TwistStamped`'s own stamp is not read.
+type. `cmd.linear_mps` and `cmd.angular_rps` are what the robot was told to do, beside the
+`odom.speed` and `odom.yaw_rate` that are what it did. A `Twist` and a `TwistStamped`, which Nav2
+publishes with `enable_stamped_cmd_vel`, record the same series; a `TwistStamped`'s own stamp is
+not read.
+
+`cmd.linear_mps` is the command's speed in the horizontal plane, from its linear x and y, and is
+never negative: a reversing command is a speed. `odom.speed` is the speed in all three axes, so on
+a robot whose odometry reports vertical speed the two differ even when the command is followed
+exactly. `cmd.angular_rps` is the command's angular z, signed as `odom.yaw_rate` is.
 
 Allowlist the topic the base obeys, the last one in the chain, when you want one command to compare
 with the odometry. A second command topic records under its own name. The first command topic a
-session receives keeps `cmd.*`, and each further one records `cmd.<topic>.*`, its slashes turned
+session records keeps `cmd.*`, and each further one records `cmd.<topic>.*`, its slashes turned
 into dots: `cmd.cmd_vel_nav.linear_mps`. Which topic keeps the bare name is decided by arrival
 order in each session, so with two command topics allowlisted the bare series can belong to a
-different one from one session to the next.
+different one from one session to the next. A message with no finite value records nothing and
+takes no name.
 
-A command topic is silent while nothing commands the robot, and the node records no zero for a
-topic that has stopped. A steady command on a live topic is stored every 2 seconds, as any series
-is, so a command series with no sample for longer than that is a topic that stopped publishing,
-not a command that held. Read a gap as no command.
+A stop, a command whose recorded values are all zero, is recorded when it arrives even if the rate
+would have dropped it, so long as the last command recorded on that topic was one to move. A
+publisher faster than `rate_hz` that ends with a single zero therefore ends its series on that
+zero.
+
+A command topic is silent while nothing commands the robot, and the node records nothing for a
+topic that stops without publishing a stop. An unchanged command is stored again once 2 seconds
+have passed since its last stored sample, on the next message the rate passes: so a topic that
+keeps publishing a steady command, faster than once every 2 seconds and with a `rate_hz` of 0.5 or
+more, leaves samples a little over 2 seconds apart. A gap well beyond that is a topic that stopped
+publishing, not a command that held. A slower publisher, or a lower `rate_hz`, leaves gaps as long
+as its own period, and a held command cannot be told from silence there.
 
 ### One topic per type for odometry, IMU, joint states and scans
 
