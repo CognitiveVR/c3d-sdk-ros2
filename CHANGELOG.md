@@ -37,8 +37,6 @@ robot that records a camera or a lidar.
   [Record a camera as stills](docs/camera-and-lidar.md#record-a-camera-as-stills).
 - Session properties per camera `c3d.ros.camera.<name>.mode`, and for a stills camera
   `.jpeg_quality`, with `.codec` reading `jpeg`.
-- Configure refuses a camera or lidar name longer than 256 bytes, the longest id the platform
-  takes: every object of a longer one would be refused.
 - `ffmpeg_path`, the encoder binary, default `ffmpeg`, and per camera `camera.<name>.preset`,
   `camera.<name>.crf` and `camera.<name>.max_bitrate_kbps`, up to 1,000,000.
 - Session properties per camera `c3d.ros.camera.<name>.codec`, `.preset`, `.crf`,
@@ -66,8 +64,8 @@ robot that records a camera or a lidar.
   are deleted, and `~/diagnostics` warns once any has been.
 - Per camera, `c3d.camera.<name>.rejected_too_large` counts chunks the platform refused with a 413
   as larger than its 10 MiB, which are deleted; the first in a session is logged.
-- `lidar.<name>.pointcloud.max_points` is bounded so one cloud encodes to at most 8 MiB, about
-  1.39 million points at the defaults: configure refuses a larger value, naming the bound.
+- A scan block or a cloud object closes at 16,384 scans or clouds, so one whose stamps stop
+  advancing stays under the platform's 10 MiB.
 - `doctor`'s `camera encoder` check, which is FATAL when a camera is configured and `ffmpeg` cannot
   run, or cannot encode two small frames with a camera's `preset`, `crf` and `max_bitrate_kbps`;
   configure refuses for the same reasons. Its `camera/<name>` check reports an estimated size and
@@ -77,13 +75,16 @@ robot that records a camera or a lidar.
 
 - **BREAKING:** Camera frames are stored as 3 second H.264 chunks, encoded by the host's `ffmpeg`,
   not as JPEG frames. `camera.<name>.format` and `camera.<name>.jpeg_quality` are removed, and
-  configure now refuses a params file that sets either, naming the key, so a node configured with
+  configure now refuses a params file that sets either, naming each, so a node configured with
   them does not start. The session properties of the same names are removed too. Migrate: delete
   both keys, set `preset` and `crf` if you want other than `ultrafast` and `28`, and install
-  `ffmpeg`.
+  `ffmpeg`. A camera slower than one frame every 3 seconds starts an encoder for every frame as
+  video: give it `mode: stills`.
 - **BREAKING:** Laser scans are stored as blocks of 3 seconds of uint16 codes, 1 mm up to a
   `range_max` of 65 m and 1 cm beyond, delta coded, byte shuffled and compressed with zstd, and a
-  scan with more than 65,535 rays is refused. Migrate: read `ScanBlock` as
+  scan with more than 65,535 rays is refused. With `lidar.<name>.intensities: true`, an intensity
+  is stored as a whole number from 0 to 65,535, not as the float it was, so a driver that
+  publishes fractions from 0 to 1 stores only 0 and 1. Migrate: read `ScanBlock` as
   [Data format](docs/data-format.md#laser-scan-blocks) describes.
 - **BREAKING:** Point clouds are delta coded per plane and packed into objects that close at 2 MiB or 5
   seconds, a single cloud over 2 MiB being an object of its own, and `lidar.<name>.pointcloud.zstd_level` defaults to 3, up from 1. Migrate: read
@@ -91,7 +92,12 @@ robot that records a camera or a lidar.
   `zstd_level: 1` to keep the old level.
 - **BREAKING:** `camera_flush_s`, `camera_flush_bytes`, `lidar_flush_s` and `lidar_flush_bytes` are
   removed: a chunk, a block or an object closes by its own rule, and configure refuses a params
-  file that sets one, naming the key. Migrate: delete them.
+  file that sets any, naming each. Migrate: delete them.
+- **BREAKING:** `lidar.<name>.pointcloud.max_points` is bounded so one cloud encodes to at most
+  8 MiB, about 1.39 million points at the defaults, and configure refuses a larger value, naming
+  the bound. Migrate: set `max_points` to the bound or less.
+- **BREAKING:** Configure refuses a camera or lidar name longer than 256 bytes, the longest id the
+  platform takes: every object of a longer one would be refused. Migrate: shorten the name.
 - **BREAKING:** The camera and lidar payloads carry `formatVersion` `"2.0"`, under the schemas
   `CameraPayload` with `FrameMeta`, and `LidarPayload` with `ScanBlock` and `CloudBlock`. Migrate:
   nothing on the robot. The Cognitive3D platform reads them; a gateway of your own, set with

@@ -115,7 +115,8 @@ camera is never scaled up to it. The message names `max_width_px`, `crf` and
 real-time factor seconds on the wire. `rate_hz` caps the frames fed to the encoder, as it caps
 every sensor's records: it does not set a chunk's length, so a camera that delivers 15 frames a
 second with `rate_hz: 30` makes chunks of about 45 frames. A camera slower than one frame every 3
-seconds gets one chunk per frame. A camera whose field of view changes records the angle of each
+seconds gets one chunk per frame and a new encoder process for each, so
+[record it as stills](#record-a-camera-as-stills) instead. A camera whose field of view changes records the angle of each
 chunk's first frame. The encoder times a chunk's 3 seconds by the wall clock, so when the wall
 clock steps by more than a second while a camera records, as when NTP corrects a stale clock, the
 node restarts that camera's encoder, which starts a new chunk, and logs it once per session.
@@ -247,7 +248,8 @@ holds the geometry every scan in it shares, and every scan keeps its own `time_i
 then delta coded within each scan, byte shuffled and compressed with zstd. A scan with different
 geometry or a different number of rays starts a new block. Intensities are stored only with
 `lidar.<name>.intensities: true`, as 16-bit values in the same layout, which doubles the size of a
-scan. A scan with no ranges is skipped. One with more than 65,535 rays is refused and counted in the
+scan. Each is the driver's value rounded to a whole number from 0 to 65,535 and is not scaled, so
+a driver that publishes intensities as fractions from 0 to 1 stores only 0 and 1. A scan with no ranges is skipped. One with more than 65,535 rays is refused and counted in the
 lidar's `refused`.
 
 **A `PointCloud2`** is read, converted to the scene's axes and encoded. The node reads clouds that
@@ -496,8 +498,8 @@ Configure refuses, naming the parameter:
 - a `camera.<name>.mode` other than `video` or `stills`, a `still_rate_hz` of 0 or less or above
   10, or a `still_jpeg_quality` outside 1 to 100
 - a `camera.<name>.format` or `camera.<name>.jpeg_quality`, or any of `camera_flush_s`,
-  `camera_flush_bytes`, `lidar_flush_s` and `lidar_flush_bytes`: the refusal names the key and says
-  it was removed
+  `camera_flush_bytes`, `lidar_flush_s` and `lidar_flush_bytes`: the refusal names each one the
+  file sets and says it was removed
 - a camera that records video configured while the binary named by `ffmpeg_path` cannot run,
   lists no `libx264` encoder, or cannot encode two frames with a camera's `preset`, `crf` and `max_bitrate_kbps`: the
   refusal names the binary, the camera and what `ffmpeg` said, and says `sudo apt install ffmpeg`

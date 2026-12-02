@@ -420,6 +420,27 @@ TEST(ScanBlockAssembler, ABlockClosesBeforeItsCodesWouldPassTheCap) {
   }
 }
 
+// A scan of a few rays never reaches the code cap before its entries alone, 64 bytes each on the
+// wire, would pass the platform's limit: a block also closes at kMaxBlockEntries scans.
+TEST(ScanBlockAssembler, ABlockOfStalledStampsClosesAtItsEntryCap) {
+  ScanBlockAssembler blocks("scan");
+  const LaserScanData scan = ScanOf(1);
+  for (std::uint32_t i = 0; i < kMaxBlockEntries; ++i) {
+    ASSERT_TRUE(blocks.Append(EntryAt(5000, i), "laser", scan, 1.0).empty())
+        << "closed at scan " << i << ", short of the cap";
+  }
+  const std::vector<ScanBlockRecord> closed =
+      blocks.Append(EntryAt(5000, kMaxBlockEntries), "laser", scan, 1.0);
+  ASSERT_EQ(closed.size(), 1u) << "a scan past the entry cap joined the block";
+  EXPECT_EQ(closed[0].scans.size(), kMaxBlockEntries);
+  EXPECT_EQ(closed[0].entries.size(), kMaxBlockEntries);
+  EXPECT_EQ(blocks.buffered_scans(), 1u);
+  // The two caps together keep a block under the platform's limit: codes at their cap, which zstd
+  // may pass by its bound, and every entry at its 64 bytes.
+  EXPECT_LT(kMaxScanBlockCodeBytes + kMaxScanBlockCodeBytes / 128 + 64 * kMaxBlockEntries,
+            kMaxObjectBytes - 64 * 1024);
+}
+
 // A driver that publishes NaN in a geometry field publishes the same NaN every scan: its scans make
 // one block, not a block each.
 TEST(ScanBlockAssembler, ScansWhoseGeometryHoldsTheSameNaNShareABlock) {
@@ -649,6 +670,23 @@ TEST(CloudObjectAssembler, TheByteCapClosesBeforeTheCloudThatWouldExceedIt) {
     EXPECT_EQ(lidar.buffered_clouds(), 0u);
     EXPECT_EQ(lidar.buffered_bytes(), 0u);
   }
+}
+
+// Small clouds whose stamps stall reach neither the byte cap nor 5 s of stamps: an object also
+// closes at kMaxBlockEntries clouds.
+TEST(CloudObjectAssembler, AnObjectOfStalledStampsClosesAtItsEntryCap) {
+  CloudObjectAssembler lidar("depth");
+  const EncodedPointCloud cloud = CloudOf(16, 1);
+  ASSERT_LT(16 * kMaxBlockEntries, kCloudObjectMaxBytes);
+  for (std::uint32_t i = 0; i < kMaxBlockEntries; ++i) {
+    ASSERT_TRUE(lidar.Append(EntryAt(5000, i), "depth_frame", cloud, 1.0).empty())
+        << "closed at cloud " << i << ", short of the cap";
+  }
+  const std::vector<CloudObjectRecord> closed =
+      lidar.Append(EntryAt(5000, kMaxBlockEntries), "depth_frame", cloud, 1.0);
+  ASSERT_EQ(closed.size(), 1u) << "a cloud past the entry cap joined the object";
+  EXPECT_EQ(closed[0].entries.size(), kMaxBlockEntries);
+  EXPECT_EQ(lidar.buffered_clouds(), 1u);
 }
 
 TEST(CloudObjectAssembler, FiveSecondsOfStampsCloseAnObject) {

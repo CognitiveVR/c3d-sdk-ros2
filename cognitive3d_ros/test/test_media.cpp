@@ -713,6 +713,8 @@ TEST(MediaConfig, ALidarsMaxPointsIsBoundedSoOneCloudStaysUnderTheObjectLimit) {
             0u)
       << refusal;
   EXPECT_NE(refusal.find("at most " + std::to_string(ceiling)), std::string::npos) << refusal;
+  // The bound is on max_points whatever the voxel size: no other setting is offered in its place.
+  EXPECT_EQ(refusal.find(", or "), std::string::npos) << refusal;
 
   lidar.pointcloud.position = c3d::PointPosition::kFloat32;
   lidar.pointcloud.color = c3d::PointColor::kRgb888;
