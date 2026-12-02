@@ -228,18 +228,21 @@ takes no name.
 A stop, a command whose speed and yaw rate are both zero, is recorded when it arrives even if the
 rate would have dropped it, so long as the last command recorded on that topic was one to move. A
 publisher faster than `rate_hz` that ends with a single zero therefore ends its series on that
-zero. Like any sample, the zero is stored only when it differs from the series' last stored value
-by more than 0.001: a command that had already slowed to within 0.001 of zero ends on that value.
-A stop that follows a stop is held to the rate like any other command.
+zero. Like any sample, the zero is stored when it differs from the series' last stored value by
+more than 0.001, or when 2 seconds have passed since that value was stored: a command that slowed
+to within 0.001 of zero, on a topic that then falls silent less than 2 seconds after that value
+was stored, ends on that value. A stop that follows a stop is held to the rate like any other
+command.
 
 A command topic is silent while nothing commands the robot, and the node records nothing for a
 topic that stops without publishing a stop. An unchanged command is stored again on the first
 recorded message that comes 2 seconds or more after its last stored sample. A held command
-therefore leaves samples at least 2 seconds apart, and less than 2 seconds plus one publishing
-period of the topic plus one `rate_hz` period. At the default 30 Hz, a topic published 10 times a
-second leaves them 2.0 to 2.1 seconds apart, and one published every 1.9 seconds leaves them 3.8
-seconds apart. A gap longer than that bound is a topic that stopped publishing, not a command that
-held.
+therefore leaves samples at least 2 seconds apart, and less than 2 seconds plus the longest
+interval between two messages recorded from the topic. That interval is under one `rate_hz` period
+more than the longest the publisher leaves between two messages, jitter included. A regular 10 Hz
+topic at the default 30 Hz leaves samples 2.0 to 2.1 seconds apart, and one published every 1.9
+seconds leaves them 3.8 seconds apart. A gap longer than that is a topic that stopped publishing,
+not a command that held.
 
 ### One topic per type for odometry, IMU, joint states and scans
 
