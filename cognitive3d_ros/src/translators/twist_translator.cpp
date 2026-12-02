@@ -34,7 +34,9 @@ void TranslateCommand(CommandTopics& topics, const rclcpp::SerializedMessage& me
   const bool has_yaw_rate = std::isfinite(wz);
   if (!has_speed && !has_yaw_rate) return;
 
-  const bool stop = (!has_speed || speed == 0.0) && (!has_yaw_rate || wz == 0.0);
+  // A stop is a whole command of zero. One with a value missing zeroes only the series it can
+  // record, and counting it as the stop would let the real one that follows be dropped.
+  const bool stop = has_speed && has_yaw_rate && speed == 0.0 && wz == 0.0;
   if (!topics.Accept(ctx.topic, ctx.gate_time, ctx.rate_hz, stop)) return;
 
   // Only a topic that records takes a prefix, so one that never delivers a usable message cannot

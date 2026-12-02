@@ -688,6 +688,28 @@ TEST_F(TranslatorTest, AStopIsRecordedWhenTheRateLimitWouldDropIt) {
   }
 }
 
+// A command with one value missing is not the stop, even when the value it has is zero: it can
+// zero only one series. Taken for the stop, it would use up the one pass through the rate, and the
+// whole stop behind it would be dropped with the speed still standing.
+TEST_F(TranslatorTest, ACommandMissingAValueIsNotTakenForTheStop) {
+  TwistTranslator t;
+  geometry_msgs::msg::Twist go;
+  go.linear.x = 0.5;
+  go.angular.z = 0.1;
+  t.Translate(Serialize(go), Ctx("/cmd_vel", 1000.0, 1.0), *runner_);
+  geometry_msgs::msg::Twist half;
+  half.linear.x = std::numeric_limits<double>::quiet_NaN();
+  t.Translate(Serialize(half), Ctx("/cmd_vel", 1000.1, 1.0), *runner_);
+  t.Translate(Serialize(geometry_msgs::msg::Twist()), Ctx("/cmd_vel", 1000.2, 1.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{0.5, 0.0}))
+      << "the stop behind a command with a missing value was dropped";
+  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.1, 0.0}));
+}
+
 // A message with no finite value records nothing, so it must not act as though it had: it takes
 // neither the bare names from the topic that does record, nor that topic's place in the rate.
 TEST_F(TranslatorTest, AMessageWithNothingToRecordSpendsNeitherTheBareNamesNorTheRate) {

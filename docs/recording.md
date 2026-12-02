@@ -225,8 +225,8 @@ order in each session, so with two command topics allowlisted the bare series ca
 different one from one session to the next. A message with no finite value records nothing and
 takes no name.
 
-A stop, a command whose recorded values are all zero, is recorded when it arrives even if the rate
-would have dropped it, so long as the last command recorded on that topic was one to move. A
+A stop, a command whose speed and yaw rate are both zero, is recorded when it arrives even if the
+rate would have dropped it, so long as the last command recorded on that topic was one to move. A
 publisher faster than `rate_hz` that ends with a single zero therefore ends its series on that
 zero.
 
