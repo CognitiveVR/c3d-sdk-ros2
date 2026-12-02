@@ -8,19 +8,7 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
-### Added
-
-- Velocity commands are recorded: an allowlisted `geometry_msgs/msg/Twist` or
-  `geometry_msgs/msg/TwistStamped` topic records `cmd.linear_mps`, the commanded speed in the
-  plane in meters per second, and `cmd.angular_rps`, the commanded yaw rate in radians per second,
-  at up to 30 Hz, beside the `odom.speed` and `odom.yaw_rate` the robot achieved. A second command
-  topic records as `cmd.<topic>.*`. A command of zero that follows a recorded command to move is
-  recorded even when the rate would drop it, so a publisher faster than the rate that ends on one
-  stop ends its series there. No command topic is taken by its type: add it to `topics`.
-  Until now such a topic was subscribed and counted, and recorded nothing. See
-  [Velocity commands](docs/recording.md#velocity-commands).
-
-## [2.0.0] - 2026-12-01
+## [2.0.0] - 2026-12-02
 
 The platform now stores camera frames, laser scans and point clouds in the formats of this release
 only. From SDK 1.x it refuses all three with a 400, and the node discards them: upgrade every
@@ -66,6 +54,15 @@ robot that records a camera or a lidar.
   as larger than its 10 MiB, which are deleted; the first in a session is logged.
 - A scan block or a cloud object closes at 16,384 scans or clouds, so one whose stamps stop
   advancing stays under the platform's 10 MiB.
+- Velocity commands are recorded: an allowlisted `geometry_msgs/msg/Twist` or
+  `geometry_msgs/msg/TwistStamped` topic records `cmd.linear_meters_per_second`, the commanded speed
+  in the plane in meters per second, and `cmd.angular_radians_per_second`, the commanded yaw rate in
+  radians per second, at up to 30 Hz, beside the `odom.speed` and `odom.yaw_rate` the robot
+  achieved. A second command topic records as `cmd.<topic>.*`. A command of zero that follows a
+  recorded command to move is recorded even when the rate would drop it, so a publisher faster than
+  the rate that ends on one stop ends its series there. No command topic is taken by its type: add
+  it to `topics`. Until now such a topic was subscribed and counted, and recorded nothing. See
+  [Velocity commands](docs/recording.md#velocity-commands).
 - `doctor`'s `camera encoder` check, which is FATAL when a camera is configured and `ffmpeg` cannot
   run, or cannot encode two small frames with a camera's `preset`, `crf` and `max_bitrate_kbps`;
   configure refuses for the same reasons. Its `camera/<name>` check reports an estimated size and

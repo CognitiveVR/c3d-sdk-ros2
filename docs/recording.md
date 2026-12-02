@@ -190,7 +190,7 @@ A topic of any other type is subscribed and counted, its line in the periodic re
 | `sensor_msgs/msg/Imu` | `imu.roll_degrees`, `imu.pitch_degrees`, `imu.yaw_rate_degrees_per_second`, `imu.acceleration_meters_per_second_squared` (the magnitude, gravity included). An estimate whose covariance marks it absent (REP-145) is skipped, not recorded as zero. The IMU never feeds the pose timeline. |
 | `sensor_msgs/msg/JointState` | `joints.count`, `joints.effort_rms`, `joints.effort_max`, `joints.velocity_max` |
 | `sensor_msgs/msg/LaserScan` | `scan.range_min_meters` and `scan.range_mean_meters` over valid returns, and `scan.valid_fraction`. The ranges themselves are recorded only by a lidar stream. |
-| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_mps`, the commanded speed in the horizontal plane (meters per second, never negative), and `cmd.angular_rps`, the commanded yaw rate (radians per second, signed). A stop that ends a command to move is recorded whatever the rate; see [Velocity commands](#velocity-commands) |
+| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_meters_per_second`, the commanded speed in the horizontal plane (meters per second, never negative), and `cmd.angular_radians_per_second`, the commanded yaw rate (radians per second, signed). A stop that ends a command to move is recorded whatever the rate; see [Velocity commands](#velocity-commands) |
 | `sensor_msgs/msg/BatteryState` | `battery.percent` (0 to 100), `battery.voltage`, `battery.current`, `battery.temperature`, and the events `robot.power.status_changed` and `robot.power.health_changed` |
 | `diagnostic_msgs/msg/DiagnosticArray` | the events `robot.diagnostic.degraded` and `robot.diagnostic.recovered` when a status changes level, and `robot.diagnostic.degraded` for a status first seen unhealthy |
 | `std_msgs/msg/Float32` | one series; see [Series names](#series-names) |
@@ -207,22 +207,23 @@ from one session to the next.
 ### Velocity commands
 
 A velocity command topic is recorded only when it is in `topics`: no command topic is taken by its
-type. `cmd.linear_mps` and `cmd.angular_rps` are what the robot was told to do, beside the
-`odom.speed` and `odom.yaw_rate` that are what it did. A `Twist` and a `TwistStamped`, which Nav2
-publishes with `enable_stamped_cmd_vel`, record the same series; a `TwistStamped`'s own stamp is
-not read.
+type. `cmd.linear_meters_per_second` and `cmd.angular_radians_per_second` are what the robot was
+told to do, beside the `odom.speed` and `odom.yaw_rate` that are what it did. A `Twist` and a
+`TwistStamped`, which Nav2 publishes with `enable_stamped_cmd_vel`, record the same series; a
+`TwistStamped`'s own stamp is not read.
 
-`cmd.linear_mps` is the command's speed in the horizontal plane, from its linear x and y, and is
-never negative: a reversing command is a speed. `odom.speed` is the speed in all three axes, so on
-a robot whose odometry reports vertical speed the two differ even when the command is followed
-exactly. `cmd.angular_rps` is the command's angular z, signed as `odom.yaw_rate` is.
+`cmd.linear_meters_per_second` is the command's speed in the horizontal plane, from its linear x and
+y, and is never negative: a reversing command is a speed. `odom.speed` is the speed in all three
+axes, so on a robot whose odometry reports vertical speed the two differ even when the command is
+followed exactly. `cmd.angular_radians_per_second` is the command's angular z, signed as
+`odom.yaw_rate` is.
 
 Allowlist the topic the base obeys, the last one in the chain, when you want one command to compare
 with the odometry. A second command topic records under its own name. The first command topic a
-session records keeps `cmd.*`, and each further one records `cmd.<topic>.*`, its slashes turned
-into dots: `cmd.cmd_vel_nav.linear_mps`. Which topic keeps the bare name is decided by arrival
-order in each session, so with two command topics allowlisted the bare series can belong to a
-different one from one session to the next. A message with no finite value records nothing and
+session records keeps `cmd.*`, and each further one records `cmd.<topic>.*`, its slashes turned into
+dots: `cmd.cmd_vel_nav.linear_meters_per_second`. Which topic keeps the bare name is decided by
+arrival order in each session, so with two command topics allowlisted the bare series can belong to
+a different one from one session to the next. A message with no finite value records nothing and
 takes no name.
 
 A stop, a command whose speed and yaw rate are both zero, is recorded when it arrives even if the

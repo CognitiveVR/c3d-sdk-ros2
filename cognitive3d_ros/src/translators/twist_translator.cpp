@@ -42,8 +42,8 @@ void TranslateCommand(CommandTopics& topics, const rclcpp::SerializedMessage& me
   // Only a topic that records takes a prefix, so one that never delivers a usable message cannot
   // hold the bare names against the topic that does.
   const std::string& prefix = topics.PrefixFor(ctx.topic);
-  if (has_speed) session->RecordSensor(prefix + "linear_mps", ctx.wire_time, speed);
-  if (has_yaw_rate) session->RecordSensor(prefix + "angular_rps", ctx.wire_time, wz);
+  if (has_speed) session->RecordSensor(prefix + "linear_meters_per_second", ctx.wire_time, speed);
+  if (has_yaw_rate) session->RecordSensor(prefix + "angular_radians_per_second", ctx.wire_time, wz);
 }
 
 }  // namespace
