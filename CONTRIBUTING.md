@@ -60,6 +60,11 @@ from the manifests, so an undeclared dependency fails the image build rather tha
 clean checkout. Builds go to container-local paths and the source is mounted read-only:
 nothing lands in your tree.
 
+Keep the checkout where Docker can mount it. Colima and Docker Desktop on macOS share the home
+directory by default, and from a checkout outside it, under `/tmp` say, the container starts
+without the source and reports `bash: /src/tools/...: No such file or directory`. The same holds
+for `tools/release/build_debs.sh`.
+
 ### The test tiers
 
 [tools/README.md](tools/README.md) describes each tier and its tools in detail.
@@ -83,7 +88,7 @@ CAPTURE=/tmp/c3d_capture bash tools/run_synthetic_integration.sh
 
 Every pull request runs `core (no ROS)`, `ament packages`, `ament packages (Humble)`,
 `synthetic integration`, `python tools (3.10)`, `python tools (3.12)` and `markdownlint`. Pushes to
-`main` also run the arm64 builds and a dry run of the deb build. A pull request is merged only when
+`development` and `main` also run the arm64 builds and a dry run of the deb build. A pull request is merged only when
 every job passes.
 
 ## Writing tests
@@ -145,11 +150,23 @@ reader to it. Update these in the same pull request as the bump:
 `git grep -n -F '<old-minor>' -- README.md docs .claude/skills`, with the old minor version such as
 `1.0`, finds them. Leave the version where it is history: every `CHANGELOG.md` entry.
 
+`main` holds one commit per release. A release reaches it as a `release/<x.y.z>` branch: one
+commit on `main` whose tree is `development`'s, merged by pull request.
+
+```bash
+git fetch origin
+git branch release/1.1.0 "$(git commit-tree 'origin/development^{tree}' -p origin/main \
+  -m '1.1.0: record at 30 Hz by default')"
+git diff --exit-code origin/development release/1.1.0
+git push origin release/1.1.0
+```
+
 The order is always bump, merge, dry run, then tag:
 
 1. In the bump pull request, also turn `## [Unreleased]` in `CHANGELOG.md` into the release's
    section, dated: `## [1.1.0] - 2026-11-02`. Add a new, empty `## [Unreleased]` above it.
-2. Once it has merged, dry-run the release on `main`:
+2. Once it has merged, and the release branch made from `development` has been merged into
+   `main`, dry-run the release on `main`:
    `gh workflow run release.yml --ref main -f version=1.1.0`. The dry run makes every check the
    release makes but the date, so it can run before the heading is dated, and builds and
    smoke-tests every deb, arm64 included. It creates no release.
@@ -170,7 +187,7 @@ release. Every user-visible change adds an entry under `## [Unreleased]` at the 
 
 ## Pull requests
 
-- Branch from `main` and open the pull request against `main`.
+- Branch from `development` and open the pull request against `development`.
 - Keep commits small and logical. Commit messages say what is true after the change.
 - Fill in the pull request template: the mutation checks, the docs you updated and the
   `CHANGELOG.md` entry.

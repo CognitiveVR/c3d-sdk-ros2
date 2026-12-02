@@ -2,7 +2,7 @@
 # Refresh, or verify, the Cap'n Proto schemas vendored under core/capnp/.
 #
 # Cognitive3D maintains the canonical copies of these schemas. This SDK needs them
-# to serialise the camera and lidar bodies and the platform needs them to read
+# to serialise the camera, camera stills and lidar bodies and the platform needs them to read
 # those bodies back, so a divergence between the two is a wire break that no test
 # on either side can see alone. The bytes are pinned here, and the pin is checked
 # in CI (tools/test_capnp_vendored.py). For maintainers with the canonical copies.
@@ -15,7 +15,8 @@ set -euo pipefail
 # list is explicit: a schema joins it in the change that starts writing it, and
 # test_capnp_vendored.py names the same files. Alphabetical, so CHECKSUMS is
 # byte-stable across machines and shells.
-SCHEMAS=(camera_payload.capnp common_payload.capnp java.capnp lidar_payload.capnp)
+SCHEMAS=(camera_payload.capnp camera_still_payload.capnp common_payload.capnp java.capnp
+         lidar_payload.capnp)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR_DIR="$REPO_ROOT/core/capnp"

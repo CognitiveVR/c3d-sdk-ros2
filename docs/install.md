@@ -40,7 +40,7 @@ says why.
 Each [GitHub Release](https://github.com/CognitiveVR/c3d-sdk-ros2/releases) carries one `.deb` per
 package, distro and architecture, plus a `SHA256SUMS` file. The files are named
 `ros-<distro>-<package>_<version>-0<ubuntu-codename>_<architecture>.deb`, for example
-`ros-humble-cognitive3d-ros_1.1.0-0jammy_arm64.deb`.
+`ros-humble-cognitive3d-ros_2.0.0-0jammy_arm64.deb`.
 
 Before you start:
 
@@ -50,15 +50,20 @@ Before you start:
   ROS packages they depend on without a version, so apt installs the ones the robot lacks and
   leaves the installed ones as they are. Only the SDK's own packages require an exact version, of
   one another.
-- Keep Ubuntu's `universe` component enabled. The Cap'n Proto runtime library comes from it, and
-  stock Ubuntu and the official ROS images enable it.
+- Keep Ubuntu's `universe` component enabled. The Cap'n Proto runtime library and `ffmpeg` come
+  from it, and stock Ubuntu and the official ROS images enable it.
+- On a robot that records a camera, install `ffmpeg`, the camera encoder, with the SDK: add it to
+  the install line, `sudo apt install --no-install-recommends ffmpeg ./ros-...`. The
+  `cognitive3d-ros` deb recommends it rather than depends on it, because a robot with no camera
+  never runs it, and `--no-install-recommends`, as below, leaves it out. On a machine that already
+  has OpenCV, which `cv_bridge` brings, it adds about 100 MB.
 
 This downloads the three packages for the machine you run it on, checks them against `SHA256SUMS`,
 previews the install and then installs them:
 
 ```bash
 source /opt/ros/jazzy/setup.bash      # or humble; sets ROS_DISTRO
-SDK_VERSION=1.1.0
+SDK_VERSION=2.0.0
 UBUNTU="$(. /etc/os-release && echo "$VERSION_CODENAME")"
 ARCH="$(dpkg --print-architecture)"
 BASE="https://github.com/CognitiveVR/c3d-sdk-ros2/releases/download/v$SDK_VERSION"
@@ -139,13 +144,17 @@ installation, with `--no-install-recommends`:
 | Humble | about 280 packages, 181 MB download, 721 MB on disk | 738 MB on disk |
 | Jazzy | about 280 packages, 192 MB download, 811 MB on disk | 852 MB on disk |
 
-Plan for roughly 720 to 850 MB of free space. On a robot that boots from an SD card, check the
+These figures do not include `ffmpeg`, the camera encoder, which the deb recommends and a robot with a camera installs. Measured by apt simulation on arm64, it adds 85 MB on Ubuntu 22.04, 106 MB on Ubuntu 24.04
+and 108 MB on Debian trixie when OpenCV is already installed, as it is here, because only its
+filter and device libraries are new; on a bare OS it adds 387 to 676 MB.
+
+Plan for roughly 800 to 960 MB of free space. On a robot that boots from an SD card, check the
 free space before you install. If your robot already has `cv_bridge` installed, for example for a
-camera driver, most of that space is already used and the SDK adds little. The three debs
+camera driver, most of that space is already used and the SDK adds little beyond `ffmpeg`'s 85 to 108 MB. The three debs
 themselves are under 1 MB together.
 
-Leave out `--no-install-recommends` and apt also installs every recommended package, which is
-larger still.
+Leave out `--no-install-recommends` and apt also installs every recommended package, `ffmpeg`
+among them, which is larger still.
 
 ## Build from source
 
@@ -156,8 +165,13 @@ Cap'n Proto has no rosdep key, so rosdep cannot install it. Install it by name f
 
 ```bash
 sudo apt update
-sudo apt install capnproto libcapnp-dev
+sudo apt install capnproto libcapnp-dev ffmpeg
 ```
+
+`ffmpeg` is the camera encoder: the node runs it as a child process to encode camera frames as
+H.264, and does not link it. It is needed only when a camera is configured. On a machine that
+already has OpenCV, which `cv_bridge` brings, it adds about 100 MB, because the codec libraries
+are already installed and what it adds is mostly its filter and device libraries.
 
 Then install colcon and rosdep, if you do not have them, and initialize rosdep once per machine:
 
@@ -171,7 +185,7 @@ Clone the repository into a workspace, install the dependencies rosdep knows, an
 
 ```bash
 mkdir -p ~/c3d_ws/src
-git clone --branch v1.1.0 https://github.com/CognitiveVR/c3d-sdk-ros2.git ~/c3d_ws/src/c3d-sdk-ros2
+git clone --branch v2.0.0 https://github.com/CognitiveVR/c3d-sdk-ros2.git ~/c3d_ws/src/c3d-sdk-ros2
 cd ~/c3d_ws
 source /opt/ros/jazzy/setup.bash      # or humble
 rosdep install --from-paths src --ignore-src -y
@@ -186,7 +200,9 @@ Nav2 package, add `--skip-keys nav2_msgs` to the `rosdep install` line and
 `--packages-skip cognitive3d_ros_nav2` to the `colcon build` line.
 
 A missing Cap'n Proto shows up as a CMake error from `find_package(CapnProto)` while
-`cognitive3d_ros` configures.
+`cognitive3d_ros` configures. A missing `ffmpeg` does not stop the build: it stops a node with a
+camera configured at configure, naming the package, and `doctor`'s `camera encoder` check says so
+before that.
 
 ## Check the install
 
@@ -200,7 +216,7 @@ ros2 run cognitive3d_ros cognitive3d_node
 It logs one line naming the SDK version, the ROS distro and the RMW, then waits:
 
 ```text
-[INFO] [...] [cognitive3d]: cognitive3d_ros 1.1.0 (ROS 2 jazzy, rmw_fastrtps_cpp) constructed. Subscribe-only: this node publishes nothing except its own diagnostics.
+[INFO] [...] [cognitive3d]: cognitive3d_ros 2.0.0 (ROS 2 jazzy, rmw_fastrtps_cpp) constructed. Subscribe-only: this node publishes nothing except its own diagnostics.
 ```
 
 Stop it with Ctrl+C. A node started this way is unconfigured and records nothing. The
