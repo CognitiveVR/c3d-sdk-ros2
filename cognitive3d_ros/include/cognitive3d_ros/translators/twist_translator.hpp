@@ -26,27 +26,38 @@ class CommandTopics {
   // FIRST command topic a session records keeps the bare `cmd.` names, so a robot with one command
   // topic records unqualified series; every further topic is qualified by its own name.
   const std::string& PrefixFor(const std::string& topic);
-  // Whether a message on `topic` arriving at `gate_time` passes that topic's own rate gate. A gate
-  // shared between topics would let a fast planner starve the command the base obeys.
-  bool Accept(const std::string& topic, double gate_time, double rate_hz);
+  // Whether a message on `topic` arriving at `gate_time` is recorded: it passes that topic's own
+  // rate gate, or it is a stop -- a command of zero -- and the last one recorded on the topic was
+  // a command to move. A gate shared between topics would let a fast planner starve the command
+  // the base obeys.
+  //
+  // The stop is let through because it is usually the LAST message: a publisher faster than the
+  // gate that ends on one zero has it land inside a gate period as often as not, and the series
+  // then ends on a speed the robot was no longer told to hold. It adds at most one sample for each
+  // recorded command to move.
+  bool Accept(const std::string& topic, double gate_time, double rate_hz, bool stop);
   void Reset();
 
   static std::string SeriesPrefix(const std::string& topic, bool first_seen);
 
  private:
+  struct Gate {
+    RateGate rate;
+    bool moving = false;
+  };
   std::map<std::string, std::string> prefixes_;
-  std::map<std::string, RateGate> gates_;
+  std::map<std::string, Gate> gates_;
 };
 
 // geometry_msgs/Twist to the commanded speed and the commanded yaw rate: the two that
 // `odom.speed` and `odom.yaw_rate` record as achieved.
 //
-// The speed is the command's magnitude in the plane, so it compares with `odom.speed` on a base
-// that reverses or strafes; the yaw rate keeps its sign, as `odom.yaw_rate` does.
+// The speed is the command's magnitude in the plane, so a reversing or strafing command is a
+// speed and not a negative one; the yaw rate keeps its sign, as `odom.yaw_rate` does. `odom.speed`
+// is the magnitude in all three axes, so the two differ wherever odometry reports vertical speed.
 //
 // A command topic is silent whenever nothing is commanding, and a translator sees only what
-// arrives: it records no zero for a topic that has stopped. A reader tells a held command from a
-// stopped one by the series' own samples.
+// arrives: it records a stop that is published, and no zero for a topic that merely stops.
 class TwistTranslator : public ITranslator {
  public:
   explicit TwistTranslator(

@@ -648,6 +648,82 @@ TEST_F(TranslatorTest, ACommandRecordsOnlyItsFiniteComponents) {
       << "an infinite yaw rate was recorded";
 }
 
+// A publisher faster than the rate ends on one zero, and whether the gate would pass that message
+// is a matter of phase: at 50 Hz into 30 Hz, two phases in five drop it. A series that ends on the
+// last speed commanded says the robot was told to keep moving.
+TEST_F(TranslatorTest, AStopIsRecordedWhenTheRateLimitWouldDropIt) {
+  std::size_t recorded = 0;
+  for (int phase = 0; phase < 5; ++phase) {
+    TwistTranslator t;
+    geometry_msgs::msg::Twist go;
+    go.linear.x = 0.5;
+    const double start = 2000.0 + 10.0 * phase;
+    const int moving = 50 + phase;
+    for (int i = 0; i < moving; ++i) {
+      t.Translate(Serialize(go), Ctx("/cmd_vel", start + 0.02 * i, 30.0), *runner_);
+    }
+    t.Translate(Serialize(geometry_msgs::msg::Twist()),
+                Ctx("/cmd_vel", start + 0.02 * moving, 30.0), *runner_);
+    Flush();
+    {
+      const auto series = SensorSeriesIn(*transport_);
+      ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
+      const auto& speeds = series.at("cmd.linear_mps");
+      EXPECT_DOUBLE_EQ(speeds.back(), 0.0) << "the stop was dropped at phase " << phase;
+      // The commands to move are still held to the rate: about 30 of the 50 or so, and the stop.
+      EXPECT_LE(speeds.size() - recorded, 35u) << "phase " << phase;
+      EXPECT_GE(speeds.size() - recorded, 29u) << "phase " << phase;
+      recorded = speeds.size();
+    }
+    // Only the stop that ends a command to move is let through. A base held at zero at 50 Hz is
+    // as rate limited as any other command: nine more stops are about five samples, not nine.
+    for (int i = 1; i <= 9; ++i) {
+      t.Translate(Serialize(geometry_msgs::msg::Twist()),
+                  Ctx("/cmd_vel", start + 0.02 * (moving + i), 30.0), *runner_);
+    }
+    Flush();
+    const auto held = SensorSeriesIn(*transport_).at("cmd.linear_mps").size();
+    EXPECT_LE(held - recorded, 7u) << "every repeated stop passed the rate, at phase " << phase;
+    recorded = held;
+  }
+}
+
+// A message with no finite value records nothing, so it must not act as though it had: it takes
+// neither the bare names from the topic that does record, nor that topic's place in the rate.
+TEST_F(TranslatorTest, AMessageWithNothingToRecordSpendsNeitherTheBareNamesNorTheRate) {
+  TwistTranslator t;
+  geometry_msgs::msg::Twist unusable;
+  unusable.linear.x = std::numeric_limits<double>::quiet_NaN();
+  unusable.angular.z = std::numeric_limits<double>::quiet_NaN();
+  t.Translate(Serialize(unusable), Ctx("/cmd_vel_nav", 1000.0, 1.0), *runner_);
+  t.Translate(Serialize(unusable), Ctx("/cmd_vel", 1000.0, 1.0), *runner_);
+  geometry_msgs::msg::Twist obeyed;
+  obeyed.linear.x = 0.5;
+  t.Translate(Serialize(obeyed), Ctx("/cmd_vel", 1000.5, 1.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u)
+      << "a message that recorded nothing kept the bare names, or spent the rate";
+  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{0.5}));
+  EXPECT_EQ(series.count("cmd.cmd_vel.linear_mps"), 0u);
+}
+
+// Two finite components can be a speed that is not: it overflows. Recorded, it reaches the wire as
+// zero, a stop nobody commanded.
+TEST_F(TranslatorTest, ASpeedTooLargeToMeasureIsNotRecorded) {
+  TwistTranslator t;
+  geometry_msgs::msg::Twist msg;
+  msg.linear.x = 1.5e308;
+  msg.linear.y = 1.5e308;
+  msg.angular.z = 0.1;
+  t.Translate(Serialize(msg), Ctx("/cmd_vel", 1000.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  EXPECT_EQ(series.count("cmd.linear_mps"), 0u);
+  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.1}));
+}
+
 // Which topic keeps the bare names is per session, like the rest of a translator's state: the
 // topic a session records first keeps them, whichever one the session before it recorded first.
 TEST_F(TranslatorTest, TheBareCommandNamesAreChosenAfreshEachSession) {
