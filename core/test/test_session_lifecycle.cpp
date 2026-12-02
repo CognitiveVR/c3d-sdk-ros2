@@ -627,6 +627,42 @@ TEST_F(SessionLifecycleTest, AnEndTheCapEvictedIsNotReportedAmongWhatIsLeft) {
   EXPECT_NE(left.find(last), std::string::npos) << "the last session's end is spooled: " << left;
 }
 
+// An evicted end is not recorded again: its marker is gone, so ending that session is left to
+// the platform.
+TEST_F(SessionLifecycleTest, AnEndTheCapEvictedIsNeverRecordedAgain) {
+  Config cfg = MakeConfig(dir_.string());
+  cfg.uploads_paused = true;
+  std::string first;
+  {
+    auto spool =
+        std::make_shared<DiskSpool>(dir_.string(), 4 * 1024, std::make_shared<NullLogger>());
+    auto session = Session::Create(cfg, std::make_shared<FakeTransport>(), spool,
+                                   std::make_shared<NullLogger>());
+    ASSERT_TRUE(session->Begin());
+    first = session->session_id();
+    session->End();
+    ASSERT_EQ(CountInChunks(dir_, "c3d.sessionEnd"), 1);
+    EXPECT_FALSE(MarkerExists(dir_, first));
+    for (int s = 0; s < 40; ++s) {
+      ASSERT_TRUE(session->Begin());
+      for (int i = 0; i < 5; ++i) session->RecordEvent("e" + std::to_string(i), 1.8e9 + i, Vec3{});
+      session->End();
+    }
+    ASSERT_EQ(CountInChunks(dir_, first), 0) << "a chunk of the first session outlived the cap";
+  }
+
+  cfg.uploads_paused = false;
+  auto transport = std::make_shared<FakeTransport>();
+  auto spool = Spool();
+  auto session = Session::Create(cfg, transport, spool, std::make_shared<NullLogger>());
+  EXPECT_EQ(session->RecoverOrphanedSessions(), 0);
+  ASSERT_TRUE(WaitFor([&] { return spool->Count() == 0; }));
+  ASSERT_FALSE(transport->requests().empty());
+  for (const auto& request : transport->requests()) {
+    EXPECT_EQ(request.body.find(first), std::string::npos) << request.body;
+  }
+}
+
 namespace {
 // What a consumer's logger may do on any line: ask the Session it logs for about itself.
 class CallingBackLogger : public ILogger {
