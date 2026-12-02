@@ -545,10 +545,10 @@ TEST_F(TranslatorTest, ATwistRecordsTheCommandedSpeedInThePlaneAndTheSignedYawRa
   t.Translate(Serialize(msg), Ctx("/cmd_vel", 1000.0), *runner_);
   Flush();
   const auto series = SensorSeriesIn(*transport_);
-  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
-  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{5.0}));
-  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
-  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{-0.75}));
+  ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_meters_per_second"), (std::vector<double>{5.0}));
+  ASSERT_EQ(series.count("cmd.angular_radians_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_radians_per_second"), (std::vector<double>{-0.75}));
 }
 
 TEST_F(TranslatorTest, ATwistStampedRecordsWhatATwistDoes) {
@@ -563,10 +563,10 @@ TEST_F(TranslatorTest, ATwistStampedRecordsWhatATwistDoes) {
   t.Translate(Serialize(msg), Ctx("/cmd_vel", 1000.0), *runner_);
   Flush();
   const auto series = SensorSeriesIn(*transport_);
-  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
-  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{10.0}));
-  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
-  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.25}));
+  ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_meters_per_second"), (std::vector<double>{10.0}));
+  ASSERT_EQ(series.count("cmd.angular_radians_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_radians_per_second"), (std::vector<double>{0.25}));
 }
 
 TEST_F(TranslatorTest, CommandTopicsOfBothTypesKeepTheirOwnSeriesAndOnlyTheFirstIsBare) {
@@ -590,11 +590,13 @@ TEST_F(TranslatorTest, CommandTopicsOfBothTypesKeepTheirOwnSeriesAndOnlyTheFirst
   }
   Flush();
   const auto series = SensorSeriesIn(*transport_);
-  ASSERT_EQ(series.count("cmd.linear_mps"), 1u) << "the first topic must keep the bare series";
-  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{0.5, 0.5, 0.5}));
-  ASSERT_EQ(series.count("cmd.robot1.cmd_vel_nav.linear_mps"), 1u);
-  EXPECT_EQ(series.at("cmd.robot1.cmd_vel_nav.linear_mps"), (std::vector<double>{2.0, 2.0, 2.0}));
-  EXPECT_EQ(series.count("cmd.robot1.cmd_vel_nav.angular_rps"), 1u);
+  ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u)
+      << "the first topic must keep the bare series";
+  EXPECT_EQ(series.at("cmd.linear_meters_per_second"), (std::vector<double>{0.5, 0.5, 0.5}));
+  ASSERT_EQ(series.count("cmd.robot1.cmd_vel_nav.linear_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.robot1.cmd_vel_nav.linear_meters_per_second"),
+            (std::vector<double>{2.0, 2.0, 2.0}));
+  EXPECT_EQ(series.count("cmd.robot1.cmd_vel_nav.angular_radians_per_second"), 1u);
 }
 
 // Each command topic is gated on its own: a planner publishing fast must not spend the rate of
@@ -613,11 +615,12 @@ TEST_F(TranslatorTest, EachCommandTopicIsHeldToTheConfiguredRateOnItsOwn) {
   }
   Flush();
   const auto series = SensorSeriesIn(*transport_);
-  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
-  EXPECT_LE(series.at("cmd.linear_mps").size(), 6u) << "of 50 at 10 Hz into a 1 Hz gate";
-  EXPECT_GE(series.at("cmd.linear_mps").size(), 4u);
-  ASSERT_EQ(series.count("cmd.cmd_vel.linear_mps"), 1u);
-  EXPECT_EQ(series.at("cmd.cmd_vel.linear_mps").size(), 5u)
+  ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u);
+  EXPECT_LE(series.at("cmd.linear_meters_per_second").size(), 6u)
+      << "of 50 at 10 Hz into a 1 Hz gate";
+  EXPECT_GE(series.at("cmd.linear_meters_per_second").size(), 4u);
+  ASSERT_EQ(series.count("cmd.cmd_vel.linear_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.cmd_vel.linear_meters_per_second").size(), 5u)
       << "a command topic at the gate's own rate lost messages to the other one";
 }
 
@@ -634,17 +637,17 @@ TEST_F(TranslatorTest, ACommandRecordsOnlyItsFiniteComponents) {
     EXPECT_EQ(body.find("nan"), std::string::npos) << body;
     EXPECT_EQ(body.find("NaN"), std::string::npos) << body;
   }
-  EXPECT_TRUE(transport_->BodyContains("cmd.angular_rps"));
-  EXPECT_FALSE(transport_->BodyContains("cmd.linear_mps"));
+  EXPECT_TRUE(transport_->BodyContains("cmd.angular_radians_per_second"));
+  EXPECT_FALSE(transport_->BodyContains("cmd.linear_meters_per_second"));
 
   msg.linear.x = 1.0;
   msg.angular.z = std::numeric_limits<double>::infinity();
   t.Translate(Serialize(msg), Ctx("/cmd_vel", 1001.0), *runner_);
   Flush();
   const auto series = SensorSeriesIn(*transport_);
-  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
-  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{1.0}));
-  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.5}))
+  ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_meters_per_second"), (std::vector<double>{1.0}));
+  EXPECT_EQ(series.at("cmd.angular_radians_per_second"), (std::vector<double>{0.5}))
       << "an infinite yaw rate was recorded";
 }
 
@@ -667,8 +670,8 @@ TEST_F(TranslatorTest, AStopIsRecordedWhenTheRateLimitWouldDropIt) {
     Flush();
     {
       const auto series = SensorSeriesIn(*transport_);
-      ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
-      const auto& speeds = series.at("cmd.linear_mps");
+      ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u);
+      const auto& speeds = series.at("cmd.linear_meters_per_second");
       EXPECT_DOUBLE_EQ(speeds.back(), 0.0) << "the stop was dropped at phase " << phase;
       // The commands to move are still held to the rate: about 30 of the 50 or so, and the stop.
       EXPECT_LE(speeds.size() - recorded, 35u) << "phase " << phase;
@@ -682,7 +685,7 @@ TEST_F(TranslatorTest, AStopIsRecordedWhenTheRateLimitWouldDropIt) {
                   Ctx("/cmd_vel", start + 0.02 * (moving + i), 30.0), *runner_);
     }
     Flush();
-    const auto held = SensorSeriesIn(*transport_).at("cmd.linear_mps").size();
+    const auto held = SensorSeriesIn(*transport_).at("cmd.linear_meters_per_second").size();
     EXPECT_LE(held - recorded, 7u) << "every repeated stop passed the rate, at phase " << phase;
     recorded = held;
   }
@@ -703,11 +706,11 @@ TEST_F(TranslatorTest, ACommandMissingAValueIsNotTakenForTheStop) {
   t.Translate(Serialize(geometry_msgs::msg::Twist()), Ctx("/cmd_vel", 1000.2, 1.0), *runner_);
   Flush();
   const auto series = SensorSeriesIn(*transport_);
-  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
-  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{0.5, 0.0}))
+  ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_meters_per_second"), (std::vector<double>{0.5, 0.0}))
       << "the stop behind a command with a missing value was dropped";
-  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
-  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.1, 0.0}));
+  ASSERT_EQ(series.count("cmd.angular_radians_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_radians_per_second"), (std::vector<double>{0.1, 0.0}));
 }
 
 // A message with no finite value records nothing, so it must not act as though it had: it takes
@@ -724,10 +727,10 @@ TEST_F(TranslatorTest, AMessageWithNothingToRecordSpendsNeitherTheBareNamesNorTh
   t.Translate(Serialize(obeyed), Ctx("/cmd_vel", 1000.5, 1.0), *runner_);
   Flush();
   const auto series = SensorSeriesIn(*transport_);
-  ASSERT_EQ(series.count("cmd.linear_mps"), 1u)
+  ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u)
       << "a message that recorded nothing kept the bare names, or spent the rate";
-  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{0.5}));
-  EXPECT_EQ(series.count("cmd.cmd_vel.linear_mps"), 0u);
+  EXPECT_EQ(series.at("cmd.linear_meters_per_second"), (std::vector<double>{0.5}));
+  EXPECT_EQ(series.count("cmd.cmd_vel.linear_meters_per_second"), 0u);
 }
 
 // Two finite components can be a speed that is not: it overflows. Recorded, it reaches the wire as
@@ -741,9 +744,9 @@ TEST_F(TranslatorTest, ASpeedTooLargeToMeasureIsNotRecorded) {
   t.Translate(Serialize(msg), Ctx("/cmd_vel", 1000.0), *runner_);
   Flush();
   const auto series = SensorSeriesIn(*transport_);
-  EXPECT_EQ(series.count("cmd.linear_mps"), 0u);
-  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
-  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.1}));
+  EXPECT_EQ(series.count("cmd.linear_meters_per_second"), 0u);
+  ASSERT_EQ(series.count("cmd.angular_radians_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_radians_per_second"), (std::vector<double>{0.1}));
 }
 
 // Which topic keeps the bare names is per session, like the rest of a translator's state: the
@@ -759,9 +762,9 @@ TEST_F(TranslatorTest, TheBareCommandNamesAreChosenAfreshEachSession) {
   t.Translate(Serialize(obeyed), Ctx("/cmd_vel", 1000.3, 1.0), *runner_);
   Flush();
   const auto series = SensorSeriesIn(*transport_);
-  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
-  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{2.0, 0.5}));
-  EXPECT_EQ(series.count("cmd.cmd_vel.linear_mps"), 0u)
+  ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_meters_per_second"), (std::vector<double>{2.0, 0.5}));
+  EXPECT_EQ(series.count("cmd.cmd_vel.linear_meters_per_second"), 0u)
       << "the next session's first topic was qualified by the last session's";
 }
 
