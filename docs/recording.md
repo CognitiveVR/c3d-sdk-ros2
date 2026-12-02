@@ -190,7 +190,7 @@ A topic of any other type is subscribed and counted, its line in the periodic re
 | `sensor_msgs/msg/Imu` | `imu.roll_degrees`, `imu.pitch_degrees`, `imu.yaw_rate_degrees_per_second`, `imu.acceleration_meters_per_second_squared` (the magnitude, gravity included). An estimate whose covariance marks it absent (REP-145) is skipped, not recorded as zero. The IMU never feeds the pose timeline. |
 | `sensor_msgs/msg/JointState` | `joints.count`, `joints.effort_rms`, `joints.effort_max`, `joints.velocity_max` |
 | `sensor_msgs/msg/LaserScan` | `scan.range_min_meters` and `scan.range_mean_meters` over valid returns, and `scan.valid_fraction`. The ranges themselves are recorded only by a lidar stream. |
-| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_mps`, the commanded speed in the horizontal plane (meters per second, never negative), and `cmd.angular_rps`, the commanded yaw rate (radians per second, signed). A stop is recorded whatever the rate; see [Velocity commands](#velocity-commands) |
+| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_mps`, the commanded speed in the horizontal plane (meters per second, never negative), and `cmd.angular_rps`, the commanded yaw rate (radians per second, signed). A stop that ends a command to move is recorded whatever the rate; see [Velocity commands](#velocity-commands) |
 | `sensor_msgs/msg/BatteryState` | `battery.percent` (0 to 100), `battery.voltage`, `battery.current`, `battery.temperature`, and the events `robot.power.status_changed` and `robot.power.health_changed` |
 | `diagnostic_msgs/msg/DiagnosticArray` | the events `robot.diagnostic.degraded` and `robot.diagnostic.recovered` when a status changes level, and `robot.diagnostic.degraded` for a status first seen unhealthy |
 | `std_msgs/msg/Float32` | one series; see [Series names](#series-names) |
@@ -228,15 +228,18 @@ takes no name.
 A stop, a command whose speed and yaw rate are both zero, is recorded when it arrives even if the
 rate would have dropped it, so long as the last command recorded on that topic was one to move. A
 publisher faster than `rate_hz` that ends with a single zero therefore ends its series on that
-zero.
+zero. Like any sample, the zero is stored only when it differs from the series' last stored value
+by more than 0.001: a command that had already slowed to within 0.001 of zero ends on that value.
+A stop that follows a stop is held to the rate like any other command.
 
 A command topic is silent while nothing commands the robot, and the node records nothing for a
-topic that stops without publishing a stop. An unchanged command is stored again once 2 seconds
-have passed since its last stored sample, on the next message the rate passes: so a topic that
-keeps publishing a steady command, faster than once every 2 seconds and with a `rate_hz` of 0.5 or
-more, leaves samples a little over 2 seconds apart. A gap well beyond that is a topic that stopped
-publishing, not a command that held. A slower publisher, or a lower `rate_hz`, leaves gaps as long
-as its own period, and a held command cannot be told from silence there.
+topic that stops without publishing a stop. An unchanged command is stored again on the first
+recorded message that comes 2 seconds or more after its last stored sample. A held command
+therefore leaves samples at least 2 seconds apart, and less than 2 seconds plus one publishing
+period of the topic plus one `rate_hz` period. At the default 30 Hz, a topic published 10 times a
+second leaves them 2.0 to 2.1 seconds apart, and one published every 1.9 seconds leaves them 3.8
+seconds apart. A gap longer than that bound is a topic that stopped publishing, not a command that
+held.
 
 ### One topic per type for odometry, IMU, joint states and scans
 
