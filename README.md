@@ -73,7 +73,7 @@ misplaced or filed under another project. `doctor` finds most of them before you
 | | from |
 | -- | -- |
 | The robot's path and heading | tf, from `map` (or `odom`) to the robot's body frame |
-| Sensor series | the topics you allowlist: odometry, IMU, joint states, laser scans, plain `Float32` and `Int32MultiArray` sensors |
+| Sensor series | the topics you allowlist: odometry, IMU, joint states, laser scans, velocity commands, plain `Float32` and `Int32MultiArray` sensors |
 | Batteries and diagnostics | every `BatteryState` and `DiagnosticArray` topic, found by type |
 | Objectives | action servers' goal outcomes, Nav2's and the iRobot Create 3's by default |
 | Events | diagnostics and battery changes, localization jumps, Nav2 recoveries, and your own, published on `~/events` |

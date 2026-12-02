@@ -57,6 +57,7 @@
     # /tf_static need no entry. Empty by default.
     # topics:
     #   - "/odom"
+    #   - "/cmd_vel"
     #   - "/joint_states"
     #   - "/scan"
     #   - "/imu"

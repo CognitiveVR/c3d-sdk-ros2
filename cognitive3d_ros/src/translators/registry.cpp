@@ -11,6 +11,7 @@
 #include "cognitive3d_ros/translators/laser_scan_translator.hpp"
 #include "cognitive3d_ros/translators/objective_tracker.hpp"
 #include "cognitive3d_ros/translators/odometry_translator.hpp"
+#include "cognitive3d_ros/translators/twist_translator.hpp"
 
 namespace cognitive3d_ros {
 
@@ -85,6 +86,11 @@ void RegisterCoreTranslators(TranslatorRegistry& registry) {
   registry.Register(std::make_unique<OdometryTranslator>());
   registry.Register(std::make_unique<ImuTranslator>());
   registry.Register(std::make_unique<LaserScanTranslator>());
+  // A velocity command is one of two types, and the two translators share which topic keeps the
+  // bare `cmd.` names: see CommandTopics.
+  const auto command_topics = std::make_shared<CommandTopics>();
+  registry.Register(std::make_unique<TwistTranslator>(command_topics));
+  registry.Register(std::make_unique<TwistStampedTranslator>(command_topics));
   // Bare std_msgs types. These carry no unit and no meaning, so they are named
   // from `topic_config.<topic>.series` and record their values unconverted.
   registry.Register(std::make_unique<Float32Translator>());

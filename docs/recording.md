@@ -97,13 +97,14 @@ simulated second under `sim_time_on_wire`). Left out, it is the message type's d
 
 | message type | default |
 | -- | -- |
-| `nav_msgs/msg/Odometry`, `sensor_msgs/msg/JointState`, `sensor_msgs/msg/Imu`, `std_msgs/msg/Float32`, `std_msgs/msg/Int32MultiArray` | 30 Hz |
+| `nav_msgs/msg/Odometry`, `sensor_msgs/msg/JointState`, `sensor_msgs/msg/Imu`, `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped`, `std_msgs/msg/Float32`, `std_msgs/msg/Int32MultiArray` | 30 Hz |
 | `sensor_msgs/msg/LaserScan`, `sensor_msgs/msg/BatteryState` | 1 Hz |
 | `nav2_msgs/msg/BehaviorTreeLog` | 1 Hz, the window its transition rate is averaged over |
 
-Each battery topic is held to its own rate. A status or health change on a message the limit
-drops is recorded from the next message it passes, if it still holds. Diagnostics and action status
-topics have no rate limit: every message is read for the changes it carries.
+Each battery topic and each velocity command topic is held to its own rate. A status or health
+change on a message the limit drops is recorded from the next message it passes, if it still holds.
+Diagnostics and action status topics have no rate limit: every message is read for the changes it
+carries.
 
 A sensor series also skips a value that has moved by 0.001 or less since its previous sample,
 unless 2 seconds have passed, so a steady series carries one sample every 2 seconds.
@@ -189,6 +190,7 @@ A topic of any other type is subscribed and counted, its line in the periodic re
 | `sensor_msgs/msg/Imu` | `imu.roll_degrees`, `imu.pitch_degrees`, `imu.yaw_rate_degrees_per_second`, `imu.acceleration_meters_per_second_squared` (the magnitude, gravity included). An estimate whose covariance marks it absent (REP-145) is skipped, not recorded as zero. The IMU never feeds the pose timeline. |
 | `sensor_msgs/msg/JointState` | `joints.count`, `joints.effort_rms`, `joints.effort_max`, `joints.velocity_max` |
 | `sensor_msgs/msg/LaserScan` | `scan.range_min_meters` and `scan.range_mean_meters` over valid returns, and `scan.valid_fraction`. The ranges themselves are recorded only by a lidar stream. |
+| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_mps`, the commanded speed in the horizontal plane (meters per second, never negative), and `cmd.angular_rps`, the commanded yaw rate (radians per second, signed). A stop that ends a command to move is recorded whatever the rate; see [Velocity commands](#velocity-commands) |
 | `sensor_msgs/msg/BatteryState` | `battery.percent` (0 to 100), `battery.voltage`, `battery.current`, `battery.temperature`, and the events `robot.power.status_changed` and `robot.power.health_changed` |
 | `diagnostic_msgs/msg/DiagnosticArray` | the events `robot.diagnostic.degraded` and `robot.diagnostic.recovered` when a status changes level, and `robot.diagnostic.degraded` for a status first seen unhealthy |
 | `std_msgs/msg/Float32` | one series; see [Series names](#series-names) |
@@ -201,6 +203,46 @@ keeps `battery.*`, and each further one records `battery.<topic>.*`, its slashes
 `battery.robot1.aux_battery.percent`. Which topic keeps the bare name is decided by arrival order
 in each session, so on a robot with two batteries the bare series can belong to a different battery
 from one session to the next.
+
+### Velocity commands
+
+A velocity command topic is recorded only when it is in `topics`: no command topic is taken by its
+type. `cmd.linear_mps` and `cmd.angular_rps` are what the robot was told to do, beside the
+`odom.speed` and `odom.yaw_rate` that are what it did. A `Twist` and a `TwistStamped`, which Nav2
+publishes with `enable_stamped_cmd_vel`, record the same series; a `TwistStamped`'s own stamp is
+not read.
+
+`cmd.linear_mps` is the command's speed in the horizontal plane, from its linear x and y, and is
+never negative: a reversing command is a speed. `odom.speed` is the speed in all three axes, so on
+a robot whose odometry reports vertical speed the two differ even when the command is followed
+exactly. `cmd.angular_rps` is the command's angular z, signed as `odom.yaw_rate` is.
+
+Allowlist the topic the base obeys, the last one in the chain, when you want one command to compare
+with the odometry. A second command topic records under its own name. The first command topic a
+session records keeps `cmd.*`, and each further one records `cmd.<topic>.*`, its slashes turned
+into dots: `cmd.cmd_vel_nav.linear_mps`. Which topic keeps the bare name is decided by arrival
+order in each session, so with two command topics allowlisted the bare series can belong to a
+different one from one session to the next. A message with no finite value records nothing and
+takes no name.
+
+A stop, a command whose speed and yaw rate are both zero, is recorded when it arrives even if the
+rate would have dropped it, so long as the last command recorded on that topic was one to move. A
+publisher faster than `rate_hz` that ends with a single zero therefore ends its series on that
+zero. Like any sample, the zero is stored when it differs from the series' last stored value by
+more than 0.001, or when 2 seconds have passed since that value was stored: a command that slowed
+to within 0.001 of zero, on a topic that then falls silent less than 2 seconds after that value
+was stored, ends on that value. A stop that follows a stop is held to the rate like any other
+command.
+
+A command topic is silent while nothing commands the robot, and the node records nothing for a
+topic that stops without publishing a stop. An unchanged command is stored again on the first
+recorded message that comes 2 seconds or more after its last stored sample. A held command
+therefore leaves samples at least 2 seconds apart, and less than 2 seconds plus the longest
+interval between two messages recorded from the topic. That interval is under one `rate_hz` period
+more than the longest the publisher leaves between two messages, jitter included. A regular 10 Hz
+topic at the default 30 Hz leaves samples 2.0 to 2.1 seconds apart, and one published every 1.9
+seconds leaves them 3.8 seconds apart. A gap longer than that is a topic that stopped publishing,
+not a command that held.
 
 ### One topic per type for odometry, IMU, joint states and scans
 

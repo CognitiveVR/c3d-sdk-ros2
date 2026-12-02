@@ -32,6 +32,7 @@
 #include "cognitive3d_ros/translators/laser_scan_translator.hpp"
 #include "cognitive3d_ros/translators/objective_tracker.hpp"
 #include "cognitive3d_ros/translators/odometry_translator.hpp"
+#include "cognitive3d_ros/translators/twist_translator.hpp"
 
 using namespace cognitive3d_ros;
 namespace fs = std::filesystem;
@@ -525,6 +526,243 @@ TEST_F(TranslatorTest, OdometryRecordsSpeedNotPose) {
   EXPECT_TRUE(transport_->BodyContains("odom.speed"));
   EXPECT_TRUE(transport_->BodyContains("5.0")) << "sqrt(3^2+4^2) should be 5";
   EXPECT_TRUE(transport_->BodyContains("odom.yaw_rate"));
+}
+
+// ---------------------------------------------------------------------------
+// Velocity commands
+// ---------------------------------------------------------------------------
+
+TEST_F(TranslatorTest, ATwistRecordsTheCommandedSpeedInThePlaneAndTheSignedYawRate) {
+  // The speed is what `odom.speed` is laid against, so it is a magnitude: a reversing command is
+  // a speed, not a negative one. A z component commands no ground motion and must not lengthen
+  // it. The yaw rate keeps its sign, as `odom.yaw_rate` does.
+  TwistTranslator t;
+  geometry_msgs::msg::Twist msg;
+  msg.linear.x = -3.0;
+  msg.linear.y = 4.0;
+  msg.linear.z = 12.0;
+  msg.angular.z = -0.75;
+  t.Translate(Serialize(msg), Ctx("/cmd_vel", 1000.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{5.0}));
+  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{-0.75}));
+}
+
+TEST_F(TranslatorTest, ATwistStampedRecordsWhatATwistDoes) {
+  // Nav2 with `enable_stamped_cmd_vel` publishes the same command under a header. A robot that
+  // turns the option on must not lose its command series, nor gain differently named ones.
+  TwistStampedTranslator t;
+  geometry_msgs::msg::TwistStamped msg;
+  msg.header.stamp.sec = 5;
+  msg.twist.linear.x = 6.0;
+  msg.twist.linear.y = -8.0;
+  msg.twist.angular.z = 0.25;
+  t.Translate(Serialize(msg), Ctx("/cmd_vel", 1000.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{10.0}));
+  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.25}));
+}
+
+TEST_F(TranslatorTest, CommandTopicsOfBothTypesKeepTheirOwnSeriesAndOnlyTheFirstIsBare) {
+  // Through the registry, because which topic keeps the bare names is shared between the two
+  // types there and nowhere else: a planner's stamped output and the plain command the base obeys
+  // are two instances, and each claiming `cmd.` would interleave them on one series.
+  TranslatorRegistry registry;
+  RegisterCoreTranslators(registry);
+  ITranslator* plain = registry.Find("geometry_msgs/msg/Twist");
+  ITranslator* stamped = registry.Find("geometry_msgs/msg/TwistStamped");
+  ASSERT_NE(plain, nullptr);
+  ASSERT_NE(stamped, nullptr);
+
+  geometry_msgs::msg::Twist obeyed;
+  obeyed.linear.x = 0.5;
+  geometry_msgs::msg::TwistStamped planned;
+  planned.twist.linear.x = 2.0;
+  for (int i = 0; i < 3; ++i) {
+    plain->Translate(Serialize(obeyed), Ctx("/cmd_vel", 1000.0 + i), *runner_);
+    stamped->Translate(Serialize(planned), Ctx("/robot1/cmd_vel_nav", 1000.0 + i), *runner_);
+  }
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u) << "the first topic must keep the bare series";
+  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{0.5, 0.5, 0.5}));
+  ASSERT_EQ(series.count("cmd.robot1.cmd_vel_nav.linear_mps"), 1u);
+  EXPECT_EQ(series.at("cmd.robot1.cmd_vel_nav.linear_mps"), (std::vector<double>{2.0, 2.0, 2.0}));
+  EXPECT_EQ(series.count("cmd.robot1.cmd_vel_nav.angular_rps"), 1u);
+}
+
+// Each command topic is gated on its own: a planner publishing fast must not spend the rate of
+// the command the base obeys.
+TEST_F(TranslatorTest, EachCommandTopicIsHeldToTheConfiguredRateOnItsOwn) {
+  TwistTranslator t;
+  for (int i = 0; i < 50; ++i) {  // five seconds at 10 Hz into a 1 Hz gate
+    geometry_msgs::msg::Twist fast;
+    fast.linear.x = 1.0 + 0.01 * i;
+    t.Translate(Serialize(fast), Ctx("/cmd_vel_nav", 1000.0 + 0.1 * i, 1.0), *runner_);
+    if (i % 10 == 0) {  // and once a second, between those, on a second topic
+      geometry_msgs::msg::Twist slow;
+      slow.linear.x = 0.2 + 0.01 * i;
+      t.Translate(Serialize(slow), Ctx("/cmd_vel", 1000.5 + i / 10, 1.0), *runner_);
+    }
+  }
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
+  EXPECT_LE(series.at("cmd.linear_mps").size(), 6u) << "of 50 at 10 Hz into a 1 Hz gate";
+  EXPECT_GE(series.at("cmd.linear_mps").size(), 4u);
+  ASSERT_EQ(series.count("cmd.cmd_vel.linear_mps"), 1u);
+  EXPECT_EQ(series.at("cmd.cmd_vel.linear_mps").size(), 5u)
+      << "a command topic at the gate's own rate lost messages to the other one";
+}
+
+TEST_F(TranslatorTest, ACommandRecordsOnlyItsFiniteComponents) {
+  // NaN is not valid JSON and would corrupt the whole payload, and one unreadable component says
+  // nothing about the other.
+  TwistTranslator t;
+  geometry_msgs::msg::Twist msg;
+  msg.linear.x = std::numeric_limits<double>::quiet_NaN();
+  msg.angular.z = 0.5;
+  t.Translate(Serialize(msg), Ctx("/cmd_vel", 1000.0), *runner_);
+  Flush();
+  for (const auto& body : transport_->bodies) {
+    EXPECT_EQ(body.find("nan"), std::string::npos) << body;
+    EXPECT_EQ(body.find("NaN"), std::string::npos) << body;
+  }
+  EXPECT_TRUE(transport_->BodyContains("cmd.angular_rps"));
+  EXPECT_FALSE(transport_->BodyContains("cmd.linear_mps"));
+
+  msg.linear.x = 1.0;
+  msg.angular.z = std::numeric_limits<double>::infinity();
+  t.Translate(Serialize(msg), Ctx("/cmd_vel", 1001.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{1.0}));
+  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.5}))
+      << "an infinite yaw rate was recorded";
+}
+
+// A publisher faster than the rate ends on one zero, and whether the gate would pass that message
+// is a matter of phase: at 50 Hz into 30 Hz, two phases in five drop it. A series that ends on the
+// last speed commanded says the robot was told to keep moving.
+TEST_F(TranslatorTest, AStopIsRecordedWhenTheRateLimitWouldDropIt) {
+  std::size_t recorded = 0;
+  for (int phase = 0; phase < 5; ++phase) {
+    TwistTranslator t;
+    geometry_msgs::msg::Twist go;
+    go.linear.x = 0.5;
+    const double start = 2000.0 + 10.0 * phase;
+    const int moving = 50 + phase;
+    for (int i = 0; i < moving; ++i) {
+      t.Translate(Serialize(go), Ctx("/cmd_vel", start + 0.02 * i, 30.0), *runner_);
+    }
+    t.Translate(Serialize(geometry_msgs::msg::Twist()),
+                Ctx("/cmd_vel", start + 0.02 * moving, 30.0), *runner_);
+    Flush();
+    {
+      const auto series = SensorSeriesIn(*transport_);
+      ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
+      const auto& speeds = series.at("cmd.linear_mps");
+      EXPECT_DOUBLE_EQ(speeds.back(), 0.0) << "the stop was dropped at phase " << phase;
+      // The commands to move are still held to the rate: about 30 of the 50 or so, and the stop.
+      EXPECT_LE(speeds.size() - recorded, 35u) << "phase " << phase;
+      EXPECT_GE(speeds.size() - recorded, 29u) << "phase " << phase;
+      recorded = speeds.size();
+    }
+    // Only the stop that ends a command to move is let through. A base held at zero at 50 Hz is
+    // as rate limited as any other command: nine more stops are about five samples, not nine.
+    for (int i = 1; i <= 9; ++i) {
+      t.Translate(Serialize(geometry_msgs::msg::Twist()),
+                  Ctx("/cmd_vel", start + 0.02 * (moving + i), 30.0), *runner_);
+    }
+    Flush();
+    const auto held = SensorSeriesIn(*transport_).at("cmd.linear_mps").size();
+    EXPECT_LE(held - recorded, 7u) << "every repeated stop passed the rate, at phase " << phase;
+    recorded = held;
+  }
+}
+
+// A command with one value missing is not the stop, even when the value it has is zero: it can
+// zero only one series. Taken for the stop, it would use up the one pass through the rate, and the
+// whole stop behind it would be dropped with the speed still standing.
+TEST_F(TranslatorTest, ACommandMissingAValueIsNotTakenForTheStop) {
+  TwistTranslator t;
+  geometry_msgs::msg::Twist go;
+  go.linear.x = 0.5;
+  go.angular.z = 0.1;
+  t.Translate(Serialize(go), Ctx("/cmd_vel", 1000.0, 1.0), *runner_);
+  geometry_msgs::msg::Twist half;
+  half.linear.x = std::numeric_limits<double>::quiet_NaN();
+  t.Translate(Serialize(half), Ctx("/cmd_vel", 1000.1, 1.0), *runner_);
+  t.Translate(Serialize(geometry_msgs::msg::Twist()), Ctx("/cmd_vel", 1000.2, 1.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{0.5, 0.0}))
+      << "the stop behind a command with a missing value was dropped";
+  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.1, 0.0}));
+}
+
+// A message with no finite value records nothing, so it must not act as though it had: it takes
+// neither the bare names from the topic that does record, nor that topic's place in the rate.
+TEST_F(TranslatorTest, AMessageWithNothingToRecordSpendsNeitherTheBareNamesNorTheRate) {
+  TwistTranslator t;
+  geometry_msgs::msg::Twist unusable;
+  unusable.linear.x = std::numeric_limits<double>::quiet_NaN();
+  unusable.angular.z = std::numeric_limits<double>::quiet_NaN();
+  t.Translate(Serialize(unusable), Ctx("/cmd_vel_nav", 1000.0, 1.0), *runner_);
+  t.Translate(Serialize(unusable), Ctx("/cmd_vel", 1000.0, 1.0), *runner_);
+  geometry_msgs::msg::Twist obeyed;
+  obeyed.linear.x = 0.5;
+  t.Translate(Serialize(obeyed), Ctx("/cmd_vel", 1000.5, 1.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u)
+      << "a message that recorded nothing kept the bare names, or spent the rate";
+  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{0.5}));
+  EXPECT_EQ(series.count("cmd.cmd_vel.linear_mps"), 0u);
+}
+
+// Two finite components can be a speed that is not: it overflows. Recorded, it reaches the wire as
+// zero, a stop nobody commanded.
+TEST_F(TranslatorTest, ASpeedTooLargeToMeasureIsNotRecorded) {
+  TwistTranslator t;
+  geometry_msgs::msg::Twist msg;
+  msg.linear.x = 1.5e308;
+  msg.linear.y = 1.5e308;
+  msg.angular.z = 0.1;
+  t.Translate(Serialize(msg), Ctx("/cmd_vel", 1000.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  EXPECT_EQ(series.count("cmd.linear_mps"), 0u);
+  ASSERT_EQ(series.count("cmd.angular_rps"), 1u);
+  EXPECT_EQ(series.at("cmd.angular_rps"), (std::vector<double>{0.1}));
+}
+
+// Which topic keeps the bare names is per session, like the rest of a translator's state: the
+// topic a session records first keeps them, whichever one the session before it recorded first.
+TEST_F(TranslatorTest, TheBareCommandNamesAreChosenAfreshEachSession) {
+  TwistTranslator t;
+  geometry_msgs::msg::Twist planned;
+  planned.linear.x = 2.0;
+  t.Translate(Serialize(planned), Ctx("/cmd_vel_nav", 1000.0, 1.0), *runner_);
+  t.Reset();
+  geometry_msgs::msg::Twist obeyed;
+  obeyed.linear.x = 0.5;
+  t.Translate(Serialize(obeyed), Ctx("/cmd_vel", 1000.3, 1.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  ASSERT_EQ(series.count("cmd.linear_mps"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_mps"), (std::vector<double>{2.0, 0.5}));
+  EXPECT_EQ(series.count("cmd.cmd_vel.linear_mps"), 0u)
+      << "the next session's first topic was qualified by the last session's";
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,6 +1361,8 @@ TEST_F(TranslatorTest, RegistryCoversTheCoreTypes) {
   EXPECT_TRUE(registry.Handles("nav_msgs/msg/Odometry"));
   EXPECT_TRUE(registry.Handles("sensor_msgs/msg/Imu"));
   EXPECT_TRUE(registry.Handles("sensor_msgs/msg/LaserScan"));
+  EXPECT_TRUE(registry.Handles("geometry_msgs/msg/Twist"));
+  EXPECT_TRUE(registry.Handles("geometry_msgs/msg/TwistStamped"));
   EXPECT_TRUE(registry.Handles("diagnostic_msgs/msg/DiagnosticArray"));
   EXPECT_TRUE(registry.Handles("action_msgs/msg/GoalStatusArray"));
   // Nav2 lives in its own optional package, so a robot running neither Nav2 nor
@@ -1435,6 +1675,7 @@ TEST(SharedSeries, ASecondTopicOfAFixedSeriesTypeIsNamedWithTheFirst) {
   }
   for (const std::string type :
        {"std_msgs/msg/Float32", "std_msgs/msg/Int32MultiArray", "sensor_msgs/msg/BatteryState",
+        "geometry_msgs/msg/Twist", "geometry_msgs/msg/TwistStamped",
         "diagnostic_msgs/msg/DiagnosticArray", "action_msgs/msg/GoalStatusArray",
         "sensor_msgs/msg/Temperature"}) {
     EXPECT_EQ(SharedSeriesWarning(registry, type, "/first", "/second"), "") << type;
