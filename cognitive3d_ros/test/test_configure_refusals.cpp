@@ -249,12 +249,16 @@ TEST_F(ConfigureRefusals, EveryRemovedKeyAFileSetsIsNamedInOneRefusal) {
     parameters.push_back(rclcpp::Parameter("lidar_flush_bytes", 4096));
     parameters.push_back(rclcpp::Parameter("camera_flush_s", 3.0));
     parameters.push_back(rclcpp::Parameter("lidar_flush_s", 3.0));
+    parameters.push_back(rclcpp::Parameter("camera.front.format", std::string("jpeg")));
     const auto node = MakeNode(parameters);
     const std::string refusal = Configure(*node);
     EXPECT_EQ(refusal.rfind("camera_flush_s, lidar_flush_s, lidar_flush_bytes were removed: ", 0),
               0u)
         << refusal;
-    EXPECT_NE(refusal.find("Delete the keys"), std::string::npos) << refusal;
+    EXPECT_NE(refusal.find("Delete the keys. camera.front.format was removed: a camera is "
+                           "recorded as H.264 video"),
+              std::string::npos)
+        << refusal;
     EXPECT_EQ(refusal.find("camera_flush_bytes"), std::string::npos) << refusal;
   }
   {

@@ -192,7 +192,20 @@ constexpr const char* kRemovedCameraFieldWhy =
     ": a camera is recorded as H.264 video, its quality set by preset and crf, or as stills with "
     "mode: stills, their quality set by still_jpeg_quality. ";
 
-// One refusal for every removed key a params file sets, so a 1.x file is corrected in one pass.
+// camera.<name>.<field> for a removed field, whatever the name and whether `cameras` lists it.
+bool IsRemovedCameraField(const std::string& key) {
+  const std::string prefix = "camera.";
+  if (key.rfind(prefix, 0) != 0) return false;
+  for (const char* removed : kRemovedCameraFields) {
+    const std::string suffix = std::string(".") + removed;
+    if (key.size() > prefix.size() + suffix.size() &&
+        key.compare(key.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::string RemovedKeysRefusal(const std::vector<std::string>& keys, const char* why) {
   std::string named;
   for (const std::string& key : keys) named += (named.empty() ? "" : ", ") + key;
@@ -613,14 +626,24 @@ bool Cognitive3DNode::LoadConfig(std::string* error) {
     if (error) *error = kApplicationKeyParameterRefused;
     return false;
   }
-  std::vector<std::string> removed_set;
+  // One refusal names every removed key the file sets, so a 1.x file is corrected in one pass.
+  std::vector<std::string> removed_flush, removed_camera;
   for (const char* removed : kRemovedFlushKeys) {
     if (get_node_parameters_interface()->get_parameter_overrides().count(removed) != 0) {
-      removed_set.push_back(removed);
+      removed_flush.push_back(removed);
     }
   }
-  if (!removed_set.empty()) {
-    if (error) *error = RemovedKeysRefusal(removed_set, kRemovedFlushKeyWhy);
+  for (const auto& given : get_node_parameters_interface()->get_parameter_overrides()) {
+    if (IsRemovedCameraField(given.first)) removed_camera.push_back(given.first);
+  }
+  std::string removed;
+  if (!removed_flush.empty()) removed = RemovedKeysRefusal(removed_flush, kRemovedFlushKeyWhy);
+  if (!removed_camera.empty()) {
+    removed += (removed.empty() ? "" : ". ") +
+               RemovedKeysRefusal(removed_camera, kRemovedCameraFieldWhy);
+  }
+  if (!removed.empty()) {
+    if (error) *error = removed;
     return false;
   }
   // Mandatory values the node resolves itself. They are reported together with
@@ -1398,24 +1421,6 @@ std::string Cognitive3DNode::UnreadBlockKey(const std::string& block, const std:
              prefix + unlisted + ".* key";
     }
     if (has_parameter(key)) continue;
-    if (block == "camera" && rest.size() > name.size()) {
-      const auto removed_field = [&](const std::string& camera_key) {
-        if (camera_key.rfind(prefix, 0) != 0 || has_parameter(camera_key)) return false;
-        const std::string under = camera_key.substr(prefix.size());
-        const std::string camera = owner(under);
-        if (camera.empty() || under.size() <= camera.size()) return false;
-        const std::string field = under.substr(camera.size() + 1);
-        return std::any_of(std::begin(kRemovedCameraFields), std::end(kRemovedCameraFields),
-                           [&field](const char* removed) { return field == removed; });
-      };
-      if (removed_field(key)) {
-        std::vector<std::string> removed_set;
-        for (const auto& other : get_node_parameters_interface()->get_parameter_overrides()) {
-          if (removed_field(other.first)) removed_set.push_back(other.first);
-        }
-        return RemovedKeysRefusal(removed_set, kRemovedCameraFieldWhy);
-      }
-    }
     const std::string own = prefix + name + ".";
     std::string fields;
     for (const std::string& declared : list_parameters({prefix + name}, 0).names) {
