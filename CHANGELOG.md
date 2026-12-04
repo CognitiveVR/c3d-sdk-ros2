@@ -8,6 +8,105 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-02
+
+The platform now stores camera frames, laser scans and point clouds in the formats of this release
+only. From SDK 1.x it refuses all three with a 400, and the node discards them: upgrade every
+robot that records a camera or a lidar.
+
+### Added
+
+- A camera can be recorded as still images: `camera.<name>.mode: stills` sends JPEG stills, each
+  with the camera's pose, field of view and frame, which the platform stores apart from video.
+  `camera.<name>.still_rate_hz`, default 1 and at most 10, is its rate, and
+  `camera.<name>.still_jpeg_quality`, default 80, the quality of a still the node encodes. A
+  `CompressedImage` that is already a JPEG no wider than `max_width_px` is sent as published. A
+  stills camera runs no encoder, so it needs no `ffmpeg`. See
+  [Record a camera as stills](docs/camera-and-lidar.md#record-a-camera-as-stills).
+- Session properties per camera `c3d.ros.camera.<name>.mode`, and for a stills camera
+  `.jpeg_quality`, with `.codec` reading `jpeg`.
+- `ffmpeg_path`, the encoder binary, default `ffmpeg`, and per camera `camera.<name>.preset`,
+  `camera.<name>.crf` and `camera.<name>.max_bitrate_kbps`, up to 1,000,000.
+- Session properties per camera `c3d.ros.camera.<name>.codec`, `.preset`, `.crf`,
+  `.max_bitrate_kilobits_per_second` and `.chunk_seconds`, and per `PointCloud2` lidar
+  `c3d.ros.lidar.<name>.pointcloud.encoding`, the encoding the clouds are written in.
+- Health series per camera, `dropped_backlog`, `dropped_at_stop`, `encoder_restarts`,
+  `gap_restarts` and `dropped_no_session`, as `c3d.camera.<name>.<series>`, and
+  `c3d.camera_access_units_dropped`.
+- A camera's chunk ends before it would pass 8 MiB, under the platform's 10 MiB per object: the
+  encoder is restarted and the frames since encoded again from a keyframe, counted per camera in
+  `size_restarts`, with `dropped_replay` for any it could not keep. `camera.<name>.replay_max_mb`,
+  default 192, bounds the memory that keeps them.
+- A camera whose 3 second chunk is estimated over 6 MiB gets chunks of 1 to 3 seconds, chosen when
+  its encoder starts and logged once. One at which not even 1 second fits is refused at its first
+  frame, counted in `refused`. `doctor`'s `camera/<name>` check prints the chunk length and fails
+  such a camera.
+- Without `max_bitrate_kbps`, a camera whose replay does not fit in `replay_max_mb`, 4K at the
+  default, runs with a bitrate cap of 6 MiB over its chunk length. A camera whose chunks reach
+  8 MiB 3 times in a session gets chunks half as long, down to 1 second, then that cap.
+  `doctor` names the cap a camera would run with.
+- Per camera and lidar, `backward_stamps` counts records whose time is earlier than the one
+  before; they are stored as they came, and a chunk's or block's `startMs` and `endMs` are its
+  least and greatest time.
+- `c3d.chunks_discarded` counts the chunks the platform rejected with 400, 413, 415 or 422, which
+  are deleted, and `~/diagnostics` warns once any has been.
+- Per camera, `c3d.camera.<name>.rejected_too_large` counts chunks the platform refused with a 413
+  as larger than its 10 MiB, which are deleted; the first in a session is logged.
+- A scan block or a cloud object closes at 16,384 scans or clouds, so one whose stamps stop
+  advancing stays under the platform's 10 MiB.
+- Velocity commands are recorded: an allowlisted `geometry_msgs/msg/Twist` or
+  `geometry_msgs/msg/TwistStamped` topic records `cmd.linear_meters_per_second`, the commanded speed
+  in the plane in meters per second, and `cmd.angular_radians_per_second`, the commanded yaw rate in
+  radians per second, at up to 30 Hz, beside the `odom.speed` and `odom.yaw_rate` the robot
+  achieved. A second command topic records as `cmd.<topic>.*`. A command of zero that follows a
+  recorded command to move is recorded even when the rate would drop it, so a publisher faster than
+  the rate that ends on one stop ends its series there. No command topic is taken by its type: add
+  it to `topics`. Until now such a topic was subscribed and counted, and recorded nothing. See
+  [Velocity commands](docs/recording.md#velocity-commands).
+- `doctor`'s `camera encoder` check, which is FATAL when a camera is configured and `ffmpeg` cannot
+  run, or cannot encode two small frames with a camera's `preset`, `crf` and `max_bitrate_kbps`;
+  configure refuses for the same reasons. Its `camera/<name>` check reports an estimated size and
+  rate.
+
+### Changed
+
+- **BREAKING:** Camera frames are stored as 3 second H.264 chunks, encoded by the host's `ffmpeg`,
+  not as JPEG frames. `camera.<name>.format` and `camera.<name>.jpeg_quality` are removed, and
+  configure now refuses a params file that sets either, naming each, so a node configured with
+  them does not start. The session properties of the same names are removed too. Migrate: delete
+  both keys, set `preset` and `crf` if you want other than `ultrafast` and `28`, and install
+  `ffmpeg`. A camera slower than one frame every 3 seconds starts an encoder for every frame as
+  video: give it `mode: stills`.
+- **BREAKING:** Laser scans are stored as blocks of 3 seconds of uint16 codes, 1 mm up to a
+  `range_max` of 65 m and 1 cm beyond, delta coded, byte shuffled and compressed with zstd, and a
+  scan with more than 65,535 rays is refused. With `lidar.<name>.intensities: true`, an intensity
+  is stored as a whole number from 0 to 65,535, not as the float it was, so a driver that
+  publishes fractions from 0 to 1 stores only 0 and 1. Migrate: read `ScanBlock` as
+  [Data format](docs/data-format.md#laser-scan-blocks) describes.
+- **BREAKING:** Point clouds are delta coded per plane and packed into objects that close at 2 MiB or 5
+  seconds, a single cloud over 2 MiB being an object of its own, and `lidar.<name>.pointcloud.zstd_level` defaults to 3, up from 1. Migrate: read
+  `CloudBlock` as [Data format](docs/data-format.md#point-cloud-objects) describes, and set
+  `zstd_level: 1` to keep the old level.
+- **BREAKING:** `camera_flush_s`, `camera_flush_bytes`, `lidar_flush_s` and `lidar_flush_bytes` are
+  removed: a chunk, a block or an object closes by its own rule, and configure refuses a params
+  file that sets any, naming each. Migrate: delete them.
+- **BREAKING:** `lidar.<name>.pointcloud.max_points` is bounded so one cloud encodes to at most
+  8 MiB, about 1.39 million points at the defaults, and configure refuses a larger value, naming
+  the bound. Migrate: set `max_points` to the bound or less.
+- **BREAKING:** Configure refuses a camera or lidar name longer than 256 bytes, the longest id the
+  platform takes: every object of a longer one would be refused. Migrate: shorten the name.
+- **BREAKING:** The camera and lidar payloads carry `formatVersion` `"2.0"`, under the schemas
+  `CameraPayload` with `FrameMeta`, and `LidarPayload` with `ScanBlock` and `CloudBlock`. Migrate:
+  nothing on the robot. The Cognitive3D platform reads them; a gateway of your own, set with
+  `gateway`, has to read them too.
+- The `cognitive3d-ros` deb recommends `ffmpeg`, the camera encoder, and does not depend on it:
+  a robot with a camera installs it with the SDK, as [Install](docs/install.md) shows.
+- A camera on a `CompressedImage` topic is decoded and encoded again as H.264. Its JPEG is no
+  longer stored as published, so a compressed topic now costs the CPU of a decode as well as the
+  encode.
+- `doctor` no longer warns about an encoded camera or lidar record over 900 KiB: a chunk, a block
+  or an object closes by its own rule.
+
 ## [1.1.0] - 2026-10-13
 
 ### Changed
@@ -75,5 +174,6 @@ Cognitive3D dashboard. Start with the [Quickstart](docs/quickstart.md).
 - The verifiers are diagnostics on an unversioned API, and the installed C++ headers are not a
   supported API: either can change in any release.
 
+[2.0.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v2.0.0
 [1.1.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v1.1.0
 [1.0.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v1.0.0

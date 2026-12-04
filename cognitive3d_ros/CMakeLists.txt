@@ -61,6 +61,7 @@ add_library(cognitive3d_ros_component SHARED
   src/translators/battery_translator.cpp
   src/translators/joint_state_translator.cpp
   src/translators/odometry_translator.cpp
+  src/translators/twist_translator.cpp
   src/translators/imu_translator.cpp
   src/translators/laser_scan_translator.cpp
   src/translators/float32_translator.cpp
@@ -298,7 +299,7 @@ if(BUILD_TESTING)
   ament_add_gtest(test_translators test/test_translators.cpp)
   target_link_libraries(test_translators cognitive3d_ros_component)
   ament_target_dependencies(test_translators
-    rclcpp sensor_msgs nav_msgs diagnostic_msgs action_msgs std_msgs)
+    rclcpp sensor_msgs nav_msgs geometry_msgs diagnostic_msgs action_msgs std_msgs)
 endif()
 
 ament_export_include_directories("include/${PROJECT_NAME}")

@@ -97,13 +97,14 @@ simulated second under `sim_time_on_wire`). Left out, it is the message type's d
 
 | message type | default |
 | -- | -- |
-| `nav_msgs/msg/Odometry`, `sensor_msgs/msg/JointState`, `sensor_msgs/msg/Imu`, `std_msgs/msg/Float32`, `std_msgs/msg/Int32MultiArray` | 30 Hz |
+| `nav_msgs/msg/Odometry`, `sensor_msgs/msg/JointState`, `sensor_msgs/msg/Imu`, `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped`, `std_msgs/msg/Float32`, `std_msgs/msg/Int32MultiArray` | 30 Hz |
 | `sensor_msgs/msg/LaserScan`, `sensor_msgs/msg/BatteryState` | 1 Hz |
 | `nav2_msgs/msg/BehaviorTreeLog` | 1 Hz, the window its transition rate is averaged over |
 
-Each battery topic is held to its own rate. A status or health change on a message the limit
-drops is recorded from the next message it passes, if it still holds. Diagnostics and action status
-topics have no rate limit: every message is read for the changes it carries.
+Each battery topic and each velocity command topic is held to its own rate. A status or health
+change on a message the limit drops is recorded from the next message it passes, if it still holds.
+Diagnostics and action status topics have no rate limit: every message is read for the changes it
+carries.
 
 A sensor series also skips a value that has moved by 0.001 or less since its previous sample,
 unless 2 seconds have passed, so a steady series carries one sample every 2 seconds.
@@ -189,6 +190,7 @@ A topic of any other type is subscribed and counted, its line in the periodic re
 | `sensor_msgs/msg/Imu` | `imu.roll_degrees`, `imu.pitch_degrees`, `imu.yaw_rate_degrees_per_second`, `imu.acceleration_meters_per_second_squared` (the magnitude, gravity included). An estimate whose covariance marks it absent (REP-145) is skipped, not recorded as zero. The IMU never feeds the pose timeline. |
 | `sensor_msgs/msg/JointState` | `joints.count`, `joints.effort_rms`, `joints.effort_max`, `joints.velocity_max` |
 | `sensor_msgs/msg/LaserScan` | `scan.range_min_meters` and `scan.range_mean_meters` over valid returns, and `scan.valid_fraction`. The ranges themselves are recorded only by a lidar stream. |
+| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_meters_per_second`, the commanded speed in the horizontal plane (meters per second, never negative), and `cmd.angular_radians_per_second`, the commanded yaw rate (radians per second, signed). A stop that ends a command to move is recorded whatever the rate; see [Velocity commands](#velocity-commands) |
 | `sensor_msgs/msg/BatteryState` | `battery.percent` (0 to 100), `battery.voltage`, `battery.current`, `battery.temperature`, and the events `robot.power.status_changed` and `robot.power.health_changed` |
 | `diagnostic_msgs/msg/DiagnosticArray` | the events `robot.diagnostic.degraded` and `robot.diagnostic.recovered` when a status changes level, and `robot.diagnostic.degraded` for a status first seen unhealthy |
 | `std_msgs/msg/Float32` | one series; see [Series names](#series-names) |
@@ -201,6 +203,47 @@ keeps `battery.*`, and each further one records `battery.<topic>.*`, its slashes
 `battery.robot1.aux_battery.percent`. Which topic keeps the bare name is decided by arrival order
 in each session, so on a robot with two batteries the bare series can belong to a different battery
 from one session to the next.
+
+### Velocity commands
+
+A velocity command topic is recorded only when it is in `topics`: no command topic is taken by its
+type. `cmd.linear_meters_per_second` and `cmd.angular_radians_per_second` are what the robot was
+told to do, beside the `odom.speed` and `odom.yaw_rate` that are what it did. A `Twist` and a
+`TwistStamped`, which Nav2 publishes with `enable_stamped_cmd_vel`, record the same series; a
+`TwistStamped`'s own stamp is not read.
+
+`cmd.linear_meters_per_second` is the command's speed in the horizontal plane, from its linear x and
+y, and is never negative: a reversing command is a speed. `odom.speed` is the speed in all three
+axes, so on a robot whose odometry reports vertical speed the two differ even when the command is
+followed exactly. `cmd.angular_radians_per_second` is the command's angular z, signed as
+`odom.yaw_rate` is.
+
+Allowlist the topic the base obeys, the last one in the chain, when you want one command to compare
+with the odometry. A second command topic records under its own name. The first command topic a
+session records keeps `cmd.*`, and each further one records `cmd.<topic>.*`, its slashes turned into
+dots: `cmd.cmd_vel_nav.linear_meters_per_second`. Which topic keeps the bare name is decided by
+arrival order in each session, so with two command topics allowlisted the bare series can belong to
+a different one from one session to the next. A message with no finite value records nothing and
+takes no name.
+
+A stop, a command whose speed and yaw rate are both zero, is recorded when it arrives even if the
+rate would have dropped it, so long as the last command recorded on that topic was one to move. A
+publisher faster than `rate_hz` that ends with a single zero therefore ends its series on that
+zero. Like any sample, the zero is stored when it differs from the series' last stored value by
+more than 0.001, or when 2 seconds have passed since that value was stored: a command that slowed
+to within 0.001 of zero, on a topic that then falls silent less than 2 seconds after that value
+was stored, ends on that value. A stop that follows a stop is held to the rate like any other
+command.
+
+A command topic is silent while nothing commands the robot, and the node records nothing for a
+topic that stops without publishing a stop. An unchanged command is stored again on the first
+recorded message that comes 2 seconds or more after its last stored sample. A held command
+therefore leaves samples at least 2 seconds apart, and less than 2 seconds plus the longest
+interval between two messages recorded from the topic. That interval is under one `rate_hz` period
+more than the longest the publisher leaves between two messages, jitter included. A regular 10 Hz
+topic at the default 30 Hz leaves samples 2.0 to 2.1 seconds apart, and one published every 1.9
+seconds leaves them 3.8 seconds apart. A gap longer than that is a topic that stopped publishing,
+not a command that held.
 
 ### One topic per type for odometry, IMU, joint states and scans
 
@@ -403,6 +446,16 @@ session time while the session is open: 5 simulated seconds under `sim_time_on_w
 whether a gap in the data is real. Counts marked "since configure" run across every session since
 the node was configured; the others start over with each session.
 
+The camera series that count encoder events are `dropped_backlog`, `dropped_at_stop`,
+`encoder_restarts`, `gap_restarts`, `size_restarts`, `dropped_replay` and `dropped_no_session`, each as
+`c3d.camera.<name>.<series>`. `dropped_at_stop` and `dropped_no_session` count since the node was
+configured, because the stop that ends a session comes after that session's last sample, so a drop
+there shows in the next session's series. `gap_restarts` climbs once per frame on a time-lapse
+camera, one slower than a frame every 3 seconds, and means nothing is wrong. An encoder restarted
+after a resolution or tf frame change, after a wall-clock step, at a session's start or at a stop
+counts in none of the restart series.
+[Camera and lidar](camera-and-lidar.md#what-the-session-records) says what each counts.
+
 | series | meaning | counts |
 | -- | -- | -- |
 | `c3d.spool_chunks`, `c3d.spool_mb` | chunks and MiB in the spool, every session's included | current |
@@ -410,6 +463,7 @@ the node was configured; the others start over with each session.
 | `c3d.spool_write_failures` | parts the spool refused: no room under the cap, or a failed write | since configure |
 | `c3d.serialization_failures` | parts that could not be serialized | since configure |
 | `c3d.chunks_evicted` | chunks evicted at `spool_max_mb`, never to be uploaded | since configure |
+| `c3d.chunks_discarded` | chunks the platform rejected with 400, 413, 415 or 422, which were deleted and are never stored | since configure |
 | `c3d.upload_failures` | failed upload attempts, each of which kept its chunk | since configure |
 | `c3d.upload_auth_rejections` | uploads answered 401, 403 or 407 | since configure |
 | `c3d.upload_auth_paused` | 1 while every upload is paused for refused credentials | current |
@@ -418,13 +472,16 @@ the node was configured; the others start over with each session.
 | `c3d.chunks_deferred` | chunks waiting behind the rest of the spool after failing on their own | current |
 | `c3d.upload_deferred_streams` | how many streams wait behind the rest of the spool after their chunks kept failing on their own | current |
 | `c3d.thread_exceptions` | exceptions caught on the session's own threads | since configure |
+| `c3d.camera_access_units_dropped` | encoded camera frames no video chunk could take: those after a chunk closed early, until the encoder's next keyframe, a keyframe larger than 9 MiB, and any that changed the image size, the tf frame or the stream's parameter sets without one. 0 on a healthy run | since configure |
 | `c3d.pose_failures` | pose samples with no transform, or a stale one | this session |
 | `c3d.stale_poses` | pose samples skipped because the transform stopped advancing | this session |
 | `c3d.localisation_jumps` | localization jumps | this session |
 | `c3d.events_suppressed` | events discarded by the rate cap | this session |
 | `c3d.event_properties_dropped` | event properties dropped because their key was in `c3d.` | this session |
 | `c3d.gaze_frame_failures` | samples whose `gaze_frame` did not resolve; only with `gaze_frame` set | this session |
-| `c3d.camera.<name>.*`, `c3d.lidar.<name>.*` | per camera and lidar: frames or scans, bytes, pose failures, refusals and drops; see [Camera and lidar](camera-and-lidar.md) | this session |
+| `c3d.camera.<name>.*`, `c3d.lidar.<name>.*` | per camera and lidar: frames or scans, bytes, pose failures, refusals and drops; see [Camera and lidar](camera-and-lidar.md) | this session, except the three series below |
+| `c3d.camera.<name>.dropped_at_stop`, `c3d.camera.<name>.dropped_no_session` | per camera: frames the encoder had accepted and could not finish when it was stopped, and encoded frames that arrived with no session open | since configure |
+| `c3d.camera.<name>.rejected_too_large` | per camera: chunks the platform refused as larger than 10 MiB, and deleted | since configure |
 
 Between sessions, the upload state is on the periodic report line and in the
 `cognitive3d: uploads` status on `~/diagnostics`; see [Doctor and verification](doctor-and-verification.md).

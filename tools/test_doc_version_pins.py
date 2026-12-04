@@ -3,8 +3,9 @@ name the version the tree declares, `kSdkVersion` in core/include/c3d/version.hp
 
 A missed one ships a quickstart that clones, downloads or links the previous release. The pins
 are the ones CONTRIBUTING.md lists for a bump: the `--branch v<x.y.z>` clones, `SDK_VERSION=`, the
-example deb file name, the example startup and doctor lines, the version the skill targets, its
-`/blob/v<x.y.z>/` links, and CHANGELOG.md's newest section and its link at the foot of the file.
+example deb file name, the example startup and doctor lines, the version the skill targets, the
+minor version it checks for, its `/blob/v<x.y.z>/` links, and CHANGELOG.md's newest section and
+its link at the foot of the file.
 Every match anywhere in the docs is checked, and each pin must still be found where it is listed,
 so the check cannot pass by matching nothing. CHANGELOG.md's entries are history and are not
 scanned.
@@ -34,6 +35,8 @@ PINS = [
     ('an example startup or doctor line', rf'\bcognitive3d_ros {V} [(d]',
      ['docs/install.md', 'docs/doctor-and-verification.md']),
     ('the version the skill targets', rf'\btargets SDK {V}\b', [f'{SKILL}/SKILL.md']),
+    ('the minor version the skill checks for', r'\bIf it is not ([0-9]+\.[0-9]+)\.x\b',
+     [f'{SKILL}/SKILL.md']),
 ]
 
 
@@ -41,6 +44,11 @@ def declared_version():
     match = re.search(r'kSdkVersion = "([^"]+)"', VERSION_HPP.read_text())
     assert match, f'no kSdkVersion in {VERSION_HPP}'
     return match.group(1)
+
+
+def names(found, version):
+    """Whether a pin's `found` names `version`: all of it, or its major.minor for an x.y.x pin."""
+    return found == version or version.startswith(found + '.')
 
 
 def scanned_files():
@@ -69,10 +77,13 @@ class ThePatternsMatchWhatTheyDescribe(unittest.TestCase):
             'cognitive3d_ros 1.2.3 doctor (ROS 2 jazzy)',
             '[cognitive3d]: cognitive3d_ros 1.2.3 (ROS 2 jazzy, rmw) constructed.',
             'It targets SDK 1.2.3, and every link',
+            'If it is not 1.2.x, tell the human',
         ])
         found = pins_in(sample)
         self.assertEqual({what for what, _, _ in found}, {what for what, _, _ in PINS})
-        self.assertEqual({version for _, version, _ in found}, {'1.2.3'})
+        self.assertEqual({version for _, version, _ in found}, {'1.2.3', '1.2'})
+        self.assertTrue(names('1.2', '1.2.3') and names('1.2.3', '1.2.3'))
+        self.assertFalse(names('1.2', '1.20.3') or names('1.2', '2.1.2') or names('1.2.3', '1.2.30'))
         self.assertEqual(pins_in('tools/bump_version.sh 1.4.0\n--branch v<x.y.z>'), [])
 
 
@@ -82,7 +93,7 @@ class TheDocsPinTheDeclaredVersion(unittest.TestCase):
         wrong = []
         for path in scanned_files():
             for what, found, number in pins_in(path.read_text(errors='replace')):
-                if found != version:
+                if not names(found, version):
                     wrong.append(f'{path.relative_to(REPO)}:{number}: {what} names {found}')
         self.assertEqual(wrong, [], f'the tree declares {version}')
 
