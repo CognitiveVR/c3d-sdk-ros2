@@ -1190,6 +1190,54 @@ TEST(CameraFovSource, ParametersThenTheLatestCameraInfoThenNone) {
   ExpectFov(off.CurrentFov(), 0.0, 0.0);
 }
 
+TEST(CameraInfoLens, IsHandedOverOncePerSessionAndAgainWhenItChanges) {
+  MediaEnvironment environment;
+  CameraConfig config;
+  config.name = "front";
+  config.topic = "/cam/image_raw";
+  config.camera_info_topic = "/cam/camera_info";
+  config.hfov_degrees = 61.0;  // the parameters win the field of view, not the lens
+  config.vfov_degrees = 45.0;
+  CameraCapture capture(config, "ffmpeg");
+  CameraLens lens;
+  EXPECT_TRUE(capture.subscribes_camera_info());
+  EXPECT_FALSE(capture.TakeLensToRecord(&lens)) << "nothing arrived yet";
+
+  auto info = Intrinsics(552.5, 551.0, 294.25, 240.5, 640, 480);
+  info.distortion_model = "plumb_bob";
+  info.d = {0.1, -0.2, 0.001, 0.002, 0.3, 0.4};
+  capture.HandleCameraInfo(info, environment);
+  ASSERT_TRUE(capture.TakeLensToRecord(&lens));
+  EXPECT_EQ(lens.fx_pixels, 552.5);
+  EXPECT_EQ(lens.fy_pixels, 551.0);
+  EXPECT_EQ(lens.cx_pixels, 294.25);
+  EXPECT_EQ(lens.cy_pixels, 240.5);
+  EXPECT_EQ(lens.width_pixels, 640u);
+  EXPECT_EQ(lens.height_pixels, 480u);
+  EXPECT_EQ(lens.distortion_model, "plumb_bob");
+  EXPECT_EQ(lens.distortion_coefficients.size(), 6u) << "D at the length it arrives";
+
+  capture.HandleCameraInfo(info, environment);
+  EXPECT_FALSE(capture.TakeLensToRecord(&lens)) << "the same lens again is not news";
+  info.k[0] = 600.0;
+  capture.HandleCameraInfo(info, environment);
+  ASSERT_TRUE(capture.TakeLensToRecord(&lens));
+  EXPECT_EQ(lens.fx_pixels, 600.0);
+
+  // A new session records the camera's lens again.
+  capture.Reset();
+  ASSERT_TRUE(capture.TakeLensToRecord(&lens));
+  EXPECT_EQ(lens.fx_pixels, 600.0);
+
+  // The zeros of an uncalibrated driver are not a lens, and do not replace one.
+  capture.HandleCameraInfo(Intrinsics(0, 0, 0, 0, 640, 480), environment);
+  EXPECT_FALSE(capture.TakeLensToRecord(&lens));
+
+  config.camera_info_topic.clear();
+  CameraCapture off(config, "ffmpeg");
+  EXPECT_FALSE(off.subscribes_camera_info());
+}
+
 // A camera whose frames take their field of view from a CameraInfo topic nothing publishes carries
 // none on any frame, and the session's fov_source still says camera_info: the first frame of each
 // session says so, naming the topic and the two parameters. A publisher that has not sent yet is a

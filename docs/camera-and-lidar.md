@@ -200,7 +200,8 @@ gives no field of view; the node says so once, naming the two parameters below. 
 `camera_info_topic` to read another topic, or to `""` to read none.
 
 To set it yourself, from the lens datasheet or a measurement, use `hfov_degrees` and
-`vfov_degrees`. They win over the CameraInfo, which is then not subscribed:
+`vfov_degrees`. They win over the CameraInfo for the field of view; it is still read for the
+[lens properties](#what-the-session-records):
 
 ```yaml
     camera:
@@ -546,6 +547,13 @@ properties:
 | `c3d.ros.camera.<name>.hfov_degrees`, `.vfov_degrees` | The field of view parameters, 0 when unset. Each chunk carries its own field of view; see [A camera's field of view](#a-cameras-field-of-view) |
 | `c3d.ros.camera.<name>.fov_source` | The source the camera is configured to take its chunks' field of view from: `parameter`, `camera_info`, or `none`. `camera_info` does not say that a CameraInfo arrived: a chunk whose first frame precedes the first one carries none |
 | `c3d.ros.camera.<name>.camera_info_topic` | The CameraInfo topic, resolved; empty when switched off |
+| `c3d.ros.camera.<name>.width_pixels`, `.height_pixels` | The image size the CameraInfo was calibrated at, its `width` and `height`. A reader rescales the intrinsics to a frame narrower than this, such as one `max_width_pixels` scaled down |
+| `c3d.ros.camera.<name>.fx_pixels`, `.fy_pixels`, `.cx_pixels`, `.cy_pixels` | The pinhole intrinsics, `K[0]`, `K[4]`, `K[2]` and `K[5]`, as the CameraInfo gives them: a region of interest is not applied |
+| `c3d.ros.camera.<name>.distortion_model`, `.distortion_coefficients` | The CameraInfo's `distortion_model` and `D`, comma-separated at whatever length the driver publishes it. Left out when empty |
+
+The lens properties are recorded from the latest CameraInfo with usable intrinsics, whether or not
+`hfov_degrees` is set, and again when it changes during a session. A camera whose driver publishes
+none, or only the zeros of an uncalibrated one, records no lens.
 | `c3d.ros.lidar.<name>.topic`, `.rate_hertz` | The lidar's topic and rate |
 | `c3d.ros.lidar.<name>.message_type` | `sensor_msgs/msg/LaserScan` or `sensor_msgs/msg/PointCloud2`, once the topic is subscribed |
 | `c3d.ros.lidar.<name>.intensities` | For a `LaserScan`: whether intensities are stored |

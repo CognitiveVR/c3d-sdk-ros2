@@ -8,6 +8,14 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
+### Added
+
+- Session properties per camera for its lens, read from the CameraInfo topic:
+  `c3d.ros.camera.<name>.width_pixels`, `.height_pixels`, `.fx_pixels`, `.fy_pixels`,
+  `.cx_pixels`, `.cy_pixels`, `.distortion_model` and `.distortion_coefficients`. They are
+  recorded whether or not `hfov_degrees` is set, so the CameraInfo is now subscribed in both cases.
+  See [What the session records](docs/camera-and-lidar.md#what-the-session-records).
+
 ## [2.0.0] - 2026-12-02
 
 The platform now stores camera frames, laser scans and point clouds in the formats of this release
