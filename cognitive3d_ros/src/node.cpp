@@ -2768,19 +2768,17 @@ void Cognitive3DNode::RecordCameraLens(CameraCapture& capture) {
   session->SetProperty(prefix + "fy_pixels", lens.fy_pixels);
   session->SetProperty(prefix + "cx_pixels", lens.cx_pixels);
   session->SetProperty(prefix + "cy_pixels", lens.cy_pixels);
-  if (!lens.distortion_model.empty()) {
-    session->SetProperty(prefix + "distortion_model", lens.distortion_model);
+  // Always written, empty when the driver publishes none: a property left out would keep the
+  // previous lens's distortion beside the new intrinsics.
+  std::string coefficients;
+  for (const double value : lens.distortion_coefficients) {
+    char text[40];
+    std::snprintf(text, sizeof(text), "%.9g", value);
+    if (!coefficients.empty()) coefficients += ",";
+    coefficients += text;
   }
-  if (!lens.distortion_coefficients.empty()) {
-    std::string coefficients;
-    for (const double value : lens.distortion_coefficients) {
-      char text[40];
-      std::snprintf(text, sizeof(text), "%.9g", value);
-      if (!coefficients.empty()) coefficients += ",";
-      coefficients += text;
-    }
-    session->SetProperty(prefix + "distortion_coefficients", coefficients);
-  }
+  session->SetProperty(prefix + "distortion_model", lens.distortion_model);
+  session->SetProperty(prefix + "distortion_coefficients", coefficients);
 }
 
 void Cognitive3DNode::RecordLidarTypeProperties(const LidarConfig& lidar,

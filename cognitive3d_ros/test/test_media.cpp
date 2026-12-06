@@ -1233,6 +1233,15 @@ TEST(CameraInfoLens, IsHandedOverOncePerSessionAndAgainWhenItChanges) {
   capture.HandleCameraInfo(Intrinsics(0, 0, 0, 0, 640, 480), environment);
   EXPECT_FALSE(capture.TakeLensToRecord(&lens));
 
+  // Nor are non-finite values, which would never compare equal to themselves.
+  auto not_a_number = Intrinsics(500, 500, std::nan(""), 240, 640, 480);
+  capture.HandleCameraInfo(not_a_number, environment);
+  EXPECT_FALSE(capture.TakeLensToRecord(&lens));
+  auto bad_coefficient = Intrinsics(500, 500, 320, 240, 640, 480);
+  bad_coefficient.d = {0.1, std::numeric_limits<double>::infinity()};
+  capture.HandleCameraInfo(bad_coefficient, environment);
+  EXPECT_FALSE(capture.TakeLensToRecord(&lens));
+
   config.camera_info_topic.clear();
   CameraCapture off(config, "ffmpeg");
   EXPECT_FALSE(off.subscribes_camera_info());

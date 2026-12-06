@@ -385,7 +385,13 @@ c3d::CameraFov CameraFovFromCameraInfo(const sensor_msgs::msg::CameraInfo& info)
 }
 
 bool CameraLens::usable() const {
-  return fx_pixels > 0.0 && fy_pixels > 0.0 && width_pixels > 0 && height_pixels > 0;
+  if (!(fx_pixels > 0.0 && fy_pixels > 0.0 && width_pixels > 0 && height_pixels > 0)) return false;
+  if (!std::isfinite(fx_pixels) || !std::isfinite(fy_pixels) || !std::isfinite(cx_pixels) ||
+      !std::isfinite(cy_pixels)) {
+    return false;
+  }
+  return std::all_of(distortion_coefficients.begin(), distortion_coefficients.end(),
+                     [](double value) { return std::isfinite(value); });
 }
 
 bool CameraLens::operator==(const CameraLens& other) const {

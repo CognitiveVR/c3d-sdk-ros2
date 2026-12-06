@@ -549,11 +549,7 @@ properties:
 | `c3d.ros.camera.<name>.camera_info_topic` | The CameraInfo topic, resolved; empty when switched off |
 | `c3d.ros.camera.<name>.width_pixels`, `.height_pixels` | The image size the CameraInfo was calibrated at, its `width` and `height`. A reader rescales the intrinsics to a frame narrower than this, such as one `max_width_pixels` scaled down |
 | `c3d.ros.camera.<name>.fx_pixels`, `.fy_pixels`, `.cx_pixels`, `.cy_pixels` | The pinhole intrinsics, `K[0]`, `K[4]`, `K[2]` and `K[5]`, as the CameraInfo gives them: a region of interest is not applied |
-| `c3d.ros.camera.<name>.distortion_model`, `.distortion_coefficients` | The CameraInfo's `distortion_model` and `D`, comma-separated at whatever length the driver publishes it. Left out when empty |
-
-The lens properties are recorded from the latest CameraInfo with usable intrinsics, whether or not
-`hfov_degrees` is set, and again when it changes during a session. A camera whose driver publishes
-none, or only the zeros of an uncalibrated one, records no lens.
+| `c3d.ros.camera.<name>.distortion_model`, `.distortion_coefficients` | The CameraInfo's `distortion_model` and `D`, comma-separated at whatever length the driver publishes it. Empty when the driver publishes none |
 | `c3d.ros.lidar.<name>.topic`, `.rate_hertz` | The lidar's topic and rate |
 | `c3d.ros.lidar.<name>.message_type` | `sensor_msgs/msg/LaserScan` or `sensor_msgs/msg/PointCloud2`, once the topic is subscribed |
 | `c3d.ros.lidar.<name>.intensities` | For a `LaserScan`: whether intensities are stored |
@@ -561,6 +557,11 @@ none, or only the zeros of an uncalibrated one, records no lens.
 | `c3d.ros.lidar.<name>.pointcloud.encoding` | For a `PointCloud2`: how its position planes are coded, `planarDeltaShuffleZstd` or `planarZstd` |
 
 A lidar whose topic never appears records neither `message_type` nor the settings that depend on it.
+
+The lens properties are recorded from the latest CameraInfo with usable intrinsics, whether or not
+`hfov_degrees` is set. A change during a session rewrites them, so the session holds the lens as of
+its last CameraInfo, not one per stretch of the session. A camera whose driver publishes none, or
+only zeros or non-finite values, records no lens.
 
 Every 5 seconds, the session also records what each sensor did since the session started, as sensor
 series, except where a row says otherwise:
