@@ -35,6 +35,23 @@ namespace cognitive3d_ros {
 // Not a pointer to the node, deliberately: a capture is then drivable by a test
 // with four lambdas and no ROS graph, which is what makes the rate gate, the
 // encoding refusals and the pose-failure path testable at all.
+// A camera's lens as its CameraInfo gives it: the pinhole matrix, the size it was calibrated at
+// and the distortion, each as the message carries it.
+struct CameraLens {
+  double fx_pixels = 0.0;
+  double fy_pixels = 0.0;
+  double cx_pixels = 0.0;
+  double cy_pixels = 0.0;
+  std::uint32_t width_pixels = 0;
+  std::uint32_t height_pixels = 0;
+  std::string distortion_model;
+  std::vector<double> distortion_coefficients;
+
+  // False for the zeros an uncalibrated driver publishes.
+  bool usable() const;
+  bool operator==(const CameraLens& other) const;
+};
+
 struct MediaEnvironment {
   // The sensor pose in the reference frame in force, in ROS axes, at the message
   // stamp. False when tf cannot answer yet: the record is held for `pose_wait_s`, and
@@ -261,6 +278,12 @@ class CameraCapture {
   // Whether the CameraInfo topic is worth subscribing: it is configured and the
   // parameters, which would win, are unset.
   bool wants_camera_info() const;
+  // Whether the CameraInfo topic is subscribed: configured, whatever the parameters say, since
+  // the lens is recorded either way.
+  bool subscribes_camera_info() const { return !config_.camera_info_topic.empty(); }
+  // The lens of the latest usable CameraInfo, when it has not been handed over in this session.
+  // Reset makes the next call hand it over again, and a CameraInfo that changes it does too.
+  bool TakeLensToRecord(CameraLens* lens);
   // A message from `camera_info_topic`. Kept as the latest field of view whether
   // or not a session is open: it describes the camera, not a session, so Reset
   // keeps it. One with no usable intrinsics is said once, naming the parameters.
@@ -386,6 +409,8 @@ class CameraCapture {
   bool clock_step_warned_ = false;
   c3d::CameraFov camera_info_fov_;
   bool camera_info_warned_ = false;
+  CameraLens camera_lens_;
+  bool lens_pending_ = false;
   HeldRecords held_;
 
   mutable std::mutex stats_mu_;

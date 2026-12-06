@@ -338,6 +338,7 @@ void CameraCapture::Reset() {
   }
   seq_ = 0;
   last_time_ms_ = 0;
+  lens_pending_ = camera_lens_.usable();
   gate_.Reset();
   held_.Clear();
   frame_id_warned_ = false;
@@ -383,6 +384,31 @@ c3d::CameraFov CameraFovFromCameraInfo(const sensor_msgs::msg::CameraInfo& info)
                                    height);
 }
 
+bool CameraLens::usable() const {
+  if (!(fx_pixels > 0.0 && fy_pixels > 0.0 && width_pixels > 0 && height_pixels > 0)) return false;
+  if (!std::isfinite(fx_pixels) || !std::isfinite(fy_pixels) || !std::isfinite(cx_pixels) ||
+      !std::isfinite(cy_pixels)) {
+    return false;
+  }
+  return std::all_of(distortion_coefficients.begin(), distortion_coefficients.end(),
+                     [](double value) { return std::isfinite(value); });
+}
+
+bool CameraLens::operator==(const CameraLens& other) const {
+  return fx_pixels == other.fx_pixels && fy_pixels == other.fy_pixels &&
+         cx_pixels == other.cx_pixels && cy_pixels == other.cy_pixels &&
+         width_pixels == other.width_pixels && height_pixels == other.height_pixels &&
+         distortion_model == other.distortion_model &&
+         distortion_coefficients == other.distortion_coefficients;
+}
+
+bool CameraCapture::TakeLensToRecord(CameraLens* lens) {
+  if (!lens_pending_) return false;
+  lens_pending_ = false;
+  *lens = camera_lens_;
+  return true;
+}
+
 c3d::CameraFov CameraCapture::CurrentFov() const {
   if (config_.fov_set()) {
     return c3d::CameraFov{static_cast<float>(config_.hfov_degrees),
@@ -411,6 +437,19 @@ bool CameraCapture::HandleCameraInfo(const rclcpp::SerializedMessage& message,
 
 void CameraCapture::HandleCameraInfo(const sensor_msgs::msg::CameraInfo& info,
                                      const MediaEnvironment& environment) {
+  CameraLens lens;
+  lens.fx_pixels = info.k[0];
+  lens.fy_pixels = info.k[4];
+  lens.cx_pixels = info.k[2];
+  lens.cy_pixels = info.k[5];
+  lens.width_pixels = info.width;
+  lens.height_pixels = info.height;
+  lens.distortion_model = info.distortion_model;
+  lens.distortion_coefficients.assign(info.d.begin(), info.d.end());
+  if (lens.usable() && !(lens == camera_lens_)) {
+    camera_lens_ = lens;
+    lens_pending_ = true;
+  }
   camera_info_fov_ = CameraFovFromCameraInfo(info);
   if (c3d::IsKnownCameraFov(camera_info_fov_) || camera_info_warned_ || !wants_camera_info() ||
       !environment.warn_once) {

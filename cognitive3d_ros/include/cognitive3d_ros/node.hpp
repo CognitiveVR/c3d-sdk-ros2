@@ -235,6 +235,7 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   void DiscoverAndSubscribeMedia();
   // The half of a lidar's configuration its message type uses, and the type, into the open
   // session. Nothing without one.
+  void RecordCameraLens(CameraCapture& capture);
   void RecordLidarTypeProperties(const LidarConfig& lidar, const std::string& type);
   void OnMediaMessage(const std::string& key, const rclcpp::SerializedMessage& message);
   void OnMediaHoldTimer();

@@ -1891,6 +1891,7 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
       session->SetProperty(prefix + "vfov_degrees", camera.vfov_degrees);
       session->SetProperty(prefix + "fov_source", std::string(capture->fov_source()));
       session->SetProperty(prefix + "camera_info_topic", camera.camera_info_topic);
+      RecordCameraLens(*capture);
     }
     session->SetProperty("c3d.ros.cameras", names);
   }
@@ -2725,10 +2726,10 @@ void Cognitive3DNode::DiscoverAndSubscribeMedia() {
     subscribe(key, capture->config().topic, type, capture->config().qos,
               "camera." + capture->config().name);
   }
-  // A camera's CameraInfo, for its field of view. Not while the parameters are set, since they
-  // win; with no QoS override, so the subscription takes whatever its publisher offers.
+  // A camera's CameraInfo, for its lens and, while the parameters are unset, its field of view;
+  // with no QoS override, so the subscription takes whatever its publisher offers.
   for (const auto& capture : cameras_) {
-    if (!capture->wants_camera_info()) continue;
+    if (!capture->subscribes_camera_info()) continue;
     const std::string key = "camera_info:" + capture->config().name;
     if (media_subscriptions_.count(key)) continue;
     const std::string& topic = capture->config().camera_info_topic;
@@ -2753,6 +2754,31 @@ void Cognitive3DNode::DiscoverAndSubscribeMedia() {
     subscribe(key, capture->config().topic, type, QosOverride{}, "");
     if (media_subscriptions_.count(key)) RecordLidarTypeProperties(capture->config(), type);
   }
+}
+
+void Cognitive3DNode::RecordCameraLens(CameraCapture& capture) {
+  if (runner_ == nullptr || !runner_->active()) return;
+  CameraLens lens;
+  if (!capture.TakeLensToRecord(&lens)) return;
+  auto* session = runner_->session();
+  const std::string prefix = "c3d.ros.camera." + capture.config().name + ".";
+  session->SetProperty(prefix + "width_pixels", static_cast<double>(lens.width_pixels));
+  session->SetProperty(prefix + "height_pixels", static_cast<double>(lens.height_pixels));
+  session->SetProperty(prefix + "fx_pixels", lens.fx_pixels);
+  session->SetProperty(prefix + "fy_pixels", lens.fy_pixels);
+  session->SetProperty(prefix + "cx_pixels", lens.cx_pixels);
+  session->SetProperty(prefix + "cy_pixels", lens.cy_pixels);
+  // Always written, empty when the driver publishes none: a property left out would keep the
+  // previous lens's distortion beside the new intrinsics.
+  std::string coefficients;
+  for (const double value : lens.distortion_coefficients) {
+    char text[40];
+    std::snprintf(text, sizeof(text), "%.9g", value);
+    if (!coefficients.empty()) coefficients += ",";
+    coefficients += text;
+  }
+  session->SetProperty(prefix + "distortion_model", lens.distortion_model);
+  session->SetProperty(prefix + "distortion_coefficients", coefficients);
 }
 
 void Cognitive3DNode::RecordLidarTypeProperties(const LidarConfig& lidar,
@@ -2788,7 +2814,9 @@ void Cognitive3DNode::OnMediaMessage(const std::string& key,
   // session is open, and the first frame of the next one should carry it.
   if (key.rfind("camera_info:", 0) == 0) {
     for (const auto& capture : cameras_) {
-      if (capture->config().name == name) capture->HandleCameraInfo(message, media_environment_);
+      if (capture->config().name != name) continue;
+      capture->HandleCameraInfo(message, media_environment_);
+      RecordCameraLens(*capture);
     }
     return;
   }
