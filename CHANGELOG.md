@@ -10,11 +10,153 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ### Added
 
+- A multiplayer lobby id: the `lobby_id` parameter is recorded as the session property
+  `c3d.multiplayer.lobbyId`, the one Unity's `Cognitive3D_Manager.SetLobbyId` writes, so Session
+  Replay groups and aligns in time the sessions that share it, Unity and ROS sessions alike. Empty,
+  the default, records nothing. A `ros2 param set` applies it to the open session at once, for an
+  id known only once a teleop connection begins, and to every later session. It is trimmed; a
+  value blank once trimmed or longer than 256 bytes is ignored with a warning at configure and
+  refused at runtime. See [Multiplayer lobbies](docs/sessions.md#multiplayer-lobbies).
+- The `replay_gaze_show_vector` parameter: `false` records the session property
+  `c3d.replay.gaze.showVector` as `false`, and Session Replay does not draw that session's gaze ray;
+  a viewer can still turn it on. `true`, the default, records nothing. A `ros2 param set` applies to
+  the open session at once and to every later session. See
+  [Hiding the gaze ray in Session Replay](docs/sessions.md#hiding-the-gaze-ray-in-session-replay).
+- Camera `mode: "h264"`: a camera or driver that already encodes H.264 is recorded as it publishes
+  it, with no decode, no encoder, no transcoding and no `ffmpeg`. The topic is a
+  `foxglove_msgs/msg/CompressedVideo`, an `ffmpeg_image_transport_msgs/msg/FFMPEGPacket` (the
+  `ffmpeg` image transport, any version) or a `sensor_msgs/msg/CompressedImage` with format `h264`
+  (Isaac ROS, Isaac Sim), whichever type it has on the graph. The messages are read from their CDR
+  bytes, so the SDK depends on neither message package, but the robot needs the topic's package
+  installed: when it is not, the node refuses the camera as it discovers it and names the package
+  to install. Each message must be one Annex B access unit, stamped with its capture time on tf's
+  clock, of a stream with closed GOPs, no B-frames, Constrained Baseline to High profile, 8-bit
+  4:2:0, level 5.1 at most, parameter sets in-band or sent earlier, changes at an IDR only and GOPs
+  that fit a chunk: an IDR of at most 9 MiB, and a GOP that passes 8 MiB is cut there, its frames
+  so far sent and the rest dropped. Whatever breaks that is dropped to the next good keyframe,
+  warned once a session and counted by reason in the new `c3d.camera.<name>.h264_*` series; a B
+  slice stops the camera for the session. An FFMPEGPacket's keyframe flag and `pts` are checked
+  against its bytes.
+  The camera is posed by its own optical frame in tf: a frame waits up to `tf_wait_s` (0.2 s) for
+  tf at its stamp, then takes tf's newest pose if it is at most `max_pose_age_s` (0.5 s) old, and
+  is dropped as `no_pose` or `stale_pose` otherwise; raise `max_pose_age_s` on a robot whose tf
+  lags. New parameters `keep`, `gop_stride`, `tf_wait_s` and `max_pose_age_s`; `gop_stride` applies
+  to `keep: "all"` only, and above 1 beside `keep: "keyframes"` is refused at configure. The subscription
+  defaults to reliable and two seconds deep, so a driver that publishes best effort only records
+  nothing until `qos.reliability` is set to `best_effort`. `rate_hz` drops nothing in this mode and
+  should be the rate the camera publishes at. Nothing caps a stream's size: once two GOPs have
+  closed in a session the node logs the stream's measured rate, keyframe interval, bitrate and
+  chunk size, and `doctor` samples the topic for up to 15 s (`C3D_DOCTOR_H264_SAMPLE_S`) to report
+  the same, the contract item by item and the minutes the spool keeps offline; it fails a camera
+  whose message package is not installed, naming it, as the node would refuse it. Both warn of chunks
+  over ~2 MB or keyframes over ~2 s apart, which are slow to seek in Session Replay, and advise a
+  keyframe about every second for HD. It replaces the experimental `experimental_h264_passthrough`
+  mode of earlier development builds, whose keys configure now refuses, naming what replaced each.
+  See [H.264 from the camera](docs/camera-and-lidar.md#h264-from-the-camera).
 - Session properties per camera for its lens, read from the CameraInfo topic:
   `c3d.ros.camera.<name>.width_pixels`, `.height_pixels`, `.fx_pixels`, `.fy_pixels`,
   `.cx_pixels`, `.cy_pixels`, `.distortion_model` and `.distortion_coefficients`. They are
   recorded whether or not `hfov_degrees` is set, so the CameraInfo is now subscribed in both cases.
   See [What the session records](docs/camera-and-lidar.md#what-the-session-records).
+- The pose stream, **provisional** and off by default: `pose.enabled: true` sends the robot's tf
+  tree as one rig per robot, every frame under `robot_frame` sampled together at `pose.rate_hz` (10
+  by default), with a manifest naming each frame's tf parent and tagging configured camera, lidar
+  and described sensor frames. It requires a Cognitive3D platform that accepts the pose stream. On a
+  gateway without the pose route, pose uploads are not dropped: they stay in the spool and are
+  retried, then deferred behind the other streams on a doubling interval of up to an hour ([Outages
+  and refused keys](docs/sessions.md#outages-and-refused-keys)). No parameter names a model of the
+  robot, and the manifest names none: the model is uploaded once per scene version, as that
+  version's `body` ego, a glTF with one node per tf frame, named after the frame, parented as the tf
+  tree and in `pose_convention: gltf_authored` axes, with
+  `POST /v0/scenes/<sceneId>/egos/body?version=<N>` ([The robot's
+  model](docs/pose.md#the-robots-model)). A viewer that reads the `body` ego can draw the rig with
+  it, each part following its frame, when the model's node names cover every joint; without one, the
+  robot is drawn from the pose timeline as before. New parameters `pose.enabled`, `pose.rate_hz`,
+  `pose.block_interval_s`, `pose.exclude_frames` and `pose.manifest_id`, and `pose.send_log_path`
+  for development. With it on, sessions also carry the `c3d.ros.pose.rate_hertz`,
+  `c3d.ros.pose.frame_count` and `c3d.stream.pose.*` properties, the `c3d.pose.samples` and
+  `c3d.pose.held_frames` series, and a `robot.frame_lost` event when a frame leaves the rig.
+  `doctor` has a `pose stream` check. See [Pose stream](docs/pose.md).
+- The pose stream reads the robot's description on `/robot_description` when something publishes
+  one, as `robot_state_publisher` does (`pose.read_robot_description`, on by default). The rig then
+  carries the robot's name from it, the description's SHA-256 and URDF version, and each frame that
+  is a link of the description carries its joint's name, type and bounded limits; a new description
+  sends the manifest again. Only those fields are read: the description itself is never uploaded or
+  logged, and its `<ros2_control>`, `<transmission>` and `<gazebo>` blocks are not read at all. See
+  [The robot description](docs/pose.md#the-robot-description). The `cognitive3d_ros` package now
+  depends on `tinyxml2_vendor`, which every ROS 2 installation already has.
+- An event published on `~/events` can be placed at a tf frame of the publisher's choosing instead
+  of where the robot is: `cognitive3d_ros_msgs/msg/Event` has two new optional fields, `frame_id`
+  and `point` (a `geometry_msgs/Point` in that frame, zero for the frame's origin). The frame is
+  looked up in the session's reference frame at the latest transform when the event arrives, and
+  converted by `pose_convention` like every other position. A frame that does not resolve, or a
+  `point` without a `frame_id`, places the event where the robot is, as before, and is counted in
+  the new `c3d.event_position_fallbacks` series with a warning. An event that sets neither field
+  is placed exactly as before. See
+  [Placing an event at a frame](docs/recording.md#placing-an-event-at-a-frame).
+  `cognitive3d_ros_msgs` now depends on `geometry_msgs`; see the BREAKING entry under Changed.
+- An event's `frame_id` is placed at the frame only while the frame's transform is still
+  advancing: its stamp must have changed within the new `event_frame_stale_after_s` (5 seconds by
+  default) on the node's ROS clock. tf keeps answering with the last transform of a frame whose
+  broadcaster stopped, which would place every later event where the frame was then. A frame that
+  stopped places the event where the robot is and is counted in `c3d.event_position_fallbacks`,
+  with a warning that says for how long. As for the pose timeline, how far the stamps are behind
+  the node's clock does not matter, so tf from a machine whose clock is behind, or a bag replayed
+  without simulated time, is placed. The first event at a frame is placed; a chain of static
+  transforms and the reference frame itself always are. `0` turns the check off. See
+  [Placing an event at a frame](docs/recording.md#placing-an-event-at-a-frame).
+- An event whose `point` is not a finite number (NaN or infinite) is placed where the robot is and
+  counted in `c3d.event_position_fallbacks`, with a warning.
+- Diagnostics events can be placed at a tf frame instead of where the robot is: the new
+  `diagnostics_frames` parameter maps a status to a frame, by exact `hardware_id`
+  (`hardware_id:gripper_driver=gripper_mount`) or by `name` prefix
+  (`name:gripper/=gripper_mount`). A `hardware_id` entry wins over a `name` entry, then the longest
+  prefix. The event is placed as a published event's `frame_id` is, `event_frame_stale_after_s`
+  included, and falls back to the robot, counted in `c3d.event_position_fallbacks`, the same way;
+  the frames named are watched from the start of the session. A malformed entry refuses configure.
+  Empty, the default, places every diagnostics event where the robot is, as before. See
+  [Placing diagnostics at a frame](docs/recording.md#placing-diagnostics-at-a-frame).
+
+### Changed
+
+- **BREAKING:** `cognitive3d_ros_msgs/msg/Event` has a new definition and type hash (the optional
+  `frame_id` and `point` above). A publisher still built or run against an older
+  `cognitive3d_ros_msgs` loses every event it sends to the new node, silently: none arrive, and
+  none are counted or warned about. A newer publisher talking to an older node still works. To
+  migrate: install the `cognitive3d_ros_msgs`, `cognitive3d_ros` and `cognitive3d_ros_nav2` debs
+  from one release together, rebuild every compiled publisher of `Event` against the new
+  `cognitive3d_ros_msgs`, and install the new package wherever a Python publisher runs (no code
+  change needed there).
+- A session's gaze path now waits for `gaze_frame` to first resolve. Until it does, for up to
+  `reference_frame_grace_s` (5 seconds by default) after the first robot pose, the gaze channel
+  records no sample, the Dynamic Object none, and an event placed at the robot carries
+  `c3d.position_unknown`. Up to 2.0.0 the gaze channel recorded `robot_frame` in its place from the
+  first sample, so a session whose gaze frame is on a chain that reaches tf later, such as a palm at
+  the end of an arm, started with its path and viewpoint at the robot's base and then jumped.
+  The pose stream's rig waits with it (see the next entry). Cameras, lidars and events placed at a
+  frame of their own do not wait for it: they are posed in the reference frame from the moment it
+  resolves, as in 2.0.0. After the wait, and once the frame has resolved, a frame that does not
+  resolve falls back to `robot_frame` and is counted as before. The wait is not counted in
+  `c3d.pose_failures`.
+  `reference_frame_grace_s: 0` keeps the 2.0.0 behaviour. See
+  [Optical and body frames](docs/coordinates.md#optical-and-body-frames).
+- The pose stream's first manifest in a session now waits for the whole rig, so a replay no longer
+  draws part of a robot whose tf tree is still filling. It goes out at the first sample that has
+  every link the robot description has below `robot_frame`, less `pose.exclude_frames`, or,
+  without one, once the rig's frames have stayed the same for a second, and at most 5 seconds after
+  the first pose stream tick at which `robot_frame` resolves in the reference frame. With a
+  `gaze_frame`, that wait starts only once the gaze channel's wait for it is over, so an arm the
+  gaze frame is on is in the first manifest. A frame that joins later in the session is still sent
+  at once. See [When a frame comes, goes or fails](docs/pose.md#when-a-frame-comes-goes-or-fails).
+
+### Fixed
+
+- The pose sample interval now reaches the platform. The gaze envelope sends it as
+  `gazeinterval`, the key the gateway reads, as well as `interval`, the key every other
+  Cognitive3D SDK sends and nothing on the platform reads. Up to 2.0.0 only `interval` was sent,
+  so every session was stored with the platform's 0.1 s default interval whatever its
+  `sample_rate_hz`. Sessions already recorded keep the default. See
+  [The pose timeline](docs/data-format.md#the-pose-timeline).
 
 ## [2.0.0] - 2026-12-02
 

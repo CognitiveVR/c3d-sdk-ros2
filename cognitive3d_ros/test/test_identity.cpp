@@ -199,3 +199,37 @@ TEST(RuntimeDescription, NamesTheDistroAndTheRmw) {
   EXPECT_NE(described.find(cognitive3d_ros::RosDistro()), std::string::npos) << described;
   EXPECT_NE(described.find(rmw_get_implementation_identifier()), std::string::npos) << described;
 }
+
+// The lobby id is read by Session Replay trimmed, and a blank one is no lobby there. A value the
+// node would record as blank, or as a payload rather than an identifier, is refused here.
+TEST(LobbyId, IsTrimmedAndABlankOrOverLongOneIsRefused) {
+  std::string lobby = "unchanged";
+  std::string problem;
+  ASSERT_TRUE(cognitive3d_ros::NormalizeLobbyId("", &lobby, &problem));
+  EXPECT_EQ(lobby, "") << "empty is no lobby, not an error";
+
+  ASSERT_TRUE(cognitive3d_ros::NormalizeLobbyId(" \tteleop-42\n ", &lobby, &problem));
+  EXPECT_EQ(lobby, "teleop-42");
+  ASSERT_TRUE(cognitive3d_ros::NormalizeLobbyId("a b", &lobby, &problem));
+  EXPECT_EQ(lobby, "a b") << "only the ends are trimmed";
+
+  lobby = "unchanged";
+  EXPECT_FALSE(cognitive3d_ros::NormalizeLobbyId(" \t ", &lobby, &problem));
+  EXPECT_NE(problem.find("whitespace"), std::string::npos) << problem;
+  EXPECT_EQ(lobby, "unchanged") << "a refusal leaves the output alone";
+
+  const std::string longest(cognitive3d_ros::kLobbyIdMaxBytes, 'x');
+  ASSERT_TRUE(cognitive3d_ros::NormalizeLobbyId("  " + longest + "  ", &lobby, &problem))
+      << "the limit is on the trimmed value";
+  EXPECT_EQ(lobby, longest);
+  EXPECT_FALSE(cognitive3d_ros::NormalizeLobbyId(longest + "x", &lobby, &problem));
+  EXPECT_NE(problem.find(std::to_string(cognitive3d_ros::kLobbyIdMaxBytes)), std::string::npos)
+      << problem;
+
+  EXPECT_STREQ(cognitive3d_ros::kLobbyIdProperty, "c3d.multiplayer.lobbyId")
+      << "the key Unity's SetLobbyId writes and Session Replay reads";
+}
+
+TEST(ReplayGazeShowVector, IsTheKeySessionReplayReads) {
+  EXPECT_STREQ(cognitive3d_ros::kReplayGazeShowVectorProperty, "c3d.replay.gaze.showVector");
+}

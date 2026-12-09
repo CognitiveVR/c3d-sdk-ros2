@@ -21,7 +21,10 @@ ros2 run cognitive3d_ros doctor --ros-args --params-file <path/to/params.yaml>
 `doctor` constructs the real node with `dry_run: true` and `auto_start_session: false`, configures
 it, and reports what the node resolved: it cannot disagree with the node about your configuration.
 It then watches tf, the topics and every configured camera and lidar for a few seconds, and usually
-finishes within 20 seconds.
+finishes within 20 seconds. A camera in mode `h264` is sampled until two of its GOPs have closed,
+for up to 15 seconds more: about 3 seconds for a keyframe a second, up to 15 for a keyframe every
+4.5 seconds. [What the stream costs](camera-and-lidar.md#what-the-stream-costs) shows what it
+prints for such a camera.
 
 `doctor` checks the build of the node that the launch file runs. With `cognitive3d_ros_nav2`
 installed, that is the Nav2 build, so `ros2 run cognitive3d_ros doctor` runs that package's
@@ -50,6 +53,12 @@ environment variables let it ask the platform about your project:
 | -- | -- |
 | `C3D_ORG_API_KEY` | `scene/project`: whether the scene has the version `scene_version` names, and which project it belongs to. The organization key every check below authenticates with, and `mesh/files` too. A developer key is refused. |
 | `C3D_PROJECT_ID` | `key belongs to project`: whether the application key is one of this project's keys. `scene/project` compares the scene's project with it. With `robot_dynamic_object: true`, also `mesh/exists` and `object id/registered`. |
+
+One more sets how long `doctor` samples each camera in mode `h264` at most:
+`C3D_DOCTOR_H264_SAMPLE_S`, in seconds from 1 to 120, 15 by default. Sampling stops sooner once
+every h264 camera has closed two GOPs. Set it above three of the camera's keyframe intervals when
+its report says `PROVISIONAL`. Another value is reported as the `h264 sample time` note, and the
+default is used.
 
 `doctor` sends the organization key only to the API host your environment names
 ([`C3D_DATA_HOST` and `C3D_API_HOST`](configuration.md#environment-variables), or production), and
@@ -129,6 +138,7 @@ this table.
 | `robot pose` | Neither `reference_frame` nor `fallback_reference_frame` resolves to `robot_frame`. Without a pose the session has no spatial timeline. | Only the fallback resolves. The path is then drawn from wherever the robot booted. `doctor` waits up to 10 seconds for tf, and gives `reference_frame` its `reference_frame_grace_s`. |
 | `gaze frame` | `gaze_frame` is set and does not resolve. The node would record the robot's pose instead, with no error in the session. | Never. |
 | `pose channel` | Never. | The frame in force is `odom` or `map` and its samples carry no height change and no tilt. The standard producers of these frames are planar, so height, roll and pitch stay zero even on a ramp, and on a flat floor that looks correct. See [Coordinates](coordinates.md). |
+| `pose stream` | Never. Says `off` while `pose.enabled` is `false`. On, it names the rig's id and the tf frames it would carry now, and says that only a Cognitive3D platform that accepts the [pose stream](pose.md) takes it: on a gateway without the pose route, pose uploads stay in the spool and are retried and deferred, not dropped. | `pose.enabled` is `true` and tf has no `robot_frame` yet. Fine while the robot starts; the rig is sent from the first sample the body resolves. |
 | `clock` | `use_sim_time` is `true` and nothing publishes `/clock`. | `/clock` is published and `use_sim_time` is `false`. |
 | `pose/convention` | `pose_convention` is not set. It cannot check that the value matches your scene. | Never. |
 | `robot dynamic object (NOT CHECKED)` | Never. Printed when `robot_dynamic_object` is `false`, in place of the next three checks. | Never. |
@@ -141,10 +151,12 @@ this table.
 | `shared series` | Never. | Printed only when two recorded topics of one odometry, IMU, joint state or laser scan type would record into the same series. Keep one topic of each of these types. |
 | `sensor/<name>` | The topic of a [described sensor](configuration.md#described-sensors) is of another type than its `kind` reads: `std_msgs/msg/Float32` for a `cone_rangefinder`, `std_msgs/msg/Int32MultiArray` for a `binary_array`. The readings would be recorded under other series names, or none, and the description would name a series that never exists. The node logs the same error when it subscribes the topic, once the session is open. | The topic has no publisher, so the sensor records nothing until one starts. A pass names the kind, the topic, its type and the series the readings are recorded under. |
 | `camera encoder` | Cameras that record video are configured and the binary named by `ffmpeg_path` cannot run, does not answer its version probe, lists no `libx264` encoder, or cannot encode two 16 x 16 frames with the arguments a camera's `preset`, `crf` and `max_bitrate_kbps` give it, which a build that rejects one of them fails. No camera can record, and configure refuses for the same reason. The remedy is `sudo apt install ffmpeg`, or `ffmpeg_path` set to a binary that runs. | Never. A pass names the binary and its version line. See [Camera and lidar](camera-and-lidar.md#how-a-camera-is-encoded). |
-| `camera/<name>`, `lidar/<name>` | The topic's type is not one the stream takes; there is no frame to pose it in; its frame does not resolve; or a real sample cannot be prepared (a camera's) or encoded (a lidar's), which for a stills camera includes a sampled still larger than the platform takes, every one of which the run drops. Each of these makes the stream record nothing, or for that last one nothing of the stills as large. | The topic is not on the graph, or published nothing while `doctor` watched, which a QoS mismatch also causes. A pass names the type, QoS and frame. For a stills camera it says the size of one still and the rate at its `still_rate_hz`, measured from one message, such as `one still is 640x360 and 20.0 KB as JPEG ... about 200.0 KB/s at 10 stills a second`. For a video camera it says what one frame prepares to, an estimated rate and the chunk length the node would choose, such as `one frame prepares to 640x480; about 150 KB/s estimated ... chunks of 3 s, about 450.0 KB each`, from the resolution, `crf` and `rate_hz`, capped by `max_bitrate_kbps` when set: an estimate from measurements on recorded footage, not a measurement of this camera. It also names the bitrate cap the encoder would run with: `max_bitrate_kbps`, the default cap where 28 frames of that size do not fit in `replay_max_mb`, or none. It is FATAL when not even a 1-second chunk fits under 6 MiB, because the node would refuse the camera at its first frame. For a lidar it gives the bytes per second of one real message at `rate_hz`. |
+| `h264 sample time` | Never. | `C3D_DOCTOR_H264_SAMPLE_S` is not a number of seconds from 1 to 120; the default 15 is used. |
+| `camera/<name>`, `lidar/<name>` | The topic's type is not one the stream takes; an h264 camera's message package is not installed on this host, named with its install line, as the node would refuse the camera for it; there is no frame to pose it in; its frame does not resolve; or a real sample cannot be prepared (a camera's) or encoded (a lidar's), which for a stills camera includes a sampled still larger than the platform takes, every one of which the run drops. Each of these makes the stream record nothing, or for that last one nothing of the stills as large. | The topic is not on the graph, or published nothing while `doctor` watched, which a QoS mismatch also causes. A pass names the type, QoS and frame. For a stills camera it says the size of one still and the rate at its `still_rate_hz`, measured from one message, such as `one still is 640x360 and 20.5 KB as JPEG ... about 204.8 KB/s at 10 stills a second`. For a video camera it says what one frame prepares to, an estimated rate and the chunk length the node would choose, such as `one frame prepares to 640x480; about 153.6 KB/s estimated ... chunks of 3 s, about 460.8 KB each`, from the resolution, `crf` and `rate_hz`, capped by `max_bitrate_kbps` when set: an estimate from measurements on recorded footage, not a measurement of this camera. It also names the bitrate cap the encoder would run with: `max_bitrate_kbps`, the default cap where 28 frames of that size do not fit in `replay_max_mb`, or none. It is FATAL when not even a 1-second chunk fits under 6 MiB, because the node would refuse the camera at its first frame. For a lidar it gives the bytes per second of one real message at `rate_hz`. A camera in mode `h264` is sampled rather than read once, through the parser the node uses: every message of the topic, until two GOPs have closed or `C3D_DOCTOR_H264_SAMPLE_S` has passed. Its check prints the stream's report under it: size, profile and level, frame rate, keyframe interval, bitrate, chunk sizes, the cold seek those chunks cost in Session Replay, how many minutes of it the spool keeps offline, and the [stream contract](camera-and-lidar.md#what-the-stream-must-be) item by item. It is FATAL when an item fails, or a message cannot be read: such frames, and the rest of their GOP, never reach a session. It is a note when the IDRs sampled refer to an SPS and PPS that went by before `doctor` subscribed: the contract allows a camera to send them once, at its start, and no sample can tell that from a camera that never sends them, so the note says how to find out (start `doctor` first and the camera while it samples) and advises repeating them on every IDR. It is also a note when the report warns, of a chunk over about 2 MB, keyframes more than about 2 seconds apart or an HD stream advised a keyframe about every second ([what the stream costs](camera-and-lidar.md#what-the-stream-costs)), or when fewer than two GOPs closed while it sampled, so the figures are `PROVISIONAL`. |
 | `camera/<name> field of view` | Never. | The camera has no field of view source, so its chunks carry none and Session Replay draws no frustum for it: `hfov_degrees` and `vfov_degrees` are unset, and its CameraInfo topic is switched off, is not on the graph, is not a `sensor_msgs/msg/CameraInfo`, published nothing while `doctor` watched, or carries no usable intrinsics, as a driver with no calibration publishes. A pass names the angles and where they come from. |
 | `lidar/<name> optical frame` | Never. | A point cloud posed against an optical frame carries its points in the body frame, so it would be stored on its side. Set `lidar.<name>.frame`. See [Camera and lidar](camera-and-lidar.md). |
-| `camera/lidar bandwidth` | Never. | The configured cameras and lidars add up to more than 2 MiB per second. Nothing downstream limits it. |
+| `camera/lidar bandwidth` | Never. | The configured cameras and lidars add up to more than 2 MiB per second. Nothing downstream limits it. An h264 camera counts at its measured bitrate. |
+| `h264 cameras/spool` | Never. Printed when a camera is in mode `h264`: how many minutes of the h264 cameras' video together `spool_max_mb` keeps while the robot is offline, from their measured rates, and that the spool evicts camera and lidar chunks first ([when the robot is offline](camera-and-lidar.md#when-the-robot-is-offline)). Named `h264 cameras/spool (NOT CHECKED)` when no h264 camera's rate was measured. | Never. |
 
 ## What doctor does not check
 
@@ -154,6 +166,13 @@ this table.
   configure log prints the plan it resolved; see
   [Configuration](configuration.md#per-topic-rule-keys).
 - That the platform stores a session. `doctor` opens none; verify one after a run.
+- How late tf poses a camera in mode `h264`. `doctor` checks that the camera's frame resolves, not
+  how old its newest pose is while the robot moves, which only a session shows: read
+  `h264_pose_age_ms_max` and `h264_frames_lost.stale_pose` after one. See
+  [Where the camera is](camera-and-lidar.md#where-the-camera-is).
+- A stream that breaks the contract after `doctor` sampled it: a B-frame setting that only some
+  scenes trigger, a frame lost later, a change of size inside a GOP. The node counts each by reason
+  as it happens ([When a stream breaks the contract](camera-and-lidar.md#when-a-stream-breaks-the-contract)).
 
 ## Wait for the session to appear
 

@@ -33,7 +33,6 @@ constexpr std::size_t kStderrTailBytes = 2048;
 constexpr int kStdinPipeBytes = 1 << 20;
 constexpr std::chrono::milliseconds kPollStep(5);
 constexpr Seconds kProbeSeconds(10.0);
-constexpr std::uint8_t kNalIdr = 5, kNalSps = 7, kNalPps = 8, kNalAud = 9;
 
 // An integral chunk prints as an integer ("3"), any other with one decimal ("0.5").
 std::string ChunkText(double chunk_s) {

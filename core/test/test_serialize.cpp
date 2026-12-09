@@ -6,8 +6,8 @@
 // deliberately fixes defects that the reference implementations contain. Every
 // intentional divergence is named in a test below.
 //
-// Provenance: each assertion is derived from the sources of Unity SDK 2.5.0
-// (SharedCore.cs, CognitiveStatics.cs, NetworkManager.cs) and cvr-sdk-cpp.
+// Provenance: each assertion is derived from the encoding of the Cognitive3D Unity SDK
+// 2.5.0 and C++ SDK.
 
 #include <gtest/gtest.h>
 
@@ -60,6 +60,8 @@ TEST(Url, TheBinaryStreamsAreSessionKeyedAndCarryNoSceneInThePath) {
   EXPECT_EQ(BuildUrl("https", "data.cognitive3d.com", "0", Stream::kCameraStills, "SCENEGUID",
                      "2"),
             "https://data.cognitive3d.com/v0/cameraStills");
+  EXPECT_EQ(BuildUrl("https", "data.cognitive3d.com", "0", Stream::kPose, "SCENEGUID", "2"),
+            "https://data.cognitive3d.com/v0/pose");
 }
 
 TEST(Headers, AuthSchemeIsApiKeyData) {
@@ -71,7 +73,7 @@ TEST(Headers, AuthSchemeIsApiKeyData) {
 }
 
 TEST(Headers, TheBinaryStreamsAnnounceOctetStreamAndDropTheUnityOverride) {
-  for (Stream s : {Stream::kCamera, Stream::kLidar}) {
+  for (Stream s : {Stream::kCamera, Stream::kLidar, Stream::kPose}) {
     const auto headers = BuildHeaders("APPKEY123", s);
     ASSERT_EQ(headers.size(), 2u) << StreamName(s);
     EXPECT_EQ(headers[0], "Content-Type: application/octet-stream");
@@ -90,15 +92,22 @@ TEST(PartBase, EachJsonStreamStartsWhereTheUnitySdkStartsIt) {
   EXPECT_EQ(PartBase(Stream::kSensors), 1u);
 }
 
+TEST(PartBase, ThePoseStreamStartsAtOne) {
+  // No reference implementation has this route: docs/data-format.md fixes the base at 1.
+  EXPECT_EQ(PartBase(Stream::kPose), 1u);
+}
+
 TEST(StreamNames, TheBinaryStreamsAreNamedAndFlagged) {
   // The name is the url segment, the chunk-id suffix the spool sorts and evicts
   // by, and what StreamFromName reads back on recovery -- one string, three jobs.
   EXPECT_STREQ(StreamName(Stream::kCamera), "camera");
   EXPECT_STREQ(StreamName(Stream::kLidar), "lidar");
   EXPECT_STREQ(StreamName(Stream::kCameraStills), "cameraStills");
+  EXPECT_STREQ(StreamName(Stream::kPose), "pose");
   EXPECT_TRUE(IsBinaryStream(Stream::kCamera));
   EXPECT_TRUE(IsBinaryStream(Stream::kLidar));
   EXPECT_TRUE(IsBinaryStream(Stream::kCameraStills));
+  EXPECT_TRUE(IsBinaryStream(Stream::kPose));
   // Shed with the video and the scans, before the pose timeline.
   EXPECT_EQ(StreamPriority(Stream::kCameraStills), StreamPriority(Stream::kCamera));
   for (Stream s : {Stream::kGaze, Stream::kEvents, Stream::kSensors, Stream::kDynamics}) {
@@ -106,7 +115,7 @@ TEST(StreamNames, TheBinaryStreamsAreNamedAndFlagged) {
   }
 }
 
-TEST(FormatVersion, SensorsAndTheBinaryStreamsAreAtFormatVersionTwo) {
+TEST(FormatVersion, SensorsCameraAndLidarAreAtFormatVersionTwo) {
   EXPECT_STREQ(FormatVersion(Stream::kSensors), "2.0");
   EXPECT_STREQ(FormatVersion(Stream::kGaze), "1.0");
   EXPECT_STREQ(FormatVersion(Stream::kEvents), "1.0");
@@ -115,6 +124,7 @@ TEST(FormatVersion, SensorsAndTheBinaryStreamsAreAtFormatVersionTwo) {
   EXPECT_STREQ(FormatVersion(Stream::kLidar), "2.0");
   // The stills payload is versioned apart from the camera video payload.
   EXPECT_STREQ(FormatVersion(Stream::kCameraStills), "1.0");
+  EXPECT_STREQ(FormatVersion(Stream::kPose), "1.0");  // the envelope's; a block has its own
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +159,26 @@ TEST(Gaze, EnvelopeAndRecordShape) {
   EXPECT_EQ(rec["r"], json::array({0.0, 0.0, 0.0, 1.0}));
   EXPECT_EQ(rec["g"], json::array({4.0, 5.0, 6.0}));
   EXPECT_FALSE(j.contains("properties"));
+}
+
+// The gateway reads the interval from `gazeinterval` and from nothing else, into
+// the session metadata, which falls back to a 0.1 s default without it. `interval`
+// is what the other SDKs' envelopes carry, so both keys carry the same number, and
+// a non-default one, so neither can pass by being the default.
+TEST(Gaze, TheIntervalReachesTheKeyTheGatewayReads) {
+  EnvelopeContext ctx = Ctx(Stream::kGaze);
+  ctx.gaze_interval = 0.25;
+  const json j = json::parse(SerializeGaze(ctx, {}, {}));
+  ASSERT_TRUE(j.contains("gazeinterval"));
+  ASSERT_TRUE(j["gazeinterval"].is_number()) << j["gazeinterval"];
+  EXPECT_DOUBLE_EQ(j["gazeinterval"].get<double>(), 0.25);
+  ASSERT_TRUE(j.contains("interval"));
+  EXPECT_DOUBLE_EQ(j["interval"].get<double>(), 0.25);
+
+  ctx.gaze_interval = 1.0 / 30.0;
+  const json k = json::parse(SerializeGaze(ctx, {}, {}));
+  EXPECT_DOUBLE_EQ(k["gazeinterval"].get<double>(), 0.03333);
+  EXPECT_EQ(k["gazeinterval"], k["interval"]);
 }
 
 TEST(Gaze, OmitsGazePointWhenPoseOnly) {

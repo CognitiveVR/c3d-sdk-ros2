@@ -8,6 +8,7 @@
 #include <std_msgs/msg/header.hpp>
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -20,9 +21,11 @@
 #include <vector>
 
 #include "c3d/h264_encoder.hpp"
+#include "c3d/h264_stream_sampler.hpp"
 #include "c3d/media.hpp"
 #include "c3d/sensor_blocks.hpp"
 #include "cognitive3d_ros/coordinate_transform.hpp"
+#include "cognitive3d_ros/h264_camera.hpp"
 #include "cognitive3d_ros/media_config.hpp"
 #include "cognitive3d_ros/pointcloud_fields.hpp"
 #include "cognitive3d_ros/rate_gate.hpp"
@@ -60,6 +63,17 @@ struct MediaEnvironment {
   std::function<bool(const std::string& frame, const rclcpp::Time& stamp, c3d::Vec3* position,
                      c3d::Quat* rotation)>
       lookup_pose;
+  // h264 cameras only: the newest pose tf has for the frame, in the same reference frame, and that
+  // transform's stamp in seconds on the tf buffer's clock (0 for a chain of static transforms).
+  // Unset is none, and a record tf cannot pose at its stamp is dropped.
+  std::function<bool(const std::string& frame, c3d::Vec3* position, c3d::Quat* rotation,
+                     double* transform_stamp_s)>
+      lookup_latest_pose;
+  // Whether the frame the poses above are given in is decided yet. While it is not -- the start of
+  // a session, as the pose sampler holds for its preferred reference frame (not for gaze_frame,
+  // whose wait holds the gaze path alone) -- no lookup can answer, and an h264 camera counts its frames as waiting for the pose rather than
+  // lost. Unset is decided.
+  std::function<bool()> pose_reference_ready;
   // Epoch SECONDS for a message stamp, by the clock policy's rule. ROS time never
   // reaches the wire, under use_sim_time or otherwise; this is the one conversion point.
   std::function<double(const rclcpp::Time& stamp)> wire_time;
@@ -69,6 +83,8 @@ struct MediaEnvironment {
   // Said once per sensor, not once per message: at 30 Hz a per-message warning
   // is the log.
   std::function<void(const std::string& text)> warn_once;
+  // Said at INFO, once per sensor and session: an h264 camera's start-up line. Unset says nothing.
+  std::function<void(const std::string& text)> info;
   // How many publishers a topic has on the graph now. Unset is not known, and
   // nothing that depends on it is said.
   std::function<std::size_t(const std::string& topic)> publishers;
@@ -96,19 +112,61 @@ class HeldRecords {
   // True when the record reached the session.
   using Record = std::function<bool(const c3d::Vec3& position, const c3d::Quat& rotation,
                                     const MediaEnvironment&, SessionRunner&)>;
+  // Why a record was dropped for want of a pose: tf had none for its frame, or, with the newest-pose
+  // rule on, only one older than max_pose_age_s.
+  enum class Drop { kNoPose, kStalePose };
+  // Told, with why and the pose's age in seconds (0 for kNoPose), when its record is dropped for
+  // want of a pose. The record itself is not called then.
+  using Dropped = std::function<void(Drop why, double age_s, const MediaEnvironment&)>;
+  // Records that did reach the session, by how they were posed, beside the drops `pose_failures`
+  // counts.
+  struct Counts {
+    // Held, then posed at their own stamp within the wait.
+    std::uint64_t waited = 0;
+    // Posed with the newest pose (set_max_pose_age_s).
+    std::uint64_t newest_pose = 0;
+  };
 
-  // Records now when nothing is held ahead of it and tf can pose it, holds it for
-  // `environment.pose_wait_s` otherwise. Every record dropped for want of a pose, this one or a
-  // held one, is added to `pose_failures`. True when this record reached the session now.
+  // Records now when nothing is held ahead of it and tf can pose it, holds it for the wait
+  // otherwise. Every record dropped for want of a pose, this one or a held one, is added to
+  // `pose_failures` and told to its `dropped`. True when this record reached the session now.
   bool Offer(const std::string& frame, const rclcpp::Time& stamp, Record record,
              const MediaEnvironment& environment, SessionRunner& runner,
-             std::uint64_t* pose_failures);
-  // Records, in order, each held record tf can now pose, up to the first it cannot; drops those
-  // past their deadline. Drops everything, uncounted, when no session is active.
+             std::uint64_t* pose_failures, Counts* counts = nullptr, Dropped dropped = nullptr);
+  // A record that cannot be posed at all (it has no frame), told to `dropped` as kNoPose in its
+  // place in the order: now when nothing is held, otherwise once every record held ahead of it is
+  // recorded or given up on. Not added to `pose_failures`: its caller counted it already.
+  void OfferUnposable(Dropped dropped, const MediaEnvironment& environment, SessionRunner& runner,
+                      std::uint64_t* pose_failures, Counts* counts = nullptr);
+  // Records, in order, each held record tf can now pose, up to the first it cannot; gives up on
+  // those past their deadline. Drops everything, uncounted, when no session is active.
   void Service(const MediaEnvironment& environment, SessionRunner& runner,
-               std::uint64_t* pose_failures);
+               std::uint64_t* pose_failures, Counts* counts = nullptr);
+  // Gives up on every held record now, in order, each posed at its stamp if tf can and otherwise
+  // as a record whose wait ran out. For the end of a session, so that no held record is lost
+  // uncounted.
+  void Flush(const MediaEnvironment& environment, SessionRunner& runner,
+             std::uint64_t* pose_failures, Counts* counts = nullptr);
   void Clear() { held_.clear(); }
   std::size_t size() const { return held_.size(); }
+
+  // The wait, in seconds on the pose clock, in place of `environment.pose_wait_s`; negative (the
+  // default) keeps the environment's.
+  void set_wait_s(double wait_s) { wait_s_ = wait_s; }
+  // The newest-pose rule, for an h264 camera, where one dropped frame costs the rest of its GOP: a
+  // record tf could not pose at its stamp in time, or that the hold had no room for, is recorded in
+  // its place in the order with the newest pose `environment.lookup_latest_pose` has, as long as
+  // that pose's age is at most `max_age_s`. The age is the record's ARRIVAL less the transform's
+  // stamp, both on the pose clock, and never below 0: a frame's own stamp is on its camera's clock,
+  // which need not be tf's, and a transform stamped after the frame arrived is not old. A chain of
+  // static transforms, stamped 0, is never old. Negative (the default) is off.
+  void set_max_pose_age_s(double max_age_s) { max_pose_age_s_ = max_age_s; }
+  void set_max_held(std::size_t max_held) { max_held_ = max_held; }
+  // The age of the newest pose at the last record posed with it, in seconds.
+  double last_pose_age_s() const { return last_pose_age_s_; }
+  // The largest and the mean of that age over the records posed with the newest pose since the
+  // last call, in seconds, and how many there were; all 0 when none. Starts the next period.
+  void TakePoseAges(double* max_s, double* mean_s, std::uint64_t* count);
 
   // How long the node holds a record for its pose. Holding costs memory, not the callback
   // thread, so it covers a driver that stamps as it publishes on a slow chain -- up to a tf period
@@ -123,10 +181,25 @@ class HeldRecords {
   struct Held {
     std::string frame;
     rclcpp::Time stamp;
+    double arrival = 0.0;
     double deadline = 0.0;
+    // Empty for an OfferUnposable record.
     Record record;
+    Dropped dropped;
   };
+  double WaitSeconds(const MediaEnvironment& environment) const;
+  // A record tf could not pose in time: the newest pose when the rule allows it, otherwise counted
+  // in `pose_failures` and told to its `dropped`.
+  void GiveUp(Held& held, const MediaEnvironment& environment, SessionRunner& runner,
+              std::uint64_t* pose_failures, Counts* counts);
   std::deque<Held> held_;
+  double wait_s_ = -1.0;
+  double max_pose_age_s_ = -1.0;
+  std::size_t max_held_ = kMaxHeld;
+  double last_pose_age_s_ = 0.0;
+  double period_age_max_s_ = 0.0;
+  double period_age_sum_s_ = 0.0;
+  std::uint64_t period_newest_ = 0;
 };
 
 struct CameraStats {
@@ -155,12 +228,25 @@ struct CameraStats {
   // Frames whose time is earlier than the frame before them: kept in the order they came and with
   // the time they were given, never sorted or clamped.
   std::uint64_t backward_stamps = 0;
+  // h264: frames held for tf and then posed at their own stamp within tf_wait_s, and frames tf
+  // could not pose at their stamp in time, recorded with the newest pose tf had instead, which was
+  // at most max_pose_age_s old.
+  std::uint64_t pose_waited = 0;
+  std::uint64_t pose_newest = 0;
+  // h264: frames that arrived before the frame poses are given in was decided, at the start of a
+  // session (MediaEnvironment::pose_reference_ready). Not sent and not lost: the session's pose
+  // timeline has not started.
+  std::uint64_t waiting_for_pose = 0;
   // Access units that arrived with no session to take them.
   //
   // This and dropped_at_stop count for the life of the capture, not per session: the stop that
   // ends a session comes after that session's last telemetry tick, so a per-session count of
   // either would never be recorded by any series. Reset keeps both.
   std::uint64_t dropped_no_session = 0;
+  // What an h264 camera's checks did this session, and what became of the units they forwarded.
+  // Every fault the gate found also counts in `refused`, and a unit the session refused in
+  // `refused` too.
+  c3d::H264InputStats h264;
 };
 
 struct LidarStats {
@@ -175,7 +261,8 @@ struct LidarStats {
   std::uint64_t backward_stamps = 0;
 };
 
-// The header of whichever of the four message types these two streams take.
+// The header of whichever of the message types these two streams take. A
+// foxglove_msgs/msg/CompressedVideo has none; its `timestamp` and `frame_id` are given as one.
 // False when `type` is not one of them or the bytes do not deserialize.
 //
 // `doctor` needs the frame id out of one observed message, and doing it by hand
@@ -303,6 +390,18 @@ class CameraCapture {
   // Feeds the held frames tf can now pose. Called on a timer as well as from Handle.
   void ServiceHeld(const MediaEnvironment& environment, SessionRunner& runner);
   std::size_t held() const { return held_.size(); }
+  // At the end of a session, before the encoder is stopped: every frame still held for its pose
+  // is posed at its stamp if tf can now, otherwise given up on by the camera's rules, so none is
+  // lost uncounted.
+  void FlushHeld(const MediaEnvironment& environment, SessionRunner& runner);
+  // h264: how old the newest poses taken since the last call were, in milliseconds, for
+  // c3d.camera.<name>.h264_pose_age_ms_max and _mean; 0 when none was taken.
+  void TakePoseAgeMs(double* max_ms, double* mean_ms) {
+    std::uint64_t count = 0;
+    held_.TakePoseAges(max_ms, mean_ms, &count);
+    *max_ms *= 1000.0;
+    *mean_ms *= 1000.0;
+  }
 
   // One message as the run prepares it -- converted to bgr24, scaled to max_width_px, cropped to
   // even -- with no gate, no pose, no session and no counter touched. `doctor` reports a camera's
@@ -318,6 +417,20 @@ class CameraCapture {
   bool MeasureStill(const std::string& type, const rclcpp::SerializedMessage& message,
                     std::uint32_t* width, std::uint32_t* height, std::uint64_t* bytes,
                     bool* as_published, std::string* why) const;
+
+  // One message of an h264 camera's topic, read by the parser the run reads it with, offered to
+  // `sampler` as having arrived at `receive_s`, with no gate, no session and no counter of this
+  // capture touched. `doctor` samples a camera for seconds with this, so its verdict covers a
+  // stream (parameter sets sent once, the keyframe interval, the chunks) and not one message.
+  // False, with why, for a message the run could not read either: the sampler is not offered it.
+  bool SampleH264(const std::string& type, const rclcpp::SerializedMessage& message,
+                  double receive_s, c3d::H264StreamSampler* sampler, std::string* why) const;
+  // How long an h264 camera's start-up line waits for kH264MinCompleteGops complete GOPs, in
+  // seconds of arrival, before it says what it has, marked provisional.
+  static constexpr double kH264StartupSampleCapSeconds = 60.0;
+  // Whether the start-up line's sampler is held: from the session's first unit until the line is
+  // said. What it holds (a GOP's bytes and more) is given back then, not at the session's end.
+  bool startup_sampling() const { return startup_sampler_ != nullptr; }
 
   // Finish(timeout_s), then releases the instance, so there is no encoder afterwards and the next
   // frame starts a new one with a keyframe. The last access units reach the session before this
@@ -352,6 +465,29 @@ class CameraCapture {
                          std::string* why) const;
   bool Emit(const std_msgs::msg::Header& header, PreparedFrame frame,
             const MediaEnvironment& environment, SessionRunner& runner);
+  // A camera in mode h264: the message read from its CDR bytes, its access unit through the gate's
+  // checks, then offered for its pose and recorded as it came. No rate gate: dropping one frame
+  // breaks the rest of its GOP.
+  bool HandleH264(const std::string& type, const rclcpp::SerializedMessage& message,
+                  const MediaEnvironment& environment, SessionRunner& runner);
+  // The start-up line: each message's access unit goes to a stream sampler from the session's
+  // start until it has seen kH264MinCompleteGops complete GOPs (or kH264StartupSampleCapSeconds),
+  // then its figures are said once at INFO and its warnings at WARN, and the sampler is let go.
+  void SampleForStartupLine(const std::string& format, const std::string& annexb, double stamp_s,
+                            const c3d::H264PacketClaims& claims,
+                            const MediaEnvironment& environment);
+  // Says an h264 fault once a session per kind.
+  void WarnH264Fault(c3d::H264Fault fault, const std::string& problem,
+                     const MediaEnvironment& environment);
+  // Adds what the hold did to the stats, saying once a session that a newest pose was taken.
+  void CountHeld(std::uint64_t pose_failures, const HeldRecords::Counts& counts,
+                 const MediaEnvironment& environment);
+  // Copies the gate's counts into stats_, which the telemetry tick reads.
+  void SyncH264Stats();
+  // A unit the gate forwarded did not reach the session, for `fault`: counted to the gate, which
+  // drops the rest of its GOP, and said once a session per kind with `problem`.
+  void LoseH264Unit(std::uint64_t index, c3d::H264Fault fault, const std::string& problem,
+                    const MediaEnvironment& environment);
   // A camera in stills mode: Handle, to the point a still is offered for its pose.
   bool HandleStill(const std::string& type, const rclcpp::SerializedMessage& message,
                    const MediaEnvironment& environment, SessionRunner& runner);
@@ -412,6 +548,34 @@ class CameraCapture {
   CameraLens camera_lens_;
   bool lens_pending_ = false;
   HeldRecords held_;
+
+  // h264 state, on the node's callback thread only. The gate checks units as
+  // they arrive; the chain below checks them again as they reach the session, after the tf hold,
+  // which can drop one: a non-keyframe whose index does not follow the last one recorded is not
+  // sent, nor is anything after it until a keyframe. Every gap in the index, before a keyframe
+  // too, is counted to the gate as that many frames lost.
+  c3d::H264InputGate h264_gate_;
+  bool chain_open_ = false;
+  std::uint64_t chain_last_index_ = 0;
+  // The index the next forwarded unit to reach the session should have: one past the last that
+  // did, recorded or not. Any below the next that does were lost on the way.
+  std::uint64_t next_record_index_ = 0;
+  // The bytes and frames the session took since the chain's keyframe, for the size warning.
+  std::uint64_t chain_bytes_ = 0;
+  std::uint64_t chain_frames_ = 0;
+  std::array<bool, c3d::kH264FaultKinds> h264_warned_{};
+  bool newest_pose_warned_ = false;
+  bool optical_warned_ = false;
+  // The start-up line's sampler, from the session's start until it has spoken; then null. It runs
+  // a gate and an assembler of its own (h264_stream_sampler.hpp): a second inspection of each
+  // unit, 6 to 7 more payload-sized allocations for it (media_capture.cpp counts them), and up to
+  // twice the largest GOP's bytes, for seconds a session.
+  std::unique_ptr<c3d::H264StreamSampler> startup_sampler_;
+  bool startup_said_ = false;
+  double startup_first_arrival_s_ = 0.0;
+  // Whether this session has seen the pose reference decided. The first time it is, the gate
+  // starts over (its parameter sets kept), so the session's counts begin with its pose timeline.
+  bool pose_reference_seen_ = false;
 
   mutable std::mutex stats_mu_;
   CameraStats stats_;

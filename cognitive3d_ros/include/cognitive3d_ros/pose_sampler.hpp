@@ -73,6 +73,19 @@ struct PoseSamplerConfig {
   // independent "latest" lookups resolve to two instants whenever the chains have
   // different newest stamps, and a turning robot then carries a viewpoint that
   // trails its own body.
+  //
+  // Until it first resolves, the gaze path is not recorded: for up to `reference_frame_grace_s`
+  // from the session's first body pose, the gaze channel holds as it holds for the preferred frame,
+  // and with it the Dynamic Object and the body position events are placed at. A
+  // gaze frame is very often a link of a moving chain -- a palm at the end of an arm, a camera on
+  // a pan-tilt head -- and that chain is in tf only once the first joint states have gone through
+  // robot_state_publisher, seconds after the body. Recording the body in its place for those
+  // seconds puts the start of every session's path and viewpoint at the wrong place and then
+  // jumps. Once the frame has resolved, or the wait has run out, a lookup that fails falls back to
+  // the body as before, counted: a frame that never resolves must not cost the session. The
+  // reference frame is not held: it is adopted as soon as it resolves, and cameras, lidar and
+  // events at a frame of their own are posed in it from then on, during this wait too. The pose
+  // stream's rig waits with the gaze path (rig_reference_frame()).
   std::string gaze_frame;
   FrameConvention gaze_frame_convention = FrameConvention::kAuto;
 
@@ -84,6 +97,37 @@ struct PoseSamplerConfig {
   // sets it from `rate_hz` with StaleTransformAfterSeconds. A static transform, stamped zero, is
   // never stale.
   double stale_transform_after_s = 0.0;
+  // An event placed at a frame of its publisher's own (Event.msg's `frame_id`) is placed there only
+  // while the transform tf answers with for it is still advancing: its stamp must have changed
+  // within this many seconds, on the node's ROS clock. One whose stamp has stood still for longer
+  // falls back to the robot and is counted, as an unresolvable frame is: a broadcaster that died
+  // leaves its last transform in the buffer, and without the bound every later event at that frame
+  // is drawn where the frame was when it stopped, with nothing to say so.
+  //
+  // The same rule as the pose timeline's `stale_transform_after_s`, and for the same reason never
+  // the stamp's distance from the clock: tf from a machine whose clock is behind this one, or a bag
+  // replayed without simulated time, carries stamps far behind the node's clock that still
+  // advance, and an absolute age would refuse every event at every moving frame while the pose
+  // timeline records happily beside it. Events are sporadic, so the frames they name are watched
+  // between them (see ObserveEventFrames); a frame is judged fresh on the first event that names
+  // it, there being nothing yet to compare its stamp with.
+  //
+  // The transform's stamp is the newest instant the whole chain to the reference frame has, so its
+  // slowest moving link sets the pace, a localiser's `map -> odom` included. The default is the
+  // pose timeline's own floor (StaleTransformAfterSeconds): five seconds clears a localiser that
+  // publishes at 0.5 Hz, while a frame that has stopped is caught seconds later rather than never.
+  // A static chain, stamped zero, never stands still in this sense and always passes, as does the
+  // reference frame itself. 0 turns the check off.
+  double event_frame_stale_after_s = 5.0;
+
+  // Frames watched as event frames from the moment the pose timeline has a reference frame, before
+  // any event names them: the frames `diagnostics_frames` places events at. Such an event is rare
+  // -- a status changing level -- and may well come from the very failure that stopped the frame's
+  // broadcaster, so a frame first judged at that event would be judged fresh, there being nothing
+  // yet to compare its stamp with. Watched this way, it has a history by then. Each is looked up
+  // on every pose sample tick until it resolves with a moving chain, and watched like any other
+  // event frame from there (see ObserveEventFrames).
+  std::vector<std::string> watched_event_frames;
 
   // How far apart, on the wire's clock, the two poses a relocalisation check compares are: about
   // this far at a `rate_hz` of 10 or more, and consecutive samples below it (see
@@ -184,6 +228,25 @@ class PoseSampler {
   void Reset();
 
   const std::string& active_reference_frame() const { return active_reference_frame_; }
+  // The frame anything posed beside the gaze channel is posed in: the one the gaze channel
+  // adopted, the fallback when no preferred frame is configured, and "" while the gaze channel
+  // is still deciding -- the `reference_frame_grace_s` window included, where it records
+  // nothing and neither may anything else. NOT "" during the wait for `gaze_frame` to first
+  // resolve: the reference frame is adopted before that wait, which holds the gaze path and the
+  // rig (rig_reference_frame()) alone.
+  std::string reference_frame_in_force() const;
+  // Whether the wait for `gaze_frame` holds at `wire_time`: `gaze_frame` is set and has not
+  // resolved yet in this session, and either the session has had no body pose yet or
+  // `reference_frame_grace_s` has not run out since its first one. The grace is read against
+  // `wire_time`, so the wait ends at its bound whether or not a Sample() has run since. Never
+  // true without `gaze_frame`; Reset() starts it again.
+  bool gaze_frame_pending(double wire_time) const;
+  // The frame the pose stream's rig is posed in at `wire_time`: reference_frame_in_force(), and ""
+  // while gaze_frame_pending(). The rig's own start-of-session wait for a complete tree
+  // (TfRigSamplerConfig::start_settle_s) starts only once this is set, so a rig whose `gaze_frame`
+  // is on an arm, a palm say, waits for the arm to be in tf before it starts settling. Without
+  // `gaze_frame`, reference_frame_in_force() itself.
+  std::string rig_reference_frame(double wire_time) const;
   // kAuto resolved once, at construction. The node reads this back to log the
   // choice and to record it as a session property, so there is one resolution
   // site rather than two that can drift apart.
@@ -206,6 +269,11 @@ class PoseSampler {
   // `reference_frame_grace_s`. NOT a lookup failure and must not be counted as
   // one: a pose was available and was deliberately not taken.
   bool holding_for_preferred_frame() const { return holding_for_preferred_frame_; }
+  // True when the last Sample() recorded no gaze path because `gaze_frame` has not resolved yet in
+  // this session and the wait for it (`reference_frame_grace_s`) has not run out. Not a lookup
+  // failure either, and not a gaze frame failure: nothing was recorded in its place. The
+  // reference frame is in force by then (reference_frame_in_force()).
+  bool holding_for_gaze_frame() const { return holding_for_gaze_frame_; }
   // Samples that fell back to the robot pose because `gaze_frame` could not be
   // resolved. Counted separately from lookup_failures_ because it is NOT a
   // dropped sample: the session looks healthy, every gaze record is well formed,
@@ -222,11 +290,11 @@ class PoseSampler {
   bool ConsumeGazeFrameFailureNotice();
 
   // Where the robot BODY last was, in the active reference frame, or false before
-  // the first successful sample. An externally published event is stamped with
-  // this: an event at the origin is indistinguishable from an event at the
-  // origin, and "where did this happen" is most of what a spatial analytics
-  // platform is for. Deliberately the body and not the camera -- an event is
-  // something the robot did.
+  // the first successful sample (one the wait for `gaze_frame` held is not one). An
+  // externally published event is stamped with this: an event at the origin is
+  // indistinguishable from an event at the origin, and "where did this happen" is
+  // most of what a spatial analytics platform is for. Deliberately the body and not
+  // the camera -- an event is something the robot did.
   bool last_body_position(c3d::Vec3* out) const;
 
   // Emitted once per session: the robot's frame topology, which is the cheapest
@@ -247,7 +315,9 @@ class PoseSampler {
   // while the pose timeline is in `map`, which puts the pictures metres from the
   // path they were taken on with nothing on the wire to say so. That includes the
   // `reference_frame_grace_s` window, where the gaze channel is recording nothing
-  // and this must record nothing either.
+  // and this must record nothing either. The wait for `gaze_frame` to first resolve is not
+  // such a window: the reference frame is decided by then, so a sensor on a chain from it is
+  // posed during that wait.
   //
   // `stamp` is the message's own, not the latest available: a frame is posed where
   // the robot WAS when it was taken. A lookup that fails returns false and the
@@ -256,6 +326,46 @@ class PoseSampler {
   // Never waits: it runs on the node's one callback thread, beside the pose timer.
   bool LookupSensorPose(const std::string& frame, const rclcpp::Time& stamp,
                         c3d::Vec3* position, c3d::Quat* rotation) const;
+  // For an h264 camera whose frame tf could not pose at its stamp in time: the newest transform tf
+  // has for `frame`, and that transform's stamp in seconds -- the newest instant the whole chain
+  // has, 0 for a chain of static transforms. Same reference frame rule. Never waits.
+  bool LookupLatestSensorPose(const std::string& frame, c3d::Vec3* position, c3d::Quat* rotation,
+                              double* transform_stamp_s) const;
+
+  // Where `point`, given in `frame`, is now: in the reference frame in force, in ROS axes, for an
+  // event a publisher placed at a frame of its own (Event.msg's `frame_id` and `point`).
+  //
+  // The same frame decision as LookupSensorPose, and false while there is none yet. At tf's latest
+  // transform rather than at a stamp, because the robot pose an event is otherwise placed at is the
+  // one current on arrival, and the two placements should describe the same moment. Never waits.
+  // The reference frame itself is placed without a lookup: `point` is already in it, and tf2 would
+  // stamp a self-lookup with the reference frame's own link to its parent, which is no part of the
+  // event's placement.
+  //
+  // False on any lookup failure, on a `point` that is not finite, and on a frame whose transform's
+  // stamp has not advanced for longer than `event_frame_stale_after_s` by `now` (the node's ROS
+  // clock); the caller places the event at the robot instead. For the last, `stale_for_s` says for
+  // how long the stamp has stood still; it is 0 on every other answer. Each call is also an
+  // observation of the frame for the next (see ObserveEventFrames), which is why it is not const.
+  bool LookupEventPoint(const std::string& frame, const c3d::Vec3& point, const rclcpp::Time& now,
+                        c3d::Vec3* position, double* stale_for_s = nullptr);
+
+  // Looks up, again, every frame an event has been placed at, so that a frame whose broadcaster
+  // stops between two events is seen to stop. The node calls it on every pose sample tick, with
+  // its ROS clock. Without it a frame named once a minute would carry a new stamp at every event,
+  // and one that stopped a second after an event would be judged fresh at the next.
+  //
+  // Only frames that resolved with a moving chain are watched, and at most kMaxWatchedEventFrames
+  // of them: the names come from whoever publishes events. Past that, the frame named longest ago
+  // is forgotten, and judged fresh again the next time an event names it. Nothing is watched while
+  // the check is off, or before the pose timeline has a reference frame; Reset() forgets the lot.
+  //
+  // It also starts watching each of the config's `watched_event_frames` that resolves with a moving
+  // chain and is not watched yet, as if an event had named it, so the first event at it already has
+  // a stamp to compare with.
+  void ObserveEventFrames(const rclcpp::Time& now);
+  static constexpr std::size_t kMaxWatchedEventFrames = 32;
+  std::size_t watched_event_frames() const { return event_frames_.size(); }
 
  private:
   // Through the capped door, like everything else. The position is passed rather
@@ -292,10 +402,36 @@ class PoseSampler {
   std::uint64_t gaze_frame_lookup_failures_ = 0;
   std::uint64_t gaze_frame_failures_noticed_ = 0;
   bool holding_for_preferred_frame_ = false;
+  // The wait for `gaze_frame`: started at the session's first body pose, over once the frame has
+  // resolved or `reference_frame_grace_s` has run out, and never started again in the session.
+  bool GazeFramePending() const;
+  bool holding_for_gaze_frame_ = false;
+  bool gaze_wait_started_ = false;
+  double gaze_wait_since_ = 0.0;
+  bool gaze_frame_settled_ = false;
   bool fallback_seen_ = false;
   double fallback_first_seen_ = 0.0;
   bool topology_emitted_ = false;
   EventRateLimiter* event_limiter_ = nullptr;
+
+  // One frame an event was placed at: the stamp its chain to `reference` last carried, the ROS
+  // time that stamp was first seen at, and when an event last named it, for the eviction.
+  struct WatchedEventFrame {
+    std::string frame;
+    std::string reference;
+    std::int64_t stamp_ns = 0;
+    std::int64_t since_ns = 0;
+    std::uint64_t last_named = 0;
+  };
+  // Records a lookup of `watch` and returns for how long, by `now_ns`, its stamp has stood still.
+  static double ObserveStamp(WatchedEventFrame* watch, const std::string& reference,
+                             std::int64_t stamp_ns, std::int64_t now_ns);
+  // Starts watching `frame`, forgetting the frame named longest ago when kMaxWatchedEventFrames
+  // are watched already.
+  WatchedEventFrame& AddEventFrameWatch(const std::string& frame, const std::string& reference,
+                                        std::int64_t stamp_ns, std::int64_t now_ns);
+  std::vector<WatchedEventFrame> event_frames_;
+  std::uint64_t event_frames_named_ = 0;
 };
 
 }  // namespace cognitive3d_ros

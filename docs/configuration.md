@@ -35,8 +35,9 @@ package and its tools.
   same to `doctor`.
 - **Parameters are read at configure.** A change takes effect at the next configure:
   `ros2 lifecycle set /cognitive3d cleanup`, set the value, then `configure`. While the node is
-  configured, `ros2 param set` is rejected for every parameter but three, with a message saying
-  so: [`uploads_paused`](#uploads) takes effect at once, and `session_name` and
+  configured, `ros2 param set` is rejected for every parameter but five, with a message saying
+  so: [`uploads_paused`](#uploads), [`lobby_id`](#sessions) and
+  [`replay_gaze_show_vector`](#sessions) take effect at once, and `session_name` and
   `session_properties` from the next session the node starts.
 - **Give each value the type in its row.** Quote a string that looks like a number:
   `scene_version: "1"`, not `scene_version: 1`. A double parameter also accepts a whole number
@@ -86,7 +87,9 @@ Configure refuses a node without these three values, and without `C3D_APPLICATIO
 
 `device_id` names the robot. The other parameters here apply only when the robot is also recorded
 as a Dynamic Object, which is off by default: Session Replay draws the robot from the pose timeline,
-and no mesh has to be uploaded. [Scenes](scenes.md) covers uploading a robot mesh.
+and no mesh has to be uploaded. A model of the robot whose parts move as its tf frames do is the
+scene version's `body` ego, with the pose stream on ([The robot's model](pose.md#the-robots-model)).
+[Scenes](scenes.md#the-robot-as-a-dynamic-object) covers the Dynamic Object's mesh.
 
 | parameter | type | default | unit | what it does |
 | -- | -- | -- | -- | -- |
@@ -109,12 +112,14 @@ read zero on most mobile robots.
 | `sample_rate_hz` | double | `30.0` | Hz | Pose samples per second, from 1/86400 (one a day) to 1000. A transform whose stamp stops advancing for 10 sample periods, and at least 5 seconds, is skipped as stale and counted in `c3d.stale_poses`. |
 | `reference_frame` | string | `"map"` | — | The frame poses are read in when it resolves. Empty uses `fallback_reference_frame` alone. |
 | `fallback_reference_frame` | string | `"odom"` | — | The frame used when `reference_frame` does not resolve. A session that starts on it records `robot.reference_frame_unavailable`, and every switch records `robot.reference_frame_changed`. A path recorded in `odom` starts wherever the robot booted, not where it is in the scene. |
-| `reference_frame_grace_s` | double | `5.0` | seconds | How long the node waits for `reference_frame` once the fallback resolves, before it settles on the fallback. Nothing is recorded while it waits. `doctor` waits for the same time. A finite number, 0 or more: `0` adopts the fallback at once. |
+| `reference_frame_grace_s` | double | `5.0` | seconds | How long the node waits for `reference_frame` once the fallback resolves, before it settles on the fallback. Nothing is recorded while it waits. `doctor` waits for the same time. It also bounds the gaze channel's wait for `gaze_frame` to first resolve, which the pose stream's rig waits out too and nothing else does. A finite number, 0 or more: `0` adopts the fallback at once, and does not wait for `gaze_frame`. |
 | `robot_frame` | string | `"base_link"` | — | The robot body frame whose pose is sampled. |
 | `relocalisation_jump_m` | double | `0.5` | meters | A step in `reference_frame` larger than this, between poses about 0.1 seconds apart, records a `robot.localisation_jump` event. Must be positive. Below a `sample_rate_hz` of 10 the poses are consecutive samples, each covering more ground, so raise it in proportion. |
 | `relocalisation_jump_deg` | double | `45.0` | degrees | The same, for a turn. Must be positive. |
-| `gaze_frame` | string | `""` | — | A frame the gaze channel reports instead of the robot body: its position, and its rotation with its forward axis as the rotation's forward. Empty uses `robot_frame`. A name that does not resolve falls back to the robot pose with no error in the session; it is counted in `c3d.gaze_frame_failures`, and `doctor`'s `gaze frame` check fails on it. |
+| `gaze_frame` | string | `""` | — | A frame the gaze channel reports instead of the robot body: its position, and its rotation with its forward axis as the rotation's forward. Empty uses `robot_frame`. Until it first resolves in a session, for up to `reference_frame_grace_s` after the first robot pose, the gaze channel records nothing, nor the Dynamic Object, and an event at the robot carries `c3d.position_unknown`: a frame at the end of an arm or on a pan-tilt head is in tf only once the first joint states are. The pose stream's rig waits for it too, so its first manifest has the arm in it ([Pose stream](pose.md#when-a-frame-comes-goes-or-fails)). Cameras, lidars and events at a frame of their own do not wait for it, only for `reference_frame`. The wait is not counted in `c3d.pose_failures`. After that, a name that does not resolve falls back to the robot pose with no error in the session; it is counted in `c3d.gaze_frame_failures`, and `doctor`'s `gaze frame` check fails on it. |
 | `gaze_frame_convention` | string | `"auto"` | — | Which axis of `gaze_frame` is forward: `body_forward_x` for a REP-103 body frame, `optical_forward_z` for a camera optical frame, or `auto`, which picks `optical_forward_z` when a `_` or `/` separated part of the name is `optical` (any case) and the next part is not `flow`, and logs its choice. A wrong choice turns the gaze rotation 90 degrees off with no error. |
+| `event_frame_stale_after_s` | double | `5.0` | seconds | How long the transform of a published event's `frame_id` may go without its stamp advancing, on the node's ROS clock, for the event to be placed at that frame: a frame whose broadcaster stopped places the event where the robot is, counted in `c3d.event_position_fallbacks`, as a frame that does not resolve does. The rule is the pose timeline's: how far the stamps are behind the node's clock does not matter, so tf from a machine whose clock is behind, or a bag replayed without simulated time, is placed as long as it advances. The stamp is the newest instant the whole chain from the reference frame has, so its slowest moving link sets the pace: raise this past a localiser that publishes `map -> odom` less often than every 5 seconds. The first event at a frame is placed, there being nothing yet to compare with; a static chain and the reference frame itself always are. `0` turns the check off; a negative or non-finite value refuses configure. See [Placing an event at a frame](recording.md#placing-an-event-at-a-frame). |
+| `diagnostics_frames` | string[] | `[]` | — | Diagnostics events placed at a tf frame instead of where the robot is, such as a gripper driver's faults at the gripper. Each entry is `hardware_id:<id>=<frame>`, for a status whose `hardware_id` is exactly `<id>`, or `name:<prefix>=<frame>`, for a status whose `name` starts with `<prefix>`; the frame is everything after the last `=`. A `hardware_id` entry wins over any `name` entry, and among `name` entries the longest prefix wins, so the order of the list does not matter. The event is placed at the frame's origin exactly as a published event's `frame_id` is, `event_frame_stale_after_s` included, and falls back to the robot, counted in `c3d.event_position_fallbacks`, the same way; the frames named here are watched from the start of the session, so the first event at one whose broadcaster already stopped falls back too. Empty places every diagnostics event where the robot is. An entry of neither form, an empty id, prefix or frame, a frame starting with `/` or holding whitespace, or an id or prefix given twice refuses configure, naming the entry. See [Placing diagnostics at a frame](recording.md#placing-diagnostics-at-a-frame). |
 
 ## The allowlist and per-topic rules
 
@@ -223,6 +228,8 @@ every session records about itself.
 | `auto_start_session` | bool | `true` | — | Activating the node opens a session and deactivating ends it. `false`: activation opens none, and another process starts and ends sessions with `~/start_session` and `~/end_session`. `~/start_session` is refused while the node is not active. |
 | `session_name` | string | `""` | — | The session's name. A `~/start_session` request with a `session_name` overrides it. Empty names the session by its id. |
 | `session_properties` | string[] | `[]` | — | Extra session properties, each a `key=value` string. Values are typed: `4` is a number and `true` a boolean. A key in `c3d.` is the SDK's: it refuses configure, naming the key, and a `ros2 param set` that adds one is rejected. `c3d.remote_variable.*` is allowed only while `remote_variables` is `false`. A malformed entry is skipped with a warning. |
+| `lobby_id` | string | `""` | — | The multiplayer lobby, recorded as the session property `c3d.multiplayer.lobbyId`, the one Unity's `Cognitive3D_Manager.SetLobbyId` writes. Session Replay aligns sessions that share a lobby on one wall-clock timeline, Unity and ROS sessions alike. Empty records none. Trimmed; blank once trimmed, or longer than 256 bytes, is warned about and ignored at configure and refused by `ros2 param set`. A set applies to the open session at once and to every later one: see [Multiplayer lobbies](sessions.md#multiplayer-lobbies). |
+| `replay_gaze_show_vector` | bool | `true` | — | `false` records the session property `c3d.replay.gaze.showVector` as `false`, and Session Replay does not draw the session's gaze ray; a viewer can still turn it on. `true` records nothing, so the session is unchanged. A set applies to the open session at once and to every later one: see [Hiding the gaze ray in Session Replay](sessions.md#hiding-the-gaze-ray-in-session-replay). |
 | `use_sim_time` | bool | `false` | — | The standard ROS 2 parameter, read once at configure. Session timestamps stay on wall-clock time unless `sim_time_on_wire` is also set. The launch file's `use_sim_time:=` argument overrides the file only when you give it. |
 | `sim_time_on_wire` | bool | `false` | — | Advance session timestamps with ROS time from each session's wall-clock start, so a simulation that runs slower than real time is not stretched. Requires `use_sim_time: true`; configure refuses it without. |
 
@@ -265,9 +272,9 @@ what is refused.
 | parameter | type | default | unit | what it does |
 | -- | -- | -- | -- | -- |
 | `cameras` | string[] | `[]` | — | The camera names, each configured under `camera.<name>.*`. A name must be non-empty, carry no `.` or `/`, be at most 256 bytes and appear once. A `camera.<name>.<field>` key whose name is not listed here, or whose field is not one of those below, refuses configure, naming the key. |
-| `camera.<name>.topic` | string | `""` | — | A `sensor_msgs/msg/Image` or `sensor_msgs/msg/CompressedImage` topic. Required for every listed name: empty refuses configure. A topic of another type is refused when it appears on the graph, not at configure; `doctor` checks it. |
-| `camera.<name>.mode` | string | `"video"` | — | `video` records H.264 chunks. `stills` records JPEG stills at `still_rate_hz`, which the platform stores apart from video: see [Record a camera as stills](camera-and-lidar.md#record-a-camera-as-stills). A stills camera uses none of `rate_hz`, `preset`, `crf`, `max_bitrate_kbps` or `replay_max_mb`; every setting is still checked in either mode. |
-| `camera.<name>.rate_hz` | double | `30.0` | Hz | Frames accepted per second, counted on arrival. They are encoded into one H.264 chunk per 3 seconds of real time, or per 1 to 3 seconds when a 3-second chunk is estimated over 6 MiB; the rate does not set a chunk's length. Must be positive. |
+| `camera.<name>.topic` | string | `""` | — | A `sensor_msgs/msg/Image` or `sensor_msgs/msg/CompressedImage` topic, or in mode `h264` a `foxglove_msgs/msg/CompressedVideo`, `ffmpeg_image_transport_msgs/msg/FFMPEGPacket` or `sensor_msgs/msg/CompressedImage` (format `h264`) one, taken by the type it has on the graph. Required for every listed name: empty refuses configure. A topic of another type is refused when it appears on the graph, not at configure; `doctor` checks it. |
+| `camera.<name>.mode` | string | `"video"` | — | `video` records H.264 chunks. `h264` sends an H.264 stream that the camera or its driver encoded (a CompressedVideo, FFMPEGPacket or CompressedImage of format `h264`), as published, with no encoder and no transcoding, and uses none of `preset`, `crf`, `max_bitrate_kbps`, `replay_max_mb`, `max_width_px` or the stills settings; when the topic appears on the graph with a type whose message package is not installed, the node refuses the camera, naming the package to install. See [H.264 from the camera](camera-and-lidar.md#h264-from-the-camera). `stills` records JPEG stills at `still_rate_hz`, which the platform stores apart from video: see [Record a camera as stills](camera-and-lidar.md#record-a-camera-as-stills). A stills camera uses none of `rate_hz`, `preset`, `crf`, `max_bitrate_kbps` or `replay_max_mb`. Every setting is still checked in every mode, so one out of its range refuses configure even where it does not apply. |
+| `camera.<name>.rate_hz` | double | `30.0` | Hz | Frames accepted per second, counted on arrival. They are encoded into one H.264 chunk per 3 seconds of real time, or per 1 to 3 seconds when a 3-second chunk is estimated over 6 MiB; the rate does not set a chunk's length. In mode `h264` it drops nothing: it is the chunks' nominal frame rate, and it sizes the subscription's queue and how many frames can wait for tf, so set it to the rate the camera publishes at. Must be positive. |
 | `camera.<name>.still_rate_hz` | double | `1.0` | Hz | In stills mode, stills accepted per second, counted on arrival: above 0 and at most 10. |
 | `camera.<name>.still_jpeg_quality` | int | `80` | — | In stills mode, the JPEG quality of a still the node encodes, 1 to 100. Not applied to a JPEG sent as the camera published it. |
 | `camera.<name>.preset` | string | `"ultrafast"` | — | x264's speed preset, `ultrafast` or `veryfast`. `veryfast` spends more CPU for fewer bytes. |
@@ -275,14 +282,18 @@ what is refused.
 | `camera.<name>.max_bitrate_kbps` | int | `0` | kilobits per second | A cap on the video's bitrate, at most 1,000,000 (1 Gbit/s). `0` sets no cap, except where the node sets one by default; see [Camera and lidar](camera-and-lidar.md#how-a-camera-is-encoded). Must not be negative. |
 | `camera.<name>.replay_max_mb` | int | `192` | MiB | Memory that keeps the frames fed to the encoder until they are in a chunk, so that a chunk that reaches 8 MiB can end and those frames be encoded again. 1 to 16,384. |
 | `camera.<name>.max_width_px` | int | `640` | pixels | Wider frames are scaled down to this width, keeping the aspect ratio. `0` never resizes. |
-| `camera.<name>.frame` | string | `""` | — | The tf frame each frame's pose is looked up for. Empty uses the message's `header.frame_id`. A frame whose pose cannot be looked up is dropped, so a frame that never resolves records nothing. |
+| `camera.<name>.frame` | string | `""` | — | The tf frame each frame's pose is looked up for. Empty uses the message's `header.frame_id` (a CompressedVideo's `frame_id`). A frame whose pose cannot be looked up is dropped, so a frame that never resolves records nothing. In mode `h264`, the camera's own optical frame, recorded as each chunk's frame; a name without `optical` in it is warned of once. |
 | `camera.<name>.hfov_degrees` | double | `0.0` | degrees | The camera's horizontal field of view, a full angle, sent with every chunk. `0` is unset. Set it with `vfov_degrees` or not at all; above 0 and below 180. Set, it wins over the CameraInfo. See [A camera's field of view](camera-and-lidar.md#a-cameras-field-of-view). |
 | `camera.<name>.vfov_degrees` | double | `0.0` | degrees | The vertical field of view, as for `hfov_degrees`. |
 | `camera.<name>.camera_info_topic` | string | `"auto"` | — | The `sensor_msgs/msg/CameraInfo` topic each chunk's field of view is computed from, as of its first frame, while `hfov_degrees` and `vfov_degrees` are unset. `"auto"` is the image topic's sibling, `/cam/camera_info` for `/cam/image_raw` or `/cam/image_raw/compressed`; `""` reads none. |
-| `camera.<name>.qos.reliability` | string | `""` | — | As for `topic_config.<key>.qos.reliability`. |
+| `camera.<name>.qos.reliability` | string | `""` | — | As for `topic_config.<key>.qos.reliability`. In mode `h264`, unset is `reliable`, so a camera driver that publishes best effort only records nothing until this is `best_effort`; the node logs that line when the two are incompatible. |
 | `camera.<name>.qos.durability` | string | `""` | — | As for `topic_config.<key>.qos.durability`. |
 | `camera.<name>.qos.history` | string | `""` | — | As for `topic_config.<key>.qos.history`. |
-| `camera.<name>.qos.depth` | int | `-1` | messages | As for `topic_config.<key>.qos.depth`. |
+| `camera.<name>.qos.depth` | int | `-1` | messages | As for `topic_config.<key>.qos.depth`. In mode `h264`, `reliability`, `history` and `depth` left unset default to `reliable`, `keep_last` and a depth of two seconds of frames at `rate_hz`, at least 60, rather than following the publishers. `durability` left unset follows the publishers as in every other mode: `transient_local` when all of them offer it, `volatile` otherwise. |
+| `camera.<name>.keep` | string | `"all"` | — | Mode `h264` only. `all` sends every access unit; `keyframes` only the IDRs, each a chunk of one frame. See [H.264 from the camera](camera-and-lidar.md#h264-from-the-camera). |
+| `camera.<name>.gop_stride` | int | `1` | GOPs | Mode `h264` only. Sends one GOP in this many and drops the others whole, 1 to 1,000, counted in `h264_skipped`. `1` sends every GOP. It applies with `keep: "all"` only: `keep: "keyframes"` sends every IDR, and a `gop_stride` above 1 beside it is refused at configure. |
+| `camera.<name>.tf_wait_s` | double | `0.2` | seconds | Mode `h264` only. How long a frame is held, in order, for tf to have the pose of its frame at its stamp, from 0 (not held) to 1. |
+| `camera.<name>.max_pose_age_s` | double | `0.5` | seconds | Mode `h264` only. A frame tf could not pose at its stamp within `tf_wait_s` is recorded with tf's newest pose of its frame while that pose is at most this old, measured as the frame's arrival less the transform's stamp on the node's ROS clock, never below 0; an older one, or none, drops the frame and the rest of its GOP, counted as `stale_pose` or `no_pose`. `0` takes no newest pose. 0 to 10. On a robot whose tf lags its camera, such as an arm whose joint states arrive a second late, raise it to about 2; see [Where the camera is](camera-and-lidar.md#where-the-camera-is). |
 | `lidars` | string[] | `[]` | — | The lidar names, each configured under `lidar.<name>.*`, with the same rules as `cameras`. A `lidar.<name>.<field>` key whose name is not listed here, or whose field is not one of those below, refuses configure, naming the key. A lidar has no `qos.*` fields. |
 | `lidar.<name>.topic` | string | `""` | — | A `sensor_msgs/msg/LaserScan` or `sensor_msgs/msg/PointCloud2` topic. Required for every listed name. |
 | `lidar.<name>.rate_hz` | double | `30.0` | Hz | Scans accepted per second, counted on arrival. A `LaserScan` is stored in one block per 3 seconds of scans; point clouds are packed into objects that close at 2 MiB or 5 seconds. Must be positive. |
@@ -328,6 +339,29 @@ Replay draws the cone of a `cone_rangefinder` named `ultrasonic`, and the state 
 | `sensor.<name>.meaning_0` | string | `""` | — | `binary_array` only. What an element's `0` means, recorded verbatim. Empty records none. |
 | `sensor.<name>.meaning_1` | string | `""` | — | `binary_array` only. What an element's `1` means. |
 
+## The pose stream
+
+**Provisional, and off by default.** `pose.enabled: true` sends the robot's tf tree as a rig on the
+pose stream: every frame under `robot_frame`, sampled together. It needs a version of the
+Cognitive3D platform that accepts the pose stream. On a gateway without the pose route the node
+keeps pose uploads in the spool and retries them, deferred behind the other streams on a doubling
+interval of up to an hour, rather than dropping them
+([Outages and refused keys](sessions.md#outages-and-refused-keys)). No parameter names a model of
+the robot: the model is the scene version's `body` ego, uploaded once per scene version, and
+Session Replay draws the robot from the pose timeline until the version has one
+([The robot's model](pose.md#the-robots-model)). [Pose stream](pose.md) describes what is sent.
+Every value below is checked at configure whether or not the stream is on, and an override under
+`pose.` that is not one of these refuses configure, naming the fields.
+
+| parameter | type | default | unit | what it does |
+| -- | -- | -- | -- | -- |
+| `pose.enabled` | bool | `false` | — | Send the pose stream. `false` sends nothing on it and records none of its session properties, series or events. |
+| `pose.rate_hz` | double | `10.0` | Hz | Rig samples per second, on a timer of its own apart from `sample_rate_hz`. Up to 100, and at least one sample every 30 seconds less `pose.block_interval_s` (every 25 seconds at the default), the slowest a replay can still seek in. |
+| `pose.block_interval_s` | double | `5.0` | seconds | How many seconds of samples one encoded block holds, from 0.1 to 10. |
+| `pose.exclude_frames` | string[] | `[]` | — | tf frames left out of the rig, each with every frame below it, such as a base's wheels. Naming `robot_frame`, or an empty name, refuses configure. |
+| `pose.manifest_id` | string | `""` | — | The rig's id. Empty is `ros2-` and a hash of `device_id`, the same in every session. Set it to keep one id when `device_id` changes. |
+| `pose.read_robot_description` | bool | `true` | — | Decorate the rig from the robot description on `/robot_description`, when something publishes one: the robot's name, the description's SHA-256, and each frame that is a link of it carries its joint's name, type and finite limits. Only those fields are read; the description itself is never sent or logged ([what is read](pose.md#the-robot-description)). `false` sends the rig from tf alone and subscribes to nothing. |
+
 ## Remote variables
 
 [Remote variables](remote-variables.md) covers setting up a test on the dashboard and keeping each
@@ -348,10 +382,11 @@ run's draw independent.
 
 ## Development parameters
 
-These exist for capturing uploads locally while developing the SDK. Leave both at their defaults on
-a robot.
+These exist for capturing uploads locally while developing the SDK. Leave them at their defaults
+on a robot.
 
 | parameter | type | default | unit | what it does |
 | -- | -- | -- | -- | -- |
 | `gateway` | string | `""` | — | Sends telemetry to this host instead of the data host the environment names, for a local capture stub. It moves only the data host; metadata always comes from the environment. A value naming another Cognitive3D environment's data host refuses configure. |
 | `protocol` | string | `"https"` | — | `https`, or `http` for a capture stub. `http` sends the application key unencrypted, so configure refuses it unless `gateway` names a host that is not a Cognitive3D host. |
+| `pose.send_log_path` | string | `""` | — | A file the pose stream appends one JSON line to for every block upload it decides, for checking the upload rules against a capture. Empty writes none. |

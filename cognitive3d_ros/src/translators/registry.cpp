@@ -80,6 +80,27 @@ bool RecordTranslatorEvent(SessionRunner& runner, const TranslationContext& ctx,
                            ctx.body_position, ctx.position_known, std::move(properties));
 }
 
+bool RecordTranslatorEventAtFrame(SessionRunner& runner, const TranslationContext& ctx,
+                                  const std::string& name, const std::string& frame,
+                                  c3d::Properties properties) {
+  if (frame.empty() || !ctx.place_at_frame) {
+    return RecordTranslatorEvent(runner, ctx, name, std::move(properties));
+  }
+  // The cap's own checks, in its own order, before tf is asked: an event the cap discards is
+  // placed nowhere, and a fallback counted for it would be one the session never saw.
+  if (runner.session() == nullptr) return false;
+  if (ctx.event_limiter != nullptr && !ctx.event_limiter->Allow(ctx.topic, ctx.wire_time)) {
+    return false;
+  }
+  c3d::Vec3 position;
+  if (ctx.place_at_frame(name, frame, &position)) {
+    return RecordCappedEvent(runner, nullptr, ctx.topic, ctx.wire_time, name, position,
+                             /*position_known=*/true, std::move(properties));
+  }
+  return RecordCappedEvent(runner, nullptr, ctx.topic, ctx.wire_time, name, ctx.body_position,
+                           ctx.position_known, std::move(properties));
+}
+
 void RegisterCoreTranslators(TranslatorRegistry& registry) {
   registry.Register(std::make_unique<BatteryTranslator>());
   registry.Register(std::make_unique<JointStateTranslator>());

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +21,7 @@
 #include "c3d/spool.hpp"
 #include "cognitive3d_ros/pose_sampler.hpp"
 #include "cognitive3d_ros/session_runner.hpp"
+#include "cognitive3d_ros/tf_rig_sampler.hpp"
 
 using namespace cognitive3d_ros;
 namespace fs = std::filesystem;
@@ -103,6 +105,10 @@ geometry_msgs::msg::TransformStamped MakeTfQ(const std::string& parent,
   t.transform.rotation = rotation;
   return t;
 }
+
+// When the event-point tests' events arrive, on the ROS clock: just after the chains SetChain
+// stamps at 100 s. Each of those samplers sees the frame for the first time, so it is fresh.
+const rclcpp::Time kEventNow(100, 500000000, RCL_SYSTEM_TIME);
 
 struct V3 { double x, y, z; };
 
@@ -989,6 +995,306 @@ TEST_F(PoseSamplerTest, ASensorFrameThatStartsResolvingIsPosedAgain) {
   EXPECT_NEAR(position.x, 1.25, 1e-6);
 }
 
+// An event a publisher placed at a frame of its own: the frame's origin, or a point in its axes,
+// in the reference frame the gaze channel settled on.
+TEST_F(PoseSamplerTest, AnEventPointIsPlacedInTheFramesOwnAxes) {
+  // base_link at map (1, 0, 0), turned 90 degrees left; the palm 0.5 m ahead of it.
+  SetChain(100.0, AxisAngle(0, 0, 1, 90.0));
+  buffer_->setTransform(MakeTf("base_link", "palm", 0.5, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  PoseSampler sampler(buffer_, PoseSamplerConfig{});
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr));
+  ASSERT_EQ(sampler.active_reference_frame(), "map");
+
+  c3d::Vec3 position{};
+  ASSERT_TRUE(sampler.LookupEventPoint("palm", c3d::Vec3{}, kEventNow, &position));
+  EXPECT_NEAR(position.x, 1.0, 1e-6);
+  EXPECT_NEAR(position.y, 0.5, 1e-6);
+  EXPECT_NEAR(position.z, 0.0, 1e-6);
+
+  // 0.2 m along the palm's x is along map's y, and 0.1 m up stays up.
+  ASSERT_TRUE(sampler.LookupEventPoint("palm", c3d::Vec3{0.2, 0.0, 0.1}, kEventNow, &position));
+  EXPECT_NEAR(position.x, 1.0, 1e-6);
+  EXPECT_NEAR(position.y, 0.7, 1e-6);
+  EXPECT_NEAR(position.z, 0.1, 1e-6);
+
+  // A point in the reference frame itself is that point.
+  ASSERT_TRUE(sampler.LookupEventPoint("map", c3d::Vec3{3.0, -1.0, 0.5}, kEventNow, &position));
+  EXPECT_NEAR(position.x, 3.0, 1e-6);
+  EXPECT_NEAR(position.y, -1.0, 1e-6);
+  EXPECT_NEAR(position.z, 0.5, 1e-6);
+
+  EXPECT_FALSE(sampler.LookupEventPoint("plam", c3d::Vec3{}, kEventNow, &position));
+  EXPECT_FALSE(sampler.LookupEventPoint("", c3d::Vec3{}, kEventNow, &position));
+}
+
+// A transform tf still answers with but nobody has refreshed: a frame whose broadcaster stopped
+// keeps its last transform in the buffer for good. Once its stamp has stood still for longer than
+// event_frame_stale_after_s on the node's clock, it is refused as though it did not resolve, and
+// the caller is told for how long. The first event at a frame has nothing to compare with and
+// passes. A static chain never stands still in this sense, and 0 turns the check off.
+TEST_F(PoseSamplerTest, AnEventPointOnAStampThatStoppedIsRefusedAndOnAStaticOneNeverIs) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("base_link", "palm", 0.5, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  buffer_->setTransform(MakeTf("map", "fixture", 3.0, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  const PoseSamplerConfig config;
+  ASSERT_EQ(config.event_frame_stale_after_s, 5.0) << "the documented default";
+  PoseSampler sampler(buffer_, config);
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr));
+  c3d::Vec3 position{};
+  double stale_for_s = -1.0;
+  const auto at = [](double seconds) {
+    return rclcpp::Time(static_cast<std::int64_t>(seconds * 1e9), RCL_SYSTEM_TIME);
+  };
+
+  // First seen, already long after its stamp: nothing yet says it stopped.
+  ASSERT_TRUE(sampler.LookupEventPoint("palm", c3d::Vec3{}, at(200.0), &position, &stale_for_s));
+  EXPECT_NEAR(position.x, 1.5, 1e-6);
+  EXPECT_EQ(stale_for_s, 0.0);
+  EXPECT_EQ(sampler.watched_event_frames(), 1u);
+  // The palm hangs off base_link, whose stamp has not moved since: fine at 4.9 s, refused at 5.5.
+  sampler.ObserveEventFrames(at(202.0));
+  EXPECT_TRUE(sampler.LookupEventPoint("palm", c3d::Vec3{}, at(204.9), &position, &stale_for_s));
+  EXPECT_EQ(stale_for_s, 0.0);
+  EXPECT_FALSE(sampler.LookupEventPoint("palm", c3d::Vec3{}, at(205.5), &position, &stale_for_s));
+  EXPECT_NEAR(stale_for_s, 5.5, 1e-6);
+  // The broadcaster comes back: the stamp moves and the frame is placed again at once.
+  SetChain(101.0, Qxyzw(0, 0, 0, 1));
+  ASSERT_TRUE(sampler.LookupEventPoint("palm", c3d::Vec3{}, at(206.0), &position, &stale_for_s));
+  EXPECT_EQ(stale_for_s, 0.0);
+
+  // All static to map: stamped zero, never stale, however late the event, and not watched.
+  ASSERT_TRUE(sampler.LookupEventPoint("fixture", c3d::Vec3{0.0, 0.0, 1.0}, at(100000.0),
+                                       &position, &stale_for_s));
+  ASSERT_TRUE(sampler.LookupEventPoint("fixture", c3d::Vec3{0.0, 0.0, 1.0}, at(200000.0),
+                                       &position, &stale_for_s));
+  EXPECT_NEAR(position.x, 3.0, 1e-6);
+  EXPECT_NEAR(position.z, 1.0, 1e-6);
+  EXPECT_EQ(stale_for_s, 0.0);
+  EXPECT_EQ(sampler.watched_event_frames(), 1u) << "only the palm";
+  // A frame that does not resolve is not a stale one, and is not watched.
+  EXPECT_FALSE(sampler.LookupEventPoint("plam", c3d::Vec3{}, at(200000.0), &position,
+                                        &stale_for_s));
+  EXPECT_EQ(stale_for_s, 0.0);
+  EXPECT_EQ(sampler.watched_event_frames(), 1u);
+
+  // A new session forgets what it watched.
+  sampler.Reset();
+  EXPECT_EQ(sampler.watched_event_frames(), 0u);
+
+  // 0 turns the check off, and nothing is watched.
+  PoseSamplerConfig unchecked;
+  unchecked.event_frame_stale_after_s = 0.0;
+  PoseSampler lenient(buffer_, unchecked);
+  ASSERT_TRUE(lenient.Sample(1000.0, *runner_, nullptr));
+  ASSERT_TRUE(lenient.LookupEventPoint("palm", c3d::Vec3{}, at(300.0), &position, &stale_for_s));
+  lenient.ObserveEventFrames(at(400.0));
+  EXPECT_TRUE(lenient.LookupEventPoint("palm", c3d::Vec3{}, at(500.0), &position, &stale_for_s));
+  EXPECT_EQ(stale_for_s, 0.0);
+  EXPECT_EQ(lenient.watched_event_frames(), 0u);
+}
+
+// tf from a machine whose clock is behind this one, or a bag replayed without simulated time:
+// every stamp is far behind the node's clock, and still advances. That is a live frame, as the
+// pose timeline beside it says, and its events are placed, however far behind the stamps are.
+TEST_F(PoseSamplerTest, AnEventPointOnStampsFarBehindTheClockThatAdvanceIsPlaced) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("base_link", "palm", 0.5, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  PoseSampler sampler(buffer_, PoseSamplerConfig{});
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr));
+  c3d::Vec3 position{};
+  double stale_for_s = -1.0;
+  // An hour behind, at 10 Hz, for 20 s on the node's clock, ticked at 10 Hz too.
+  constexpr double kBehind = 3600.0;
+  for (int i = 0; i <= 200; ++i) {
+    const double stamp = 100.0 + 0.1 * i;
+    if (i > 0) SetChain(stamp, Qxyzw(0, 0, 0, 1));
+    const rclcpp::Time now(static_cast<std::int64_t>((stamp + kBehind) * 1e9), RCL_SYSTEM_TIME);
+    sampler.ObserveEventFrames(now);
+    if (i % 50 == 0) {
+      EXPECT_TRUE(sampler.LookupEventPoint("palm", c3d::Vec3{}, now, &position, &stale_for_s))
+          << "at " << 0.1 * i << " s";
+      EXPECT_EQ(stale_for_s, 0.0);
+      EXPECT_NEAR(position.x, 1.5, 1e-6);
+    }
+  }
+}
+
+// Events are sporadic. A frame named every 30 s whose broadcaster stopped a second after one of
+// them carries a newer stamp at the next than it did at the last, so the event alone would judge
+// it fresh. The pose ticks in between saw it stop.
+TEST_F(PoseSamplerTest, AnEventFrameThatStopsBetweenTwoEventsIsCaughtAtTheSecond) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("base_link", "palm", 0.5, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  PoseSampler sampler(buffer_, PoseSamplerConfig{});
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr));
+  c3d::Vec3 position{};
+  double stale_for_s = -1.0;
+  const auto at = [](double seconds) {
+    return rclcpp::Time(static_cast<std::int64_t>(seconds * 1e9), RCL_SYSTEM_TIME);
+  };
+  ASSERT_TRUE(sampler.LookupEventPoint("palm", c3d::Vec3{}, at(100.0), &position, &stale_for_s));
+  // Live for one more second, then silent; the node keeps ticking.
+  for (int i = 1; i <= 300; ++i) {
+    const double now = 100.0 + 0.1 * i;
+    if (now <= 101.0) SetChain(now, Qxyzw(0, 0, 0, 1));
+    sampler.ObserveEventFrames(at(now));
+  }
+  EXPECT_FALSE(sampler.LookupEventPoint("palm", c3d::Vec3{}, at(130.0), &position, &stale_for_s));
+  EXPECT_NEAR(stale_for_s, 29.0, 0.11) << "stood still since the tick that first saw 101 s";
+}
+
+// A frame configured to be watched (the frames `diagnostics_frames` names) is watched from the
+// first tick with a reference frame, before any event names it. A diagnostics event is rare and may
+// come from the very failure that stopped the frame's broadcaster: watched only from that event on,
+// the frame would be judged fresh there. Static chains, the reference frame and a frame not in tf
+// are not watched, and a new session watches the configured frames again.
+TEST_F(PoseSamplerTest, AConfiguredEventFrameIsWatchedBeforeAnyEventNamesIt) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("base_link", "gripper_mount", 0.5, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  buffer_->setTransform(MakeTf("map", "fixture", 3.0, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  PoseSamplerConfig config;
+  config.watched_event_frames = {"gripper_mount", "fixture", "not_in_tf", "map"};
+  PoseSampler sampler(buffer_, config);
+  const auto at = [](double seconds) {
+    return rclcpp::Time(static_cast<std::int64_t>(seconds * 1e9), RCL_SYSTEM_TIME);
+  };
+  // No reference frame yet: nothing to watch in.
+  sampler.ObserveEventFrames(at(99.0));
+  EXPECT_EQ(sampler.watched_event_frames(), 0u);
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr));
+  sampler.ObserveEventFrames(at(100.0));
+  EXPECT_EQ(sampler.watched_event_frames(), 1u) << "the gripper mount alone";
+  // Its chain stops; the node keeps ticking.
+  for (int i = 1; i <= 60; ++i) sampler.ObserveEventFrames(at(100.0 + 0.1 * i));
+  c3d::Vec3 position{};
+  double stale_for_s = -1.0;
+  EXPECT_FALSE(sampler.LookupEventPoint("gripper_mount", c3d::Vec3{}, at(106.0), &position,
+                                        &stale_for_s))
+      << "the first event at a watched frame that stopped was judged fresh";
+  EXPECT_NEAR(stale_for_s, 6.0, 1e-6);
+  EXPECT_TRUE(sampler.LookupEventPoint("fixture", c3d::Vec3{}, at(106.0), &position));
+  EXPECT_EQ(sampler.watched_event_frames(), 1u);
+
+  sampler.Reset();
+  EXPECT_EQ(sampler.watched_event_frames(), 0u);
+  ASSERT_TRUE(sampler.Sample(1001.0, *runner_, nullptr));
+  sampler.ObserveEventFrames(at(107.0));
+  EXPECT_EQ(sampler.watched_event_frames(), 1u) << "watched again in the next session";
+
+  // With the check off nothing is watched, configured or not.
+  PoseSamplerConfig unchecked = config;
+  unchecked.event_frame_stale_after_s = 0.0;
+  PoseSampler lenient(buffer_, unchecked);
+  ASSERT_TRUE(lenient.Sample(1000.0, *runner_, nullptr));
+  lenient.ObserveEventFrames(at(100.0));
+  EXPECT_EQ(lenient.watched_event_frames(), 0u);
+}
+
+// An event at the reference frame is its point, with no lookup: tf2 would stamp the reference
+// frame's lookup of itself with its own link to a parent, here a `world -> map` that stopped long
+// ago and that nothing in the placement uses.
+TEST_F(PoseSamplerTest, AnEventAtTheReferenceFrameIsPlacedWhateverIsAboveIt) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("world", "map", 7.0, 0.0, 0.0, 100.0), "test");
+  PoseSampler sampler(buffer_, PoseSamplerConfig{});
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr));
+  ASSERT_EQ(sampler.reference_frame_in_force(), "map");
+  c3d::Vec3 position{};
+  double stale_for_s = -1.0;
+  for (const double seconds : {100.0, 103.0, 110.0, 1000.0}) {
+    const rclcpp::Time now(static_cast<std::int64_t>(seconds * 1e9), RCL_SYSTEM_TIME);
+    sampler.ObserveEventFrames(now);
+    ASSERT_TRUE(sampler.LookupEventPoint("map", c3d::Vec3{3.0, -1.0, 0.5}, now, &position,
+                                         &stale_for_s))
+        << "at " << seconds << " s";
+    EXPECT_EQ(stale_for_s, 0.0);
+    EXPECT_NEAR(position.x, 3.0, 1e-6);
+    EXPECT_NEAR(position.y, -1.0, 1e-6);
+    EXPECT_NEAR(position.z, 0.5, 1e-6);
+  }
+  EXPECT_EQ(sampler.watched_event_frames(), 0u);
+}
+
+// The frames events name are whatever publishers send, so the watch list is capped, and the frame
+// named longest ago is the one forgotten. A forgotten frame is new again the next time.
+TEST_F(PoseSamplerTest, TheWatchedEventFramesAreCappedForgettingTheOneNamedLongestAgo) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  constexpr std::size_t kFrames = PoseSampler::kMaxWatchedEventFrames + 8;
+  for (std::size_t i = 0; i < kFrames; ++i) {
+    buffer_->setTransform(MakeTf("base_link", "f" + std::to_string(i), 0.1, 0.0, 0.0, 0.0),
+                          "test", /*is_static=*/true);
+  }
+  PoseSampler sampler(buffer_, PoseSamplerConfig{});
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr));
+  c3d::Vec3 position{};
+  double stale_for_s = -1.0;
+  const rclcpp::Time start(100, 0, RCL_SYSTEM_TIME);
+  const rclcpp::Time later(110, 0, RCL_SYSTEM_TIME);
+  // f0 first, named again after the rest so it is the newest; f1 is then the oldest.
+  for (std::size_t i = 0; i < PoseSampler::kMaxWatchedEventFrames; ++i) {
+    ASSERT_TRUE(sampler.LookupEventPoint("f" + std::to_string(i), c3d::Vec3{}, start, &position));
+  }
+  ASSERT_TRUE(sampler.LookupEventPoint("f0", c3d::Vec3{}, start, &position));
+  EXPECT_EQ(sampler.watched_event_frames(), PoseSampler::kMaxWatchedEventFrames);
+  for (std::size_t i = PoseSampler::kMaxWatchedEventFrames; i < kFrames; ++i) {
+    ASSERT_TRUE(sampler.LookupEventPoint("f" + std::to_string(i), c3d::Vec3{}, start, &position));
+  }
+  EXPECT_EQ(sampler.watched_event_frames(), PoseSampler::kMaxWatchedEventFrames);
+  // 10 s later with the chain still at 100 s: f0 is still watched and stale; f1 was forgotten, so
+  // it is new again and passes, and is watched from here.
+  EXPECT_FALSE(sampler.LookupEventPoint("f0", c3d::Vec3{}, later, &position, &stale_for_s));
+  EXPECT_NEAR(stale_for_s, 10.0, 1e-6);
+  EXPECT_TRUE(sampler.LookupEventPoint("f1", c3d::Vec3{}, later, &position, &stale_for_s));
+  EXPECT_EQ(stale_for_s, 0.0);
+  EXPECT_EQ(sampler.watched_event_frames(), PoseSampler::kMaxWatchedEventFrames);
+}
+
+// A point that is not a number is no place: refused, so the caller falls back and counts it, rather
+// than a NaN position reaching the session.
+TEST_F(PoseSamplerTest, AnEventPointThatIsNotFiniteIsRefused) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("base_link", "palm", 0.5, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  PoseSampler sampler(buffer_, PoseSamplerConfig{});
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr));
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  c3d::Vec3 position{};
+  double stale_for_s = -1.0;
+  EXPECT_FALSE(sampler.LookupEventPoint("palm", c3d::Vec3{nan, 0.0, 0.0}, kEventNow, &position,
+                                        &stale_for_s));
+  EXPECT_EQ(stale_for_s, 0.0) << "not a stale transform";
+  EXPECT_FALSE(sampler.LookupEventPoint("palm", c3d::Vec3{0.0, inf, 0.0}, kEventNow, &position));
+  EXPECT_FALSE(sampler.LookupEventPoint("palm", c3d::Vec3{0.0, 0.0, -inf}, kEventNow, &position));
+  EXPECT_TRUE(sampler.LookupEventPoint("palm", c3d::Vec3{0.1, 0.0, 0.0}, kEventNow, &position));
+  EXPECT_NEAR(position.x, 1.6, 1e-6);
+}
+
+// Nothing to place an event point against while the gaze channel waits out its grace: an odom
+// answer then would sit beside a pose timeline that may yet be in map.
+TEST_F(PoseSamplerTest, AnEventPointWaitsOutTheGraceTheGazeChannelIsWaitingOut) {
+  buffer_->setTransform(MakeTf("odom", "base_link", 1.0, 0.0, 0.0, 100.0), "test");
+  buffer_->setTransform(MakeTf("base_link", "palm", 0.5, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  const PoseSamplerConfig config;
+  PoseSampler sampler(buffer_, config);
+  c3d::Vec3 position{};
+
+  EXPECT_FALSE(sampler.Sample(1000.0, *runner_, nullptr));
+  EXPECT_FALSE(sampler.LookupEventPoint("palm", c3d::Vec3{}, kEventNow, &position));
+
+  ASSERT_TRUE(sampler.Sample(1000.0 + config.reference_frame_grace_s, *runner_, nullptr));
+  ASSERT_TRUE(sampler.LookupEventPoint("palm", c3d::Vec3{}, kEventNow, &position));
+  EXPECT_NEAR(position.x, 1.5, 1e-6);
+}
+
 TEST_F(PoseSamplerTest, EmitsAnEventWhenTheReferenceFrameChanges) {
   // Switching from odom to map changes the meaning of every subsequent
   // position, so it must not happen silently.
@@ -1432,6 +1738,8 @@ TEST_F(PoseSamplerTest, TheGazeFrameFailureNoticeSurvivesAResetAndCannotGoSilent
 
   PoseSamplerConfig cfg;
   cfg.gaze_frame = "a_frame_that_does_not_exist";
+  // No wait for the frame to first resolve: it falls back from the first sample.
+  cfg.reference_frame_grace_s = 0.0;
   PoseSampler sampler(buffer_, cfg);
 
   EXPECT_FALSE(sampler.ConsumeGazeFrameFailureNotice()) << "nothing has failed yet";
@@ -1603,6 +1911,9 @@ TEST_F(PoseSamplerTest, AMissingGazeFrameFallsBackToTheBodysWholePose) {
 
   PoseSamplerConfig cfg;
   cfg.gaze_frame = "a_frame_that_does_not_exist_optical_frame";
+  // No wait for the frame to first resolve (the tests below have it): the fallback from the first
+  // sample, as a zero grace configures it.
+  cfg.reference_frame_grace_s = 0.0;
   PoseSampler sampler(buffer_, cfg);
   ASSERT_TRUE(sampler.Sample(1000.0, *runner, nullptr));
   runner->session()->Flush();
@@ -1625,6 +1936,363 @@ TEST_F(PoseSamplerTest, AMissingGazeFrameFallsBackToTheBodysWholePose) {
   sampler.Reset();
   EXPECT_EQ(sampler.gaze_frame_lookup_failures(), 0u) << "Reset must clear it with the rest";
   runner->End("test");
+}
+
+// A gaze frame on a chain that starts after the body's: a fixed arm's palm, at the end of an arm
+// whose links reach tf only once its first joint states have, seconds after `world -> base_link`.
+// Until the palm first resolves the gaze path is held -- no gaze sample at the base standing in for
+// it, no dynamic object, no body position for an event -- and the first sample is the palm's.
+// Waiting is not a failure of either kind.
+//
+// The reference frame is not held. It is adopted at the first body pose, as it is with no
+// `gaze_frame`, so a camera on a chain from it is posed from the start and an event at a frame of
+// its own is placed, while the gaze samples are still held: a camera does not wait for an arm it
+// is not on. A frame that is not in tf yet -- the arm's own links -- fails as it always has.
+TEST_F(PoseSamplerTest, AGazeFrameOnAChainThatStartsLateHoldsTheGazePathButNotTheReferenceFrame) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("base_link", "camera_link", 0.25, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  PoseSamplerConfig cfg;  // the shipped grace
+  cfg.gaze_frame = "palm";
+  PoseSampler sampler(buffer_, cfg);
+  const rclcpp::Time stamp(100, 0, RCL_SYSTEM_TIME);
+  c3d::Vec3 position{};
+  c3d::Quat rotation{};
+
+  std::string status;
+  EXPECT_FALSE(sampler.Sample(1000.0, *runner_, &status));
+  EXPECT_TRUE(sampler.holding_for_gaze_frame());
+  EXPECT_FALSE(sampler.holding_for_preferred_frame());
+  EXPECT_NE(status.find("palm"), std::string::npos) << status;
+  EXPECT_EQ(sampler.lookup_failures(), 0u);
+  EXPECT_EQ(sampler.gaze_frame_lookup_failures(), 0u)
+      << "nothing fell back: nothing was recorded in the frame's place";
+  EXPECT_FALSE(sampler.ConsumeGazeFrameFailureNotice());
+  EXPECT_FALSE(sampler.last_body_position(&position))
+      << "an event at the robot would be placed at a body the gaze path does not have yet";
+
+  // The camera, the lidar and the frame-placed event: in force from the first body pose.
+  EXPECT_EQ(sampler.reference_frame_in_force(), "map");
+  EXPECT_EQ(sampler.active_reference_frame(), "map");
+  ASSERT_TRUE(sampler.LookupSensorPose("camera_link", stamp, &position, &rotation))
+      << "a camera on a static chain from the body is posed during the wait";
+  EXPECT_NEAR(position.x, 1.25, 1e-6);
+  ASSERT_TRUE(sampler.LookupEventPoint("camera_link", c3d::Vec3{0.0, 0.0, 0.1}, kEventNow,
+                                       &position))
+      << "an event at a frame of its own is placed during the wait";
+  EXPECT_NEAR(position.x, 1.25, 1e-6);
+  EXPECT_NEAR(position.z, 0.1, 1e-6);
+  EXPECT_FALSE(sampler.LookupSensorPose("palm", stamp, &position, &rotation))
+      << "a frame on the arm is not in tf yet";
+
+  SetChain(102.5, Qxyzw(0, 0, 0, 1));
+  EXPECT_FALSE(sampler.Sample(1002.5, *runner_, nullptr)) << "still inside the wait";
+  EXPECT_TRUE(sampler.holding_for_gaze_frame());
+  EXPECT_TRUE(sampler.LookupSensorPose(
+      "camera_link", rclcpp::Time(102, 500000000, RCL_SYSTEM_TIME), &position, &rotation));
+
+  // 2.6 s in, as on a real fixed arm, the arm's chain arrives: the palm 0.5 m up, 0.25 m ahead.
+  SetChain(102.6, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("base_link", "palm", 0.25, 0.0, 0.5, 102.6), "test");
+  ASSERT_TRUE(sampler.Sample(1002.6, *runner_, &status));
+  EXPECT_EQ(status, "map");
+  EXPECT_FALSE(sampler.holding_for_gaze_frame());
+  EXPECT_EQ(sampler.reference_frame_in_force(), "map");
+  ASSERT_TRUE(sampler.last_body_position(&position));
+  EXPECT_NEAR(position.x, 1.0, 1e-6) << "the body is still the body";
+  EXPECT_TRUE(sampler.LookupSensorPose("camera_link", stamp, &position, &rotation));
+  EXPECT_EQ(sampler.gaze_frame_lookup_failures(), 0u);
+
+  Flush();
+  const auto positions = GazePositions(*transport_);
+  ASSERT_EQ(positions.size(), 1u) << "the held samples recorded nothing";
+  EXPECT_NEAR(positions[0].x, 1.25, 1e-3) << "the first gaze sample is the palm's, not the base's";
+  EXPECT_NEAR(positions[0].z, 0.5, 1e-3);
+  int dynamic_snapshots = 0;
+  for (std::size_t i = 0; i < transport_->urls.size(); ++i) {
+    if (transport_->urls[i].find("/dynamics/") == std::string::npos) continue;
+    const auto payload = nlohmann::json::parse(transport_->bodies[i]);
+    for (const auto& record : payload.value("data", nlohmann::json::array())) {
+      if (!record.contains("p")) continue;
+      ++dynamic_snapshots;
+      EXPECT_GE(record.value("time", 0.0), 1002.6 - 1e-3)
+          << "a Dynamic Object snapshot from a sample the wait held";
+    }
+  }
+  EXPECT_GT(dynamic_snapshots, 0);
+  EXPECT_EQ(transport_->CountIn("robot.topology"), 1);
+}
+
+// The wait for `gaze_frame` and the preferred frame's grace are the start of one timeline, both
+// counted from the session's first body pose. A robot with no localiser and an arm that never
+// publishes has its first sample when that one grace has run out, on the fallback with the gaze
+// falling back to the body: not a second grace later, as it would be if the gaze frame's wait
+// only started once the reference frame was decided.
+TEST_F(PoseSamplerTest, TheGazeFrameWaitStartsAtTheFirstBodyPoseNotAfterThePreferredFramesGrace) {
+  buffer_->setTransform(MakeTf("odom", "base_link", 1.0, 0.0, 0.0, 100.0), "test");
+  PoseSamplerConfig cfg;  // the shipped grace
+  cfg.gaze_frame = "plam";
+  PoseSampler sampler(buffer_, cfg);
+
+  EXPECT_FALSE(sampler.Sample(1000.0, *runner_, nullptr));
+  EXPECT_TRUE(sampler.holding_for_preferred_frame());
+  EXPECT_FALSE(sampler.holding_for_gaze_frame());
+  EXPECT_EQ(sampler.reference_frame_in_force(), "") << "the reference frame is undecided";
+
+  const double later = 100.0 + cfg.reference_frame_grace_s;
+  buffer_->setTransform(MakeTf("odom", "base_link", 1.0, 0.0, 0.0, later), "test");
+  std::string status;
+  ASSERT_TRUE(sampler.Sample(1000.0 + cfg.reference_frame_grace_s, *runner_, &status)) << status;
+  EXPECT_EQ(status, "odom");
+  EXPECT_FALSE(sampler.holding_for_gaze_frame());
+  EXPECT_EQ(sampler.gaze_frame_lookup_failures(), 1u);
+}
+
+// A frame that never resolves -- a typo, or a robot whose arm never publishes -- still gets a
+// session: once the grace has run out the gaze channel falls back to the body, counted, and it
+// never holds again in that session. A new session waits again.
+TEST_F(PoseSamplerTest, AGazeFrameThatNeverResolvesFallsBackOnceTheGraceRunsOut) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  PoseSamplerConfig cfg;
+  cfg.gaze_frame = "plam";
+  PoseSampler sampler(buffer_, cfg);
+
+  EXPECT_FALSE(sampler.Sample(1000.0, *runner_, nullptr));
+  EXPECT_TRUE(sampler.holding_for_gaze_frame());
+  ASSERT_TRUE(sampler.Sample(1000.0 + cfg.reference_frame_grace_s, *runner_, nullptr));
+  EXPECT_FALSE(sampler.holding_for_gaze_frame());
+  EXPECT_EQ(sampler.gaze_frame_lookup_failures(), 1u);
+  EXPECT_TRUE(sampler.ConsumeGazeFrameFailureNotice()) << "the operator warning fires as before";
+  EXPECT_EQ(sampler.reference_frame_in_force(), "map");
+  ASSERT_TRUE(sampler.Sample(1000.0 + cfg.reference_frame_grace_s + 0.1, *runner_, nullptr));
+  EXPECT_EQ(sampler.gaze_frame_lookup_failures(), 2u);
+
+  Flush();
+  const auto positions = GazePositions(*transport_);
+  ASSERT_EQ(positions.size(), 2u);
+  for (const auto& p : positions) EXPECT_NEAR(p.x, 1.0, 1e-3) << "the body, as the fallback";
+
+  sampler.Reset();
+  EXPECT_FALSE(sampler.Sample(2000.0, *runner_, nullptr));
+  EXPECT_TRUE(sampler.holding_for_gaze_frame()) << "a new session waits for the frame again";
+}
+
+// Once the frame has resolved, a lookup that fails later falls back at once, counted, as 2.0.0
+// does: the wait is for the start of a session, not a hold for a frame that comes and goes.
+TEST_F(PoseSamplerTest, AGazeFrameThatResolvedOnceFallsBackWithoutHoldingWhenItGoes) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("base_link", "palm", 0.25, 0.0, 0.5, 100.0), "test");
+  PoseSamplerConfig cfg;
+  cfg.gaze_frame = "palm";
+  PoseSampler sampler(buffer_, cfg);
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr)) << "a frame there at once costs nothing";
+
+  buffer_->clear();
+  SetChain(101.0, Qxyzw(0, 0, 0, 1));
+  ASSERT_TRUE(sampler.Sample(1001.0, *runner_, nullptr));
+  EXPECT_FALSE(sampler.holding_for_gaze_frame());
+  EXPECT_EQ(sampler.gaze_frame_lookup_failures(), 1u);
+}
+
+// A run with no preferred frame has its frame from the start, and keeps it through the wait for
+// `gaze_frame`: only the gaze path waits.
+TEST_F(PoseSamplerTest, AFallbackOnlyRunKeepsItsFrameWhileTheGazeFrameIsAwaited) {
+  buffer_->setTransform(MakeTf("odom", "base_link", 1.0, 0.0, 0.0, 100.0), "test");
+  buffer_->setTransform(MakeTf("base_link", "camera_link", 0.25, 0.0, 0.0, 0.0), "test",
+                        /*is_static=*/true);
+  PoseSamplerConfig cfg;
+  cfg.preferred_reference_frame = "";
+  cfg.gaze_frame = "palm";
+  PoseSampler sampler(buffer_, cfg);
+  EXPECT_EQ(sampler.reference_frame_in_force(), "odom") << "before any body, as before";
+
+  EXPECT_FALSE(sampler.Sample(1000.0, *runner_, nullptr));
+  EXPECT_TRUE(sampler.holding_for_gaze_frame());
+  EXPECT_EQ(sampler.reference_frame_in_force(), "odom");
+  c3d::Vec3 position{};
+  EXPECT_TRUE(sampler.LookupEventPoint("camera_link", c3d::Vec3{}, kEventNow, &position));
+  EXPECT_FALSE(sampler.last_body_position(&position));
+
+  ASSERT_TRUE(sampler.Sample(1000.0 + cfg.reference_frame_grace_s, *runner_, nullptr));
+  EXPECT_EQ(sampler.reference_frame_in_force(), "odom");
+  EXPECT_TRUE(sampler.LookupEventPoint("camera_link", c3d::Vec3{}, kEventNow, &position));
+}
+
+// The manifests a rig sampler sends, and nothing else.
+class ManifestTap : public PoseRigSink {
+ public:
+  std::vector<std::vector<std::string>> manifests;
+  std::vector<std::int64_t> first_sample_us;
+  bool SendManifest(const c3d::pose::Manifest& manifest, std::string*) override {
+    std::vector<std::string> names;
+    for (const auto& joint : manifest.joints) names.push_back(joint.mesh_name);
+    manifests.push_back(std::move(names));
+    first_sample_us.push_back(-1);
+    return true;
+  }
+  bool RecordSample(const std::string&, std::int64_t t_us, const std::vector<RosJointPose>&,
+                    std::optional<bool>, std::string*) override {
+    if (!first_sample_us.empty() && first_sample_us.back() < 0) first_sample_us.back() = t_us;
+    return true;
+  }
+  void RecordEvent(double, const std::string&, const c3d::Vec3&, bool, c3d::Properties) override {}
+};
+
+// The pose stream's rig waits with the gaze path, as the node runs the two (OnPoseTimer passes
+// rig_reference_frame): a palm at the end of an arm is in tf once the arm is, so the rig's own
+// start-of-session wait starts only once the palm has resolved. An arm link that joins 1.5 s
+// after the body, past the rig's 1 s settle, and before the palm resolves, is in the FIRST
+// manifest, and there is one. Posed in the reference frame alone, the rig would have sent a stub
+// of the body at 1 s and the arm in a re-send.
+TEST_F(PoseSamplerTest, TheRigWaitsForTheGazeFrameSoAnArmThatJoinsLateIsInTheFirstManifest) {
+  PoseSamplerConfig cfg;  // the shipped grace
+  cfg.gaze_frame = "palm";
+  PoseSampler sampler(buffer_, cfg);
+  TfRigSamplerConfig rig;  // the shipped 1 s settle and 5 s limit
+  rig.manifest.manifest_id = "rig";
+  rig.manifest.robot_name = "robot";
+  TfRigSampler rig_sampler(std::make_shared<Tf2RigTransforms>(buffer_), rig);
+  ManifestTap tap;
+
+  EXPECT_TRUE(sampler.gaze_frame_pending(1000.0)) << "before the first body pose";
+  EXPECT_EQ(sampler.rig_reference_frame(1000.0), "");
+  double palm_resolved = -1.0;
+  for (int i = 0; i <= 40; ++i) {
+    const double wire = 1000.0 + 0.1 * i;
+    SetChain(100.0 + 0.1 * i, Qxyzw(0, 0, 0, 1));
+    if (i == 15) {
+      buffer_->setTransform(MakeTf("base_link", "arm_link", 0.1, 0.0, 0.3, 0.0), "test",
+                            /*is_static=*/true);
+    }
+    if (i == 20) {
+      buffer_->setTransform(MakeTf("arm_link", "palm", 0.2, 0.0, 0.2, 0.0), "test",
+                            /*is_static=*/true);
+    }
+    sampler.Sample(wire, *runner_, nullptr);
+    if (i < 20) {
+      EXPECT_TRUE(sampler.holding_for_gaze_frame()) << "tick " << i;
+      EXPECT_EQ(sampler.reference_frame_in_force(), "map")
+          << "tick " << i << ": cameras, lidar and events do not wait";
+      EXPECT_EQ(sampler.rig_reference_frame(wire), "") << "tick " << i;
+      EXPECT_EQ(rig_sampler.Tick(wire, sampler.rig_reference_frame(wire), tap),
+                TfRigSampler::Outcome::kNoReference)
+          << "tick " << i;
+      continue;
+    }
+    if (palm_resolved < 0.0) palm_resolved = wire;
+    EXPECT_FALSE(sampler.gaze_frame_pending(wire)) << "tick " << i;
+    EXPECT_EQ(sampler.rig_reference_frame(wire), "map") << "tick " << i;
+    rig_sampler.Tick(wire, sampler.rig_reference_frame(wire), tap);
+  }
+  ASSERT_EQ(tap.manifests.size(), 1u) << "a stub first, then the arm in a re-send";
+  EXPECT_EQ(tap.manifests[0].size(), 3u);
+  for (const std::string name : {"base_link", "arm_link", "palm"}) {
+    EXPECT_NE(std::find(tap.manifests[0].begin(), tap.manifests[0].end(), name),
+              tap.manifests[0].end())
+        << name << " is not in the first manifest";
+  }
+  // The settle clock started at the palm, not at the reference frame.
+  ASSERT_GE(tap.first_sample_us[0], 0);
+  EXPECT_GE(static_cast<double>(tap.first_sample_us[0]) * 1e-6,
+            palm_resolved + rig.start_settle_s - 1e-3);
+}
+
+// The wait the rig shares ends at its bound, `reference_frame_grace_s` after the first body pose,
+// read against the wire time it is asked at: a gaze frame that never resolves holds the rig no
+// longer than it holds the gaze path, whether or not a sample has run since. Reset() starts it
+// again for the next session.
+TEST_F(PoseSamplerTest, AGazeFrameThatNeverResolvesReleasesTheRigWhenTheGraceRunsOut) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  PoseSamplerConfig cfg;
+  cfg.gaze_frame = "plam";
+  PoseSampler sampler(buffer_, cfg);
+
+  EXPECT_FALSE(sampler.Sample(1000.0, *runner_, nullptr));
+  EXPECT_TRUE(sampler.holding_for_gaze_frame());
+  const double bound = 1000.0 + cfg.reference_frame_grace_s;
+  EXPECT_TRUE(sampler.gaze_frame_pending(bound - 0.01));
+  EXPECT_EQ(sampler.rig_reference_frame(bound - 0.01), "");
+  EXPECT_FALSE(sampler.gaze_frame_pending(bound)) << "no Sample() has run since the first";
+  EXPECT_EQ(sampler.rig_reference_frame(bound), "map");
+  ASSERT_TRUE(sampler.Sample(bound, *runner_, nullptr)) << "the gaze path falls back as before";
+  EXPECT_FALSE(sampler.gaze_frame_pending(bound));
+  EXPECT_FALSE(sampler.gaze_frame_pending(bound + 100.0)) << "never again in the session";
+  EXPECT_EQ(sampler.rig_reference_frame(bound + 100.0), "map");
+
+  sampler.Reset();
+  EXPECT_TRUE(sampler.gaze_frame_pending(2000.0)) << "a new session waits again";
+  EXPECT_EQ(sampler.rig_reference_frame(2000.0), "");
+  SetChain(101.0, Qxyzw(0, 0, 0, 1));
+  EXPECT_FALSE(sampler.Sample(2000.0, *runner_, nullptr));
+  EXPECT_TRUE(sampler.gaze_frame_pending(2000.0 + cfg.reference_frame_grace_s - 0.01))
+      << "counted from the new session's first body pose";
+  EXPECT_FALSE(sampler.gaze_frame_pending(2000.0 + cfg.reference_frame_grace_s));
+
+  PoseSamplerConfig no_wait;
+  no_wait.gaze_frame = "plam";
+  no_wait.reference_frame_grace_s = 0.0;
+  PoseSampler immediate(buffer_, no_wait);
+  ASSERT_TRUE(immediate.Sample(2001.0, *runner_, nullptr));
+  EXPECT_FALSE(immediate.gaze_frame_pending(2001.0)) << "a grace of 0 waits for nothing";
+  EXPECT_EQ(immediate.rig_reference_frame(2001.0), "map");
+}
+
+// Without `gaze_frame` there is nothing to wait for: the rig is posed in the frame the cameras
+// are, before, during and after the preferred frame's grace, and in a fallback-only run from the
+// start.
+TEST_F(PoseSamplerTest, WithNoGazeFrameTheRigIsPosedInTheReferenceFrameInForce) {
+  buffer_->setTransform(MakeTf("odom", "base_link", 1.0, 0.0, 0.0, 100.0), "test");
+  PoseSamplerConfig cfg;
+  PoseSampler sampler(buffer_, cfg);
+  const auto same = [&](double wire) {
+    EXPECT_FALSE(sampler.gaze_frame_pending(wire)) << wire;
+    EXPECT_EQ(sampler.rig_reference_frame(wire), sampler.reference_frame_in_force()) << wire;
+  };
+  same(1000.0);
+  EXPECT_FALSE(sampler.Sample(1000.0, *runner_, nullptr));
+  EXPECT_TRUE(sampler.holding_for_preferred_frame());
+  same(1000.0);
+  EXPECT_EQ(sampler.rig_reference_frame(1000.0), "") << "the reference frame is undecided";
+  buffer_->setTransform(MakeTf("odom", "base_link", 1.0, 0.0, 0.0, 105.0), "test");
+  ASSERT_TRUE(sampler.Sample(1000.0 + cfg.reference_frame_grace_s, *runner_, nullptr));
+  same(1000.0 + cfg.reference_frame_grace_s);
+  EXPECT_EQ(sampler.rig_reference_frame(1005.0), "odom");
+
+  PoseSamplerConfig fallback_only;
+  fallback_only.preferred_reference_frame = "";
+  PoseSampler from_start(buffer_, fallback_only);
+  EXPECT_EQ(from_start.rig_reference_frame(1000.0), "odom") << "before any body, as before";
+
+  // With a gaze frame, a fallback-only run holds the rig until the gaze path has started and its
+  // wait is over, though its reference frame is in force from the start.
+  fallback_only.gaze_frame = "palm";
+  PoseSampler waiting(buffer_, fallback_only);
+  EXPECT_EQ(waiting.reference_frame_in_force(), "odom");
+  EXPECT_EQ(waiting.rig_reference_frame(1000.0), "");
+}
+
+// A frame an event was placed at during the wait is watched from then on, like any other: the
+// event-frame watch needs only the reference frame, which the wait does not hold.
+TEST_F(PoseSamplerTest, AnEventFramePlacedDuringTheGazeFrameWaitIsWatched) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  buffer_->setTransform(MakeTf("base_link", "tool", 0.25, 0.0, 0.0, 100.0), "test");
+  PoseSamplerConfig cfg;
+  cfg.gaze_frame = "palm";
+  PoseSampler sampler(buffer_, cfg);
+  EXPECT_FALSE(sampler.Sample(1000.0, *runner_, nullptr));
+  ASSERT_TRUE(sampler.holding_for_gaze_frame());
+  c3d::Vec3 position{};
+  ASSERT_TRUE(sampler.LookupEventPoint("tool", c3d::Vec3{}, kEventNow, &position));
+  EXPECT_EQ(sampler.watched_event_frames(), 1u);
+  // The tool's broadcaster stops while the gaze channel still waits; the ticks see it stop.
+  for (int i = 1; i <= 7; ++i) {
+    sampler.ObserveEventFrames(rclcpp::Time(100 + i, 500000000, RCL_SYSTEM_TIME));
+  }
+  double stale_for_s = 0.0;
+  EXPECT_FALSE(sampler.LookupEventPoint("tool", c3d::Vec3{},
+                                        rclcpp::Time(107, 600000000, RCL_SYSTEM_TIME), &position,
+                                        &stale_for_s));
+  EXPECT_GT(stale_for_s, cfg.event_frame_stale_after_s);
 }
 
 // ---------------------------------------------------------------------------

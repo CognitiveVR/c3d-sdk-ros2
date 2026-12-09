@@ -371,6 +371,40 @@ TEST(GazeFrame, ConfiguredButUnresolvableIsFatal_UnsetIsFine) {
   EXPECT_EQ(CheckGazeFrame("cam", true).severity, Severity::kOk);
 }
 
+TEST(PoseStream, OffIsOneOkLineAndOnNamesTheRigAndThatThePlatformMustTakeIt) {
+  PoseStreamFacts facts;
+  const Check off = CheckPoseStream(facts);
+  EXPECT_EQ(off.name, "pose stream");
+  EXPECT_EQ(off.severity, Severity::kOk);
+  EXPECT_TRUE(Mentions(off, "pose.enabled is false"));
+
+  facts.enabled = true;
+  facts.rate_hz = 10.0;
+  facts.robot_frame = "base_link";
+  facts.manifest_id = "ros2-64a722d4f3a20f48";
+  facts.robot_frame_known = true;
+  facts.frames = {"base_link", "camera_link", "camera_optical_frame", "laser"};
+  facts.excluded = 1;
+  const Check on = CheckPoseStream(facts);
+  EXPECT_EQ(on.severity, Severity::kOk);
+  EXPECT_TRUE(Mentions(on, "4 frame(s) under base_link"));
+  EXPECT_TRUE(Mentions(on, "camera_optical_frame"));
+  EXPECT_TRUE(Mentions(on, "ros2-64a722d4f3a20f48"));
+  EXPECT_TRUE(Mentions(on, "1 excluded"));
+  EXPECT_TRUE(Mentions(on, "body ego")) << "the model is the scene version's, never named here";
+  // The platform dependency, said whenever the stream is on: what happens without the route.
+  EXPECT_TRUE(Mentions(on, "without the pose route"));
+  EXPECT_TRUE(Mentions(on, "not dropped"));
+  EXPECT_TRUE(Mentions(on, "Provisional"));
+
+  facts.robot_frame_known = false;
+  facts.frames.clear();
+  const Check waiting = CheckPoseStream(facts);
+  EXPECT_EQ(waiting.severity, Severity::kAdvisory);
+  EXPECT_TRUE(Mentions(waiting, "base_link"));
+  EXPECT_TRUE(Mentions(waiting, "without the pose route"));
+}
+
 TEST(Gateway, UnreachableCarriesTheTransportsOwnMessage) {
   const Check check = CheckGateway("https", "data.cognitive3d.com", 0, false,
                                    "Could not resolve host");
@@ -654,9 +688,12 @@ TEST(DoctorChecks, TheCameraSizeIsAnEstimateFromResolutionAndCrf) {
   camera.crf = 24;
   const Check check = CheckMediaSensor(camera);
   EXPECT_EQ(check.severity, Severity::kOk);
-  EXPECT_NE(check.detail.find("about 300.0 KB/s estimated"), std::string::npos) << check.detail;
+  EXPECT_NE(check.detail.find("about 307.2 KB/s estimated"), std::string::npos) << check.detail;
   EXPECT_NE(check.detail.find("crf 24"), std::string::npos) << check.detail;
-  EXPECT_NE(check.detail.find("chunks of 3 s, about 900.0 KB each"), std::string::npos)
+  EXPECT_NE(check.detail.find("chunks of 3 s, about 921.6 KB each"), std::string::npos)
+      << check.detail;
+  // The target is binary, 6 * 2^20 bytes, and labelled so: in doctor an MB is 10^6 bytes.
+  EXPECT_NE(check.detail.find("(sized to stay under 6.0 MiB)"), std::string::npos)
       << check.detail;
 }
 
@@ -682,11 +719,11 @@ TEST(DoctorChecks, AStillsCameraIsSizedFromOneMeasuredStill) {
   camera.encoded_bytes = 20480;
   Check check = CheckMediaSensor(camera);
   EXPECT_EQ(check.severity, Severity::kOk);
-  EXPECT_NE(check.detail.find("one still is 640x360 and 20.0 KB as JPEG"), std::string::npos)
+  EXPECT_NE(check.detail.find("one still is 640x360 and 20.5 KB as JPEG"), std::string::npos)
       << check.detail;
   EXPECT_NE(check.detail.find("the published JPEG, sent as it came"), std::string::npos)
       << check.detail;
-  EXPECT_NE(check.detail.find("about 200.0 KB/s at 10 stills a second"), std::string::npos)
+  EXPECT_NE(check.detail.find("about 204.8 KB/s at 10 stills a second"), std::string::npos)
       << check.detail;
   EXPECT_EQ(check.detail.find("chunks"), std::string::npos) << check.detail;
   EXPECT_EQ(check.detail.find("crf"), std::string::npos) << check.detail;

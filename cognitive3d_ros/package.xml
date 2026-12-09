@@ -45,6 +45,8 @@
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
   <depend>cognitive3d_ros_msgs</depend>
+  <!-- The robot description parser. Already on every ROS 2 install: Fast DDS and urdfdom link it. -->
+  <depend>tinyxml2_vendor</depend>
 
   <!--
     Camera frames are decoded and resized here; the H.264 encoder is ffmpeg, run as a separate
@@ -54,6 +56,16 @@
   -->
   <depend>cv_bridge</depend>
   <test_depend>ffmpeg</test_depend>
+  <!--
+    Test-only. A camera in mode h264 reads foxglove_msgs/CompressedVideo and
+    ffmpeg_image_transport_msgs/FFMPEGPacket from their CDR bytes through a generic subscription,
+    so the SDK neither builds nor links against either; the robot needs a message package installed
+    at runtime only when its camera's topic has that type, and the node says so, naming the
+    package, when it discovers the topic. The tests round-trip real CompressedVideo messages, and
+    the capture tier publishes both (the unit tests read FFMPEGPacket from bytes written by hand).
+  -->
+  <test_depend>foxglove_msgs</test_depend>
+  <test_depend>ffmpeg_image_transport_msgs</test_depend>
 
   <!--
     Build-only. No installed header includes any of these, so a package building

@@ -257,8 +257,9 @@ before launch.
 ## Events
 
 An event is a named, timestamped point in the session, with properties. Each is placed where the
-robot body was at the latest pose sample. Before the first pose, an event is placed at the origin
-with the property `c3d.position_unknown: true`.
+robot body was at the latest pose sample, unless its publisher named a frame to place it at
+([Placing an event at a frame](#placing-an-event-at-a-frame)). Before the first pose, an event is
+placed at the origin with the property `c3d.position_unknown: true`.
 
 ### Publishing your own events
 
@@ -276,12 +277,15 @@ ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
 | `properties_json` | Optional. A flat JSON object of scalars, each value keeping its JSON type. Anything else records the event without properties, with a warning. A key in `c3d.` is dropped, because those event properties are the SDK's: the node warns once per key per session and counts each drop in `c3d.event_properties_dropped`. Spell units out in property names: `speed_meters_per_second`. |
 | `dynamic_object_id` | Optional. Attaches the event to the robot's Dynamic Object, `robot_object_id`, when `robot_dynamic_object` is true. Empty attaches it to the session. |
 | `stamp` | Optional. When it happened, on the publisher's ROS clock. Zero means when the node receives it. |
+| `frame_id` | Optional. A tf frame to place the event at instead of the robot, such as a gripper's palm frame. Empty places it where the robot is. See [Placing an event at a frame](#placing-an-event-at-a-frame). |
+| `point` | Optional. A `geometry_msgs/Point` in `frame_id`, in meters. Zero, the default, is the frame's origin. Ignored without a `frame_id`. |
 
 - A non-zero `stamp` is placed like a header stamp ([Time](sessions.md#time)): one more than 1
   second ahead of the node's ROS clock, or more than an hour behind it, is placed at the current
   time. A stamp from before the session began is placed at the session's start, with a warning once
   per session.
-- The position is always where the robot is when the node receives the event, whatever the stamp.
+- The position is taken when the node receives the event, whatever the stamp: where the robot is
+  then, or where `frame_id` is.
 - The subscription is reliable, with a queue of 100. A best-effort publisher does not connect, and
   none of its events arrive. `ros2 topic pub` publishes reliably by default, and with `--once` it
   waits for a subscriber before it publishes.
@@ -289,16 +293,91 @@ ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
   report line shows `DROPPED=` with the count, and the node warns. One published while the node is
   inactive is lost uncounted; see [Deactivate is the kill switch](sessions.md#deactivate-is-the-kill-switch).
 
+#### Placing an event at a frame
+
+Where the robot is, is not always where an event happened: a grasp happens at the gripper, and a
+detection at the thing detected. Set `frame_id` to place the event at a tf frame, and `point` to
+place it at a point in that frame:
+
+```bash
+# At the palm frame's origin.
+ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
+  "{name: 'task.grasp_closed', frame_id: 'gripper_palm'}"
+# 0.4 m ahead of the robot body, 0.1 m up.
+ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
+  "{name: 'task.object_detected', frame_id: 'base_link', point: {x: 0.4, y: 0.0, z: 0.1}}"
+```
+
+- The frame is looked up in the session's reference frame, the one the pose timeline is in (`map`,
+  or `odom` when the node fell back to it), at the latest transform tf has when the node receives
+  the event. The node does not wait for tf, and it does not look the frame up at `stamp`. The
+  position is then converted to the scene's axes by `pose_convention`, as every other position is.
+- `point` is in the frame's own axes: `{x: 0.4}` in `base_link` is 0.4 m ahead of the robot,
+  whichever way it faces.
+- The frame's transform must still be advancing: its stamp must have changed within
+  `event_frame_stale_after_s` (5 seconds by default) on the node's ROS clock. tf keeps answering
+  with the last transform of a frame whose broadcaster stopped, so without the bound the event
+  would be drawn where the frame was when it stopped. On each pose sample the node looks up
+  again the frames events have named, so a frame that stops between two events is caught at the
+  second. It watches only frames that resolved with a moving chain, at most 32, and past that the
+  frame named longest ago is forgotten and is judged fresh again the next time an event names it. The
+  first event at a frame is placed, as there is nothing yet to compare with. How far the stamps are
+  behind the node's clock does not matter, as it does not for the pose timeline: tf from a machine
+  whose clock is behind, or a bag replayed without `use_sim_time`, is placed while it advances. The
+  stamp is the newest instant the whole chain from the reference frame has, so the slowest moving
+  link on the way sets the pace. A chain of static transforms (`/tf_static`) never stops in this
+  sense; a transform published once on `/tf` instead does, 5 seconds after the first event at it.
+  See [Configuration](configuration.md#poses-and-the-gaze-channel).
+- An event at the reference frame itself is placed at `point` in it, with no lookup, so a link
+  above the reference frame (`earth -> map`, say) has no say in it.
+- A frame that does not resolve, a frame whose transform has stopped advancing, a frame named
+  before the pose timeline has settled on its reference frame, a `point` that is not a finite
+  number, and a `point` sent without a `frame_id` all place the event where the robot is instead.
+  The event is never dropped for it. Each such event is counted in `c3d.event_position_fallbacks`,
+  recorded once any event in the session has set `frame_id` or `point`, and the node warns, naming
+  the frame, at most every 10 seconds.
+- An event without `frame_id` or `point` is placed exactly as it was before the two fields
+  existed.
+
+#### Placing diagnostics at a frame
+
+A diagnostics event is placed where the robot is, like every built-in event. A fault in a gripper
+driver happened at the gripper, though, and `diagnostics_frames` places the events of chosen
+statuses at a tf frame instead:
+
+```yaml
+diagnostics_frames:
+  - "hardware_id:gripper_driver=gripper_mount"   # a status whose hardware_id is gripper_driver
+  - "name:gripper/=gripper_mount"                # a status whose name starts with gripper/
+```
+
+- `hardware_id:<id>` matches a status whose `hardware_id` is exactly `<id>`, and `name:<prefix>`
+  one whose `name` starts with `<prefix>`. The frame is everything after the last `=`.
+- When several entries match one status, a `hardware_id` entry wins over every `name` entry, and
+  among `name` entries the longest prefix wins. An id or a prefix given twice refuses configure, so
+  the order of the list never matters.
+- The event is placed at the frame's origin exactly as a published event with that `frame_id` is,
+  above: at tf's latest transform in the reference frame, only while the frame's transform is
+  still advancing, and where the robot is, counted in `c3d.event_position_fallbacks` with a
+  warning naming the frame, when it cannot be. The event itself, its properties and when it fires
+  are the same either way.
+- The frames named here are watched from the start of the session, not from the first event at
+  them. A diagnostics event often comes from the same failure that stopped the frame's broadcaster,
+  and a frame first looked at then would be judged fresh.
+- A status no entry matches is placed where the robot is, as is every status when the list is
+  empty, the default.
+
 ### Built-in events
 
 | event | from |
 | -- | -- |
 | `<action>.<state>`, `<action>.outcome_unknown` | action servers; see [Objectives](#objectives) |
-| `robot.diagnostic.degraded`, `robot.diagnostic.recovered` | a diagnostics status changing level. Carries `component`, `level`, `previous_level`, `message`, `hardware_id`, `topic`, and up to 8 of the status's values as `kv.<key>`. |
+| `robot.diagnostic.degraded`, `robot.diagnostic.recovered` | a diagnostics status changing level. Carries `component`, `level`, `previous_level`, `message`, `hardware_id`, `topic`, and up to 8 of the status's values as `kv.<key>`. Placed where the robot is, or at the frame `diagnostics_frames` gives the status; see [Placing diagnostics at a frame](#placing-diagnostics-at-a-frame). |
 | `robot.power.status_changed`, `robot.power.health_changed` | a battery's status or health changing. Carries `from`, `to` and `topic`, and `percent` for a status change. |
 | `robot.topology` | once per session: the tf frame count, the reference and robot frames, and up to 40 frame names |
 | `robot.reference_frame_unavailable`, `robot.reference_frame_changed` | the pose timeline's frame; see [Reference frames](coordinates.md#reference-frames) |
 | `robot.localisation_jump` | a localization step; see [Localization jumps](coordinates.md#localization-jumps) |
+| `robot.frame_lost` | with `pose.enabled` only: a tf frame left the pose stream's rig. Carries `frame`, `parent` and `last_seen_epoch_seconds`; see [Pose stream](pose.md#when-a-frame-comes-goes-or-fails) |
 | `nav.recovery.started`, `nav.recovery.finished`, `nav.recovery.failed`, `nav.recovery.halted`, `nav.bt.node_failed` | Nav2's behavior tree; see [Nav2](#nav2) |
 | `c3d.remote_variables.unavailable` | a failed remote-variables fetch; see [Remote variables](remote-variables.md) |
 
@@ -478,7 +557,9 @@ counts in none of the restart series.
 | `c3d.localisation_jumps` | localization jumps | this session |
 | `c3d.events_suppressed` | events discarded by the rate cap | this session |
 | `c3d.event_properties_dropped` | event properties dropped because their key was in `c3d.` | this session |
+| `c3d.event_position_fallbacks` | published events placed where the robot is because their `frame_id` did not resolve or its transform had stopped advancing for longer than `event_frame_stale_after_s`, their `point` was not a finite number, or they gave a `point` without a `frame_id`, and diagnostics events placed where the robot is because the frame `diagnostics_frames` gives them could not be placed for the same reasons; only once an event in the session sets `frame_id` or `point`, or is placed by `diagnostics_frames` | this session |
 | `c3d.gaze_frame_failures` | samples whose `gaze_frame` did not resolve; only with `gaze_frame` set | this session |
+| `c3d.pose.samples`, `c3d.pose.held_frames` | with `pose.enabled` only: [pose stream](pose.md) samples, and joint values held for a frame tf could not look up | this session |
 | `c3d.camera.<name>.*`, `c3d.lidar.<name>.*` | per camera and lidar: frames or scans, bytes, pose failures, refusals and drops; see [Camera and lidar](camera-and-lidar.md) | this session, except the three series below |
 | `c3d.camera.<name>.dropped_at_stop`, `c3d.camera.<name>.dropped_no_session` | per camera: frames the encoder had accepted and could not finish when it was stopped, and encoded frames that arrived with no session open | since configure |
 | `c3d.camera.<name>.rejected_too_large` | per camera: chunks the platform refused as larger than 10 MiB, and deleted | since configure |
