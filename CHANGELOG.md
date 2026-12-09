@@ -8,6 +8,12 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-09
+
+A major release: `cognitive3d_ros_msgs/msg/Event` has a new definition and type hash, so every
+package that publishes `Event` is rebuilt against 3.0.0 (the BREAKING entry under Changed).
+No 2.0.0 parameter was removed.
+
 ### Added
 
 - A multiplayer lobby id: the `lobby_id` parameter is recorded as the session property
@@ -324,6 +330,7 @@ Cognitive3D dashboard. Start with the [Quickstart](docs/quickstart.md).
 - The verifiers are diagnostics on an unversioned API, and the installed C++ headers are not a
   supported API: either can change in any release.
 
+[3.0.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v3.0.0
 [2.0.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v2.0.0
 [1.1.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v1.1.0
 [1.0.0]: https://github.com/CognitiveVR/c3d-sdk-ros2/releases/tag/v1.0.0
