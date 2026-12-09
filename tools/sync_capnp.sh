@@ -16,7 +16,7 @@ set -euo pipefail
 # test_capnp_vendored.py names the same files. Alphabetical, so CHECKSUMS is
 # byte-stable across machines and shells.
 SCHEMAS=(camera_payload.capnp camera_still_payload.capnp common_payload.capnp java.capnp
-         lidar_payload.capnp)
+         lidar_payload.capnp pose_payload.capnp)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR_DIR="$REPO_ROOT/core/capnp"

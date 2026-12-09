@@ -1,0 +1,29 @@
+# The event-frame pass of the synthetic tier: events published with a `frame_id` and a `point`,
+# placed at a static frame whose transform this tier typed, under a convention whose position map
+# is a reflection, so the stored point is checked through the conversion and not around it.
+#
+# `fallback_reference_frame` is empty for the reason scan_plane_params.yaml gives: the frame is
+# static under `map`, and a lookup quietly answered in `odom` would be checked against the wrong
+# frame. Remote variables are off, because the stub answers no fetch and a failed one records an
+# event of its own. No rate cap, so every event the pass publishes at once is recorded.
+# `diagnostics_frames` places a diagnostics status at the same static frame, and another at a frame
+# that does not resolve, so the pass checks that path on the wire too.
+/**:
+  ros__parameters:
+    scene_id: "a1b2c3d4-0000-4000-8000-000000000015"
+    scene_version: "3"
+    device_id: "sim-robot-01"
+    protocol: "http"
+    gateway: "127.0.0.1:8933"
+    spool_dir: "/tmp/c3d_event_frame_spool"
+    pose_convention: "unity"
+    sample_rate_hz: 10.0
+    reference_frame: "map"
+    fallback_reference_frame: ""
+    robot_frame: "base_link"
+    robot_display_name: "Event Frame Robot"
+    remote_variables: false
+    event_rate_limit_hz: 0.0
+    diagnostics_frames: ["hardware_id:gripper_driver=event_fixture", "name:arm/=no_such_frame"]
+    discovery_period_s: 2.0
+    report_period_s: 6.0

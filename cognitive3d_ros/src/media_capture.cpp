@@ -17,6 +17,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -190,36 +191,106 @@ void ReplayStore::Clear() {
   bytes_ = 0;
 }
 
+double HeldRecords::WaitSeconds(const MediaEnvironment& environment) const {
+  return wait_s_ >= 0.0 ? wait_s_ : environment.pose_wait_s;
+}
+
+void HeldRecords::GiveUp(Held& held, const MediaEnvironment& environment, SessionRunner& runner,
+                         std::uint64_t* pose_failures, Counts* counts) {
+  if (!held.record) {
+    // OfferUnposable's: no frame to pose, and counted by its caller.
+    if (held.dropped) held.dropped(Drop::kNoPose, 0.0, environment);
+    return;
+  }
+  c3d::Vec3 position;
+  c3d::Quat rotation;
+  double transform_stamp_s = 0.0;
+  Drop why = Drop::kNoPose;
+  double age_s = 0.0;
+  if (max_pose_age_s_ >= 0.0 && environment.lookup_latest_pose &&
+      environment.lookup_latest_pose(held.frame, &position, &rotation, &transform_stamp_s)) {
+    // Stamped 0 is a chain of static transforms, which never ages.
+    age_s = transform_stamp_s == 0.0 ? 0.0 : std::max(0.0, held.arrival - transform_stamp_s);
+    if (age_s <= max_pose_age_s_) {
+      last_pose_age_s_ = age_s;
+      period_age_max_s_ = period_newest_ == 0 ? age_s : std::max(period_age_max_s_, age_s);
+      period_age_sum_s_ += age_s;
+      ++period_newest_;
+      if (counts != nullptr) ++counts->newest_pose;
+      held.record(position, rotation, environment, runner);
+      return;
+    }
+    why = Drop::kStalePose;
+  }
+  if (pose_failures != nullptr) ++*pose_failures;
+  if (held.dropped) held.dropped(why, why == Drop::kStalePose ? age_s : 0.0, environment);
+}
+
+void HeldRecords::TakePoseAges(double* max_s, double* mean_s, std::uint64_t* count) {
+  *count = period_newest_;
+  *max_s = period_newest_ == 0 ? 0.0 : period_age_max_s_;
+  *mean_s = period_newest_ == 0 ? 0.0 : period_age_sum_s_ / static_cast<double>(period_newest_);
+  period_age_max_s_ = 0.0;
+  period_age_sum_s_ = 0.0;
+  period_newest_ = 0;
+}
+
 bool HeldRecords::Offer(const std::string& frame, const rclcpp::Time& stamp, Record record,
                         const MediaEnvironment& environment, SessionRunner& runner,
-                        std::uint64_t* pose_failures) {
-  Service(environment, runner, pose_failures);
+                        std::uint64_t* pose_failures, Counts* counts, Dropped dropped) {
+  Service(environment, runner, pose_failures, counts);
+  const double arrival = PoseClockSeconds(environment);
+  Held held{frame, stamp, arrival, arrival + WaitSeconds(environment), std::move(record),
+            std::move(dropped)};
   if (!environment.lookup_pose) {
-    ++*pose_failures;
+    if (pose_failures != nullptr) ++*pose_failures;
+    if (held.dropped) held.dropped(Drop::kNoPose, 0.0, environment);
     return false;
   }
   if (held_.empty()) {
     c3d::Vec3 position;
     c3d::Quat rotation;
     if (environment.lookup_pose(frame, stamp, &position, &rotation)) {
-      return record(position, rotation, environment, runner);
+      return held.record(position, rotation, environment, runner);
     }
   }
-  if (environment.pose_wait_s <= 0.0) {
-    ++*pose_failures;
-    return false;
+  if (WaitSeconds(environment) <= 0.0) {
+    // In order: with records held ahead of it, this one is given up on after them.
+    if (held_.empty()) {
+      GiveUp(held, environment, runner, pose_failures, counts);
+      return false;
+    }
   }
-  if (held_.size() >= kMaxHeld) {
+  if (held_.size() >= max_held_) {
+    Held oldest = std::move(held_.front());
     held_.pop_front();
-    ++*pose_failures;
+    GiveUp(oldest, environment, runner, pose_failures, counts);
   }
-  held_.push_back(Held{frame, stamp, PoseClockSeconds(environment) + environment.pose_wait_s,
-                       std::move(record)});
+  held_.push_back(std::move(held));
   return false;
 }
 
+void HeldRecords::OfferUnposable(Dropped dropped, const MediaEnvironment& environment,
+                                 SessionRunner& runner, std::uint64_t* pose_failures,
+                                 Counts* counts) {
+  Service(environment, runner, pose_failures, counts);
+  if (held_.empty()) {
+    if (dropped) dropped(Drop::kNoPose, 0.0, environment);
+    return;
+  }
+  // Due at once: it waits for nothing but the records ahead of it.
+  const double arrival = PoseClockSeconds(environment);
+  Held held{"", rclcpp::Time(), arrival, arrival, nullptr, std::move(dropped)};
+  if (held_.size() >= max_held_) {
+    Held oldest = std::move(held_.front());
+    held_.pop_front();
+    GiveUp(oldest, environment, runner, pose_failures, counts);
+  }
+  held_.push_back(std::move(held));
+}
+
 void HeldRecords::Service(const MediaEnvironment& environment, SessionRunner& runner,
-                          std::uint64_t* pose_failures) {
+                          std::uint64_t* pose_failures, Counts* counts) {
   if (held_.empty()) return;
   if (!runner.active() || !environment.lookup_pose) {
     held_.clear();
@@ -230,16 +301,39 @@ void HeldRecords::Service(const MediaEnvironment& environment, SessionRunner& ru
     Held& front = held_.front();
     c3d::Vec3 position;
     c3d::Quat rotation;
-    if (environment.lookup_pose(front.frame, front.stamp, &position, &rotation)) {
-      Record record = std::move(front.record);
+    if (front.record && environment.lookup_pose(front.frame, front.stamp, &position, &rotation)) {
+      Held posed = std::move(front);
       held_.pop_front();
-      record(position, rotation, environment, runner);
+      if (counts != nullptr) ++counts->waited;
+      posed.record(position, rotation, environment, runner);
       continue;
     }
     // In order: a record is never written ahead of one that arrived before it.
-    if (now < front.deadline) return;
+    if (front.record && now < front.deadline) return;
+    Held expired = std::move(front);
     held_.pop_front();
-    ++*pose_failures;
+    GiveUp(expired, environment, runner, pose_failures, counts);
+  }
+}
+
+void HeldRecords::Flush(const MediaEnvironment& environment, SessionRunner& runner,
+                        std::uint64_t* pose_failures, Counts* counts) {
+  if (held_.empty()) return;
+  if (!runner.active() || !environment.lookup_pose) {
+    held_.clear();
+    return;
+  }
+  while (!held_.empty()) {
+    Held front = std::move(held_.front());
+    held_.pop_front();
+    c3d::Vec3 position;
+    c3d::Quat rotation;
+    if (front.record && environment.lookup_pose(front.frame, front.stamp, &position, &rotation)) {
+      if (counts != nullptr) ++counts->waited;
+      front.record(position, rotation, environment, runner);
+      continue;
+    }
+    GiveUp(front, environment, runner, pose_failures, counts);
   }
 }
 
@@ -255,6 +349,19 @@ bool MediaMessageHeader(const std::string& type, const rclcpp::SerializedMessage
     sensor_msgs::msg::CompressedImage compressed;
     if (!Deserialize(message, &compressed)) return false;
     *header = compressed.header;
+    return true;
+  }
+  EncodedVideoType encoded;
+  if (EncodedVideoTypeFromName(type, &encoded) && encoded != EncodedVideoType::kCompressedImage) {
+    const rcl_serialized_message_t& raw = message.get_rcl_serialized_message();
+    EncodedVideoMessage video;
+    std::string error;
+    if (!ParseEncodedVideoCdr(encoded, raw.buffer, raw.buffer_length, &video, &error)) {
+      return false;
+    }
+    header->stamp.sec = video.stamp_sec;
+    header->stamp.nanosec = video.stamp_nanosec;
+    header->frame_id = video.frame_id;
     return true;
   }
   if (type == "sensor_msgs/msg/LaserScan") {
@@ -295,8 +402,21 @@ CameraCapture::CameraCapture(CameraConfig config, std::string ffmpeg_path,
     : config_(std::move(config)),
       ffmpeg_path_(std::move(ffmpeg_path)),
       factory_(std::move(factory)),
+      h264_gate_(c3d::H264InputOptions{
+          config_.keep == "keyframes" ? c3d::H264Keep::kKeyframes : c3d::H264Keep::kAll,
+          config_.gop_stride}),
       replay_(static_cast<std::uint64_t>(config_.replay_max_mb) * kMebibyte),
-      recorded_bitrate_kbps_(config_.max_bitrate_kbps) {}
+      recorded_bitrate_kbps_(config_.max_bitrate_kbps) {
+  if (config_.h264()) {
+    held_.set_wait_s(config_.tf_wait_s);
+    // 0 takes no newest pose; the rule is off below 0.
+    held_.set_max_pose_age_s(config_.max_pose_age_s > 0.0 ? config_.max_pose_age_s : -1.0);
+    // Twice the frames the wait spans at the camera's rate, so the count is never what drops one.
+    held_.set_max_held(std::max<std::size_t>(
+        HeldRecords::kMaxHeld,
+        static_cast<std::size_t>(std::ceil(config_.rate_hz * config_.tf_wait_s * 2.0)) + 2));
+  }
+}
 
 CameraCapture::~CameraCapture() {
   std::unique_ptr<c3d::IH264Encoder> encoder;
@@ -338,6 +458,19 @@ void CameraCapture::Reset() {
   }
   seq_ = 0;
   last_time_ms_ = 0;
+  h264_gate_.Reset();
+  startup_sampler_.reset();
+  startup_said_ = false;
+  pose_reference_seen_ = false;
+  chain_open_ = false;
+  chain_last_index_ = 0;
+  next_record_index_ = 0;
+  chain_bytes_ = 0;
+  chain_frames_ = 0;
+  h264_warned_.fill(false);
+  newest_pose_warned_ = false;
+  optical_warned_ = false;
+  lens_pending_ = camera_lens_.usable();
   gate_.Reset();
   held_.Clear();
   frame_id_warned_ = false;
@@ -383,6 +516,31 @@ c3d::CameraFov CameraFovFromCameraInfo(const sensor_msgs::msg::CameraInfo& info)
                                    height);
 }
 
+bool CameraLens::usable() const {
+  if (!(fx_pixels > 0.0 && fy_pixels > 0.0 && width_pixels > 0 && height_pixels > 0)) return false;
+  if (!std::isfinite(fx_pixels) || !std::isfinite(fy_pixels) || !std::isfinite(cx_pixels) ||
+      !std::isfinite(cy_pixels)) {
+    return false;
+  }
+  return std::all_of(distortion_coefficients.begin(), distortion_coefficients.end(),
+                     [](double value) { return std::isfinite(value); });
+}
+
+bool CameraLens::operator==(const CameraLens& other) const {
+  return fx_pixels == other.fx_pixels && fy_pixels == other.fy_pixels &&
+         cx_pixels == other.cx_pixels && cy_pixels == other.cy_pixels &&
+         width_pixels == other.width_pixels && height_pixels == other.height_pixels &&
+         distortion_model == other.distortion_model &&
+         distortion_coefficients == other.distortion_coefficients;
+}
+
+bool CameraCapture::TakeLensToRecord(CameraLens* lens) {
+  if (!lens_pending_) return false;
+  lens_pending_ = false;
+  *lens = camera_lens_;
+  return true;
+}
+
 c3d::CameraFov CameraCapture::CurrentFov() const {
   if (config_.fov_set()) {
     return c3d::CameraFov{static_cast<float>(config_.hfov_degrees),
@@ -411,6 +569,19 @@ bool CameraCapture::HandleCameraInfo(const rclcpp::SerializedMessage& message,
 
 void CameraCapture::HandleCameraInfo(const sensor_msgs::msg::CameraInfo& info,
                                      const MediaEnvironment& environment) {
+  CameraLens lens;
+  lens.fx_pixels = info.k[0];
+  lens.fy_pixels = info.k[4];
+  lens.cx_pixels = info.k[2];
+  lens.cy_pixels = info.k[5];
+  lens.width_pixels = info.width;
+  lens.height_pixels = info.height;
+  lens.distortion_model = info.distortion_model;
+  lens.distortion_coefficients.assign(info.d.begin(), info.d.end());
+  if (lens.usable() && !(lens == camera_lens_)) {
+    camera_lens_ = lens;
+    lens_pending_ = true;
+  }
   camera_info_fov_ = CameraFovFromCameraInfo(info);
   if (c3d::IsKnownCameraFov(camera_info_fov_) || camera_info_warned_ || !wants_camera_info() ||
       !environment.warn_once) {
@@ -518,9 +689,10 @@ bool CameraCapture::EmitStill(const std_msgs::msg::Header& header, std::string j
     return kept;
   };
   std::uint64_t pose_failures = 0;
+  HeldRecords::Counts counts;
   const bool recorded = held_.Offer(frame_id, header.stamp, std::move(record), environment,
-                                    runner, &pose_failures);
-  if (pose_failures > 0) AddToStats(&CameraStats::pose_failures, pose_failures);
+                                    runner, &pose_failures, &counts);
+  CountHeld(pose_failures, counts, environment);
   return recorded;
 }
 
@@ -555,16 +727,43 @@ bool CameraCapture::Emit(const std_msgs::msg::Header& header, PreparedFrame fram
     return fed;
   };
   std::uint64_t pose_failures = 0;
+  HeldRecords::Counts counts;
   const bool fed = held_.Offer(frame_id, header.stamp, std::move(record), environment, runner,
-                               &pose_failures);
-  if (pose_failures > 0) AddToStats(&CameraStats::pose_failures, pose_failures);
+                               &pose_failures, &counts);
+  CountHeld(pose_failures, counts, environment);
   return fed;
 }
 
 void CameraCapture::ServiceHeld(const MediaEnvironment& environment, SessionRunner& runner) {
   std::uint64_t pose_failures = 0;
-  held_.Service(environment, runner, &pose_failures);
+  HeldRecords::Counts counts;
+  held_.Service(environment, runner, &pose_failures, &counts);
+  CountHeld(pose_failures, counts, environment);
+}
+
+void CameraCapture::FlushHeld(const MediaEnvironment& environment, SessionRunner& runner) {
+  std::uint64_t pose_failures = 0;
+  HeldRecords::Counts counts;
+  held_.Flush(environment, runner, &pose_failures, &counts);
+  CountHeld(pose_failures, counts, environment);
+}
+
+void CameraCapture::CountHeld(std::uint64_t pose_failures, const HeldRecords::Counts& counts,
+                              const MediaEnvironment& environment) {
   if (pose_failures > 0) AddToStats(&CameraStats::pose_failures, pose_failures);
+  if (counts.waited > 0) AddToStats(&CameraStats::pose_waited, counts.waited);
+  if (counts.newest_pose == 0) return;
+  AddToStats(&CameraStats::pose_newest, counts.newest_pose);
+  if (newest_pose_warned_ || !environment.warn_once) return;
+  newest_pose_warned_ = true;
+  std::ostringstream text;
+  text << "camera '" << config_.name << "': tf had no pose for its frame at a frame's stamp "
+       << "within tf_wait_s " << config_.tf_wait_s << " s, so the frame was recorded with the "
+       << "newest pose tf had, " << held_.last_pose_age_s() << " s older than the frame's "
+       << "arrival (max_pose_age_s " << config_.max_pose_age_s << "), rather than dropped with "
+       << "the rest of its GOP. Counted in c3d.camera." << config_.name << ".h264_pose_newest; "
+       << "its pose lags while the camera moves";
+  environment.warn_once(text.str());
 }
 
 // The restart rules, in precedence order. Every one reads the same `now`, the steady clock read
@@ -1121,6 +1320,13 @@ bool CameraCapture::PrepareCompressed(const sensor_msgs::msg::CompressedImage& c
       cv::IMREAD_COLOR);
   if (decoded.empty()) {
     *why = "OpenCV cannot decode a CompressedImage with format '" + compressed.format + "'";
+    std::string format = compressed.format;
+    std::transform(format.begin(), format.end(), format.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (format.find("h264") != std::string::npos) {
+      *why += "; a camera that publishes H.264 in a CompressedImage is mode " +
+              std::string(kH264Mode) + ", which sends it as published";
+    }
     return false;
   }
   return PrepareDecoded(decoded, config_.max_width_px, out, why);
@@ -1279,6 +1485,7 @@ bool CameraCapture::Handle(const std::string& type, const rclcpp::SerializedMess
                            const MediaEnvironment& environment, SessionRunner& runner) {
   if (runner.session() == nullptr) return false;
   if (config_.stills()) return HandleStill(type, message, environment, runner);
+  if (config_.h264()) return HandleH264(type, message, environment, runner);
 
   std_msgs::msg::Header header;
   PreparedFrame frame;
@@ -1313,6 +1520,368 @@ bool CameraCapture::Handle(const std::string& type, const rclcpp::SerializedMess
     return false;
   }
   return Emit(header, std::move(frame), environment, runner);
+}
+
+namespace {
+
+// One message of a type an h264 camera takes, read from its CDR bytes. `video.data` points into
+// `message`, which must outlive it.
+bool ReadH264Message(const std::string& type, const rclcpp::SerializedMessage& message,
+                     EncodedVideoMessage* video, std::string* why) {
+  EncodedVideoType encoded;
+  if (!EncodedVideoTypeFromName(type, &encoded)) {
+    *why = "type " + type + " is not one an h264 camera takes";
+    return false;
+  }
+  const rcl_serialized_message_t& raw = message.get_rcl_serialized_message();
+  std::string error;
+  if (!ParseEncodedVideoCdr(encoded, raw.buffer, raw.buffer_length, video, &error)) {
+    *why = "a message could not be read as " + type + ": " + error;
+    return false;
+  }
+  return true;
+}
+
+// What the gate checks as the stream's format: a CompressedVideo's own `format`, which its schema
+// fixes as "h264"; for an FFMPEGPacket the codec its `encoding` names; for a CompressedImage its
+// free-text `format`, lowercased and trimmed.
+const std::string& H264Format(const EncodedVideoMessage& video) {
+  return video.type == EncodedVideoType::kFoxgloveCompressedVideo ? video.format : video.codec;
+}
+
+// What the message says about its unit beside the bytes: an FFMPEGPacket's keyframe flag and pts,
+// which the gate checks against the bytes. The other two types say nothing.
+c3d::H264PacketClaims H264Claims(const EncodedVideoMessage& video) {
+  c3d::H264PacketClaims claims;
+  if (video.has_packet_fields) {
+    claims.keyframe_known = true;
+    claims.keyframe = video.keyframe;
+    claims.pts_known = true;
+    claims.pts = video.pts;
+  }
+  return claims;
+}
+
+// The gate's problem with a unit, said in the terms of the type it came in where those say more.
+std::string H264Problem(const EncodedVideoMessage& video, const c3d::H264InputUnit& unit) {
+  if (video.type == EncodedVideoType::kFfmpegPacket) {
+    if (unit.fault == c3d::H264Fault::kFormat) {
+      return "an FFMPEGPacket's encoding '" + video.format + "' names " +
+             (video.codec.empty() ? std::string("no codec") : "the codec '" + video.codec + "'") +
+             ", not h264, and this camera takes H.264 only";
+    }
+    if (unit.fault == c3d::H264Fault::kWaitingForParameterSets) {
+      // The one way an FFMPEGPacket stream can never carry them: libav keeps them out of the
+      // packets when the encoder is opened with a global header, and the message has no field for
+      // the extradata they go to instead. ffmpeg_image_transport (1.x to 3.x) does not ask for one.
+      return unit.problem +
+             ". An FFMPEGPacket has no field for its encoder's extradata, so a publisher whose "
+             "encoder puts SPS and PPS there (libav's AV_CODEC_FLAG_GLOBAL_HEADER) never sends "
+             "them, and its stream cannot be taken; ffmpeg_image_transport sends them in-band on "
+             "every keyframe";
+    }
+  }
+  if (video.type == EncodedVideoType::kCompressedImage && unit.fault == c3d::H264Fault::kFormat) {
+    return "a CompressedImage's format is '" + video.format + "', not 'h264'. In mode " +
+           kH264Mode + " a CompressedImage must carry H.264, one access unit a message; a camera "
+           "that publishes JPEG or PNG is mode video or stills";
+  }
+  return unit.problem;
+}
+
+}  // namespace
+
+void CameraCapture::SyncH264Stats() {
+  std::lock_guard<std::mutex> lock(stats_mu_);
+  stats_.h264 = h264_gate_.stats();
+}
+
+void CameraCapture::WarnH264Fault(c3d::H264Fault fault, const std::string& problem,
+                                  const MediaEnvironment& environment) {
+  bool& said = h264_warned_[static_cast<std::size_t>(fault)];
+  if (said || !environment.warn_once || problem.empty()) return;
+  said = true;
+  const bool stops = fault == c3d::H264Fault::kBSlice;
+  environment.warn_once("camera '" + config_.name + "' (" + kH264Mode + ") on " + config_.topic +
+                        ": " + problem + ". " +
+                        (stops ? std::string("Nothing more is sent from it this session")
+                               : std::string("That frame and the rest of its GOP are dropped, "
+                                             "and sending resumes at the next good keyframe")) +
+                        "; counted in c3d.camera." + config_.name + ".h264_frames_lost." +
+                        c3d::H264FaultName(fault));
+}
+
+void CameraCapture::LoseH264Unit(std::uint64_t index, c3d::H264Fault fault,
+                                 const std::string& problem,
+                                 const MediaEnvironment& environment) {
+  // Units reach here and the record below in index order, so one below next_record_index_ was
+  // accounted for already.
+  if (index >= next_record_index_) {
+    if (index > next_record_index_) {
+      h264_gate_.BreakGop(next_record_index_, index - next_record_index_,
+                          c3d::H264Fault::kLostBeforeSession);
+    }
+    h264_gate_.BreakGop(index, 1, fault);
+    next_record_index_ = index + 1;
+  }
+  chain_open_ = false;
+  SyncH264Stats();
+  WarnH264Fault(fault, problem, environment);
+}
+
+bool CameraCapture::SampleH264(const std::string& type, const rclcpp::SerializedMessage& message,
+                               double receive_s, c3d::H264StreamSampler* sampler,
+                               std::string* why) const {
+  if (!CameraTakesType(config_, type)) {
+    *why = "type " + type + " is not " + CameraTypesTaken(config_);
+    return false;
+  }
+  EncodedVideoMessage video;
+  if (!ReadH264Message(type, message, &video, why)) return false;
+  std_msgs::msg::Header header;
+  header.stamp.sec = video.stamp_sec;
+  header.stamp.nanosec = video.stamp_nanosec;
+  sampler->Offer(H264Format(video),
+                 std::string(reinterpret_cast<const char*>(video.data), video.data_size),
+                 StampSeconds(header), receive_s, H264Claims(video));
+  return true;
+}
+
+void CameraCapture::SampleForStartupLine(const std::string& format, const std::string& annexb,
+                                         double stamp_s, const c3d::H264PacketClaims& claims,
+                                         const MediaEnvironment& environment) {
+  if (startup_said_) return;
+  const double arrival = ArrivalSeconds(environment);
+  if (!startup_sampler_) {
+    startup_sampler_ = std::make_unique<c3d::H264StreamSampler>();
+    startup_first_arrival_s_ = arrival;
+  }
+  startup_sampler_->Offer(format, annexb, stamp_s, arrival, claims);
+  // A GOP closes only at an IDR, so the report is built only when the count can have moved.
+  const bool enough = startup_sampler_->complete_gops() >= c3d::kH264MinCompleteGops;
+  if (!enough && arrival - startup_first_arrival_s_ < kH264StartupSampleCapSeconds) return;
+  const c3d::H264StreamReport report = startup_sampler_->Report();
+  startup_sampler_.reset();
+  startup_said_ = true;
+  const std::string prefix =
+      "camera '" + config_.name + "' (" + kH264Mode + ") on " + config_.topic;
+  if (environment.info) {
+    environment.info(prefix + ", as published at the start of this session: " +
+                     c3d::FormatH264StreamSummary(report) +
+                     ". Uploads are charged by these bytes; doctor reports the same in full");
+  }
+  if (environment.warn_once) {
+    for (const std::string& warning : report.warnings) {
+      environment.warn_once(prefix + ": " + warning);
+    }
+  }
+}
+
+bool CameraCapture::HandleH264(const std::string& type, const rclcpp::SerializedMessage& message,
+                               const MediaEnvironment& environment, SessionRunner& runner) {
+  // The node subscribes an h264 camera to the types it takes alone.
+  if (!CameraTakesType(config_, type)) return false;
+  EncodedVideoMessage video;
+  std::string why;
+  if (!ReadH264Message(type, message, &video, &why)) {
+    AddToStats(&CameraStats::refused);
+    if (!refusal_warned_ && environment.warn_once) {
+      refusal_warned_ = true;
+      environment.warn_once("camera '" + config_.name + "' on " + config_.topic +
+                            " records nothing from a message it cannot read: " + why);
+    }
+    return false;
+  }
+  std_msgs::msg::Header header;
+  header.stamp.sec = video.stamp_sec;
+  header.stamp.nanosec = video.stamp_nanosec;
+  header.frame_id = video.frame_id;
+  if (StampSeconds(header) <= 0.0 && !unstamped_warned_ && environment.warn_once) {
+    unstamped_warned_ = true;
+    environment.warn_once("camera '" + config_.name + "' on " + config_.topic +
+                          " publishes frames with a zero timestamp: they are placed at their "
+                          "arrival and posed at the latest transform");
+  }
+  // Until the frame poses are given in is decided, at the start of a session, no frame can be
+  // posed, and none is sent: the session's pose timeline has not started. The units still go
+  // through the gate, which keeps the parameter sets a camera may send only once, at its own
+  // start; the first time the frame is decided, the gate starts over with them kept, so the
+  // session's counts and its first GOP begin with its pose timeline.
+  const bool reference_ready = !environment.pose_reference_ready ||
+                               environment.pose_reference_ready();
+  if (reference_ready && !pose_reference_seen_) {
+    pose_reference_seen_ = true;
+    h264_gate_.Reset();
+    chain_open_ = false;
+    next_record_index_ = 0;
+  }
+  // The payload is copied out of the serialized message, which dies with this callback, into the
+  // unit the gate takes and the session keeps, with room for the access unit delimiter the gate
+  // adds to a unit that opens on none, so that goes in place. On a real camera's units that copy
+  // is one of 4 payload-sized allocations a unit: the slice is nearly the whole unit, and the
+  // inspector copies each slice and the first one again (h264_inspect.cpp), and the gate copies
+  // the first slice once more to read its header (FirstSlice, h264_input.cpp). Those three are
+  // freed with the call. Putting parameter sets back before an IDR that lacks them makes 5. While
+  // the start-up line's sampler runs (until the line is said, at most
+  // kH264StartupSampleCapSeconds), a unit costs 10 to 11: the sampler inspects it, its own gate
+  // takes a copy and inspects and reads that again, and its own assembler's open GOP grows.
+  std::string annexb;
+  annexb.reserve(video.data_size + c3d::kAccessUnitDelimiterBytes);
+  annexb.assign(reinterpret_cast<const char*>(video.data), video.data_size);
+  SampleForStartupLine(H264Format(video), annexb, StampSeconds(header), H264Claims(video),
+                       environment);
+  c3d::H264InputUnit unit = h264_gate_.Offer(H264Format(video), std::move(annexb),
+                                             StampSeconds(header), H264Claims(video));
+  if (unit.action == c3d::H264Action::kFault) {
+    AddToStats(&CameraStats::refused);
+    // Before the reference is decided the gate's counts are not the session's (it starts over
+    // then), and none of these units would have been sent: the fault is counted as refused
+    // only, and warned of if it comes again once frames are sent.
+    if (pose_reference_seen_) {
+      SyncH264Stats();
+      WarnH264Fault(unit.fault, H264Problem(video, unit), environment);
+    }
+    return false;
+  }
+  if (!pose_reference_seen_) {
+    if (unit.action == c3d::H264Action::kForward) AddToStats(&CameraStats::waiting_for_pose);
+    return false;
+  }
+  SyncH264Stats();
+  if (unit.action != c3d::H264Action::kForward) return false;
+
+  std::string frame_id;
+  if (!ResolveFrame(header, environment, &frame_id)) {
+    // Lost in its place in the order, behind the frames held for tf, which may yet be recorded.
+    const std::uint64_t index = unit.index;
+    std::uint64_t pose_failures = 0;
+    HeldRecords::Counts counts;
+    held_.OfferUnposable(
+        [this, index](HeldRecords::Drop, double, const MediaEnvironment& environment) {
+          LoseH264Unit(index, c3d::H264Fault::kNoPose,
+                       "a frame has no frame_id and camera." + config_.name +
+                           ".frame is not set, so it has no pose",
+                       environment);
+        },
+        environment, runner, &pose_failures, &counts);
+    CountHeld(pose_failures, counts, environment);
+    return false;
+  }
+  if (!optical_warned_ && environment.warn_once && !LooksLikeOpticalFrame(frame_id)) {
+    optical_warned_ = true;
+    environment.warn_once(
+        "camera '" + config_.name + "' records its frames at '" + frame_id + "', whose name "
+        "does not say it is an optical frame. Session Replay takes a camera's viewing axis from "
+        "its frame's name (an optical frame looks along +z, any other along +x), so its picture "
+        "may be drawn facing the wrong way. The camera must be its own optical frame in tf: "
+        "publish it (a static transform or the URDF) and use it as the messages' frame_id, or set "
+        "camera." + config_.name + ".frame to it");
+  }
+  const std::uint64_t time_ms = WireMilliseconds(environment, header);
+  const std::uint64_t index = unit.index;
+  auto record = [this, frame_id, time_ms, unit = std::move(unit)](
+                    const c3d::Vec3& position, const c3d::Quat& rotation,
+                    const MediaEnvironment& environment, SessionRunner& runner) mutable {
+    const bool first_of_session = seq_ == 0;
+    const c3d::CameraFov fov = CurrentFov();
+    // Every posed frame takes a seq, sent or not, as the video path's do.
+    const std::uint32_t seq = seq_++;
+    if (seq > 0 && time_ms < last_time_ms_) AddToStats(&CameraStats::backward_stamps);
+    last_time_ms_ = time_ms;
+    // Forwarded units come here in index order, each unless it was lost on the way without a
+    // reason being given (LoseH264Unit gives one for each it knows of), so a gap in the index is
+    // that many lost: keyframes and the tail of a GOP too, which is why a keyframe is checked as
+    // well. The gate counts them to the GOPs they were in.
+    if (unit.index > next_record_index_) {
+      h264_gate_.BreakGop(next_record_index_, unit.index - next_record_index_,
+                          c3d::H264Fault::kLostBeforeSession);
+      chain_open_ = false;
+      WarnH264Fault(c3d::H264Fault::kLostBeforeSession,
+                    "a frame, or a run of them, was lost between arrival and the session",
+                    environment);
+    }
+    if (unit.index >= next_record_index_) next_record_index_ = unit.index + 1;
+    if (!unit.keyframe && (!chain_open_ || unit.index != chain_last_index_ + 1)) {
+      // A frame of this GOP never reached the session: what follows it would decode against a
+      // picture the chunk does not hold.
+      chain_open_ = false;
+      h264_gate_.CountDroppedToKeyframe(unit.gop);
+      SyncH264Stats();
+      return false;
+    }
+    if (unit.keyframe) {
+      chain_bytes_ = 0;
+      chain_frames_ = 0;
+    }
+    chain_open_ = true;
+    chain_last_index_ = unit.index;
+    c3d::VideoChunkContext context;
+    context.width = unit.width;
+    context.height = unit.height;
+    context.nominal_fps = static_cast<float>(config_.rate_hz);
+    context.hfov_deg = fov.hfov_deg;
+    context.vfov_deg = fov.vfov_deg;
+    context.codec_params = unit.avcc;
+    context.encoder_settings = kH264EncoderSettings;
+    const std::uint64_t bytes = unit.annexb.size();
+    const c3d::VideoUnitFate fate = runner.RecordCameraAccessUnit(
+        config_.name, time_ms, seq, frame_id, position, rotation, std::move(context),
+        std::move(unit.annexb), unit.keyframe);
+    if (fate == c3d::VideoUnitFate::kAppended) {
+      chain_bytes_ += bytes;
+      ++chain_frames_;
+      AddToStats(&CameraStats::frames);
+      AddToStats(&CameraStats::bytes, bytes);
+    } else {
+      chain_open_ = false;
+      AddToStats(&CameraStats::refused);
+      h264_gate_.BreakGop(unit.index, 1, c3d::H264Fault::kSessionRefused);
+      std::ostringstream why;
+      if (unit.keyframe) {
+        why << "a keyframe of " << bytes << " bytes was refused: a chunk's first frame may be at "
+            << "most " << c3d::kMaxVideoFirstUnitBytes / kMebibyte << " MiB";
+      } else {
+        const double kbps = chain_frames_ == 0 ? 0.0
+                                               : static_cast<double>(chain_bytes_) * 8.0 *
+                                                     config_.rate_hz /
+                                                     static_cast<double>(chain_frames_) / 1000.0;
+        why << "a GOP passed the " << c3d::kMaxVideoChunkBytes / kMebibyte << " MiB a chunk "
+            << "holds after " << chain_frames_ << " frames (about " << std::llround(kbps)
+            << " kbps at rate_hz " << config_.rate_hz << "). Lower the publisher's bitrate or "
+            << "GOP length, or set camera." << config_.name << ".keep to keyframes";
+      }
+      WarnH264Fault(c3d::H264Fault::kSessionRefused, why.str(), environment);
+    }
+    SyncH264Stats();
+    if (first_of_session) WarnOfSilentCameraInfo(fov, environment);
+    return fate == c3d::VideoUnitFate::kAppended;
+  };
+  // A frame tf cannot pose by the camera's rules: lost with the reason, and the rest of its GOP
+  // with it.
+  auto dropped = [this, index, frame_id](HeldRecords::Drop why, double age_s,
+                                         const MediaEnvironment& environment) {
+    std::ostringstream problem;
+    if (why == HeldRecords::Drop::kStalePose) {
+      problem << "tf had no pose for '" << frame_id << "' at a frame's stamp within tf_wait_s "
+              << config_.tf_wait_s << " s, and its newest pose was " << age_s << " s older than "
+              << "the frame's arrival, past max_pose_age_s " << config_.max_pose_age_s;
+    } else {
+      problem << "tf had no pose for '" << frame_id << "' in the reference frame at a frame's "
+              << "stamp within tf_wait_s " << config_.tf_wait_s << " s"
+              << (config_.max_pose_age_s > 0.0 ? ", and no newest pose either"
+                                               : " (max_pose_age_s 0 takes no newest pose)");
+    }
+    LoseH264Unit(index,
+                 why == HeldRecords::Drop::kStalePose ? c3d::H264Fault::kStalePose
+                                                      : c3d::H264Fault::kNoPose,
+                 problem.str(), environment);
+  };
+  std::uint64_t pose_failures = 0;
+  HeldRecords::Counts counts;
+  const bool recorded = held_.Offer(frame_id, header.stamp, std::move(record), environment,
+                                    runner, &pose_failures, &counts, std::move(dropped));
+  CountHeld(pose_failures, counts, environment);
+  return recorded;
 }
 
 void StopCameraEncoders(const std::vector<std::unique_ptr<CameraCapture>>& cameras) {

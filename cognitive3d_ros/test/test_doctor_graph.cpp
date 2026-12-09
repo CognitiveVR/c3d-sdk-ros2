@@ -6,13 +6,24 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
+#include <cstdlib>
+#include <filesystem>
+
 #include <gtest/gtest.h>
+#include <lifecycle_msgs/msg/state.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <tf2_ros/buffer.h>
 
 #include "cognitive3d_ros/doctor.hpp"
+#include "cognitive3d_ros/h264_camera.hpp"
+#include "cognitive3d_ros/media_config.hpp"
+#include "cognitive3d_ros/node.hpp"
 #include "cognitive3d_ros/run_doctor.hpp"
 #include "cognitive3d_ros/topic_plan.hpp"
+#include "hidden_type_support.hpp"
 
 using cognitive3d_ros::doctor::Check;
 using cognitive3d_ros::doctor::Severity;
@@ -109,6 +120,180 @@ TEST_F(TopicQosOnTheGraph, PublishersThatAgreePass) {
   const Check check = Verdict(topic, Rule("doctor_graph.odom"));
   EXPECT_EQ(check.name, "topics/qos");
   EXPECT_EQ(check.severity, Severity::kOk) << check.detail;
+}
+
+// camera/<name>'s probe as doctor runs it, against a real node and real publishers: an h264 camera
+// is subscribed with the QoS the node subscribes it with (its own reliable, two-second-deep
+// defaults, not what the publisher offers), and one whose type support this host lacks is refused
+// naming what to install, as the node refuses it at discovery, rather than reported as publishing
+// no frame_id.
+TEST(DoctorMediaProbe, AnH264CameraIsProbedWithItsOwnQosAndItsTypeSupportChecked) {
+  namespace fs = std::filesystem;
+  const fs::path dir =
+      fs::temp_directory_path() / ("c3d_doctor_probe_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  ::setenv("C3D_APPLICATION_API_KEY", "K", 1);
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({
+      {"scene_id", std::string("a1b2c3d4-0000-4000-8000-000000000001")},
+      {"scene_version", std::string("1")},
+      {"device_id", std::string("robot")},
+      {"spool_dir", dir.string()},
+      {"protocol", std::string("http")},
+      {"gateway", std::string("127.0.0.1:1")},
+      {"pose_convention", std::string("unity")},
+      {"remote_variables", false},
+      {"auto_start_session", false},
+      {"dry_run", true},
+      {"cameras", std::vector<std::string>{"wrist", "pkt"}},
+      {"camera.wrist.topic", std::string("/doctor_probe/video")},
+      {"camera.wrist.mode", std::string("h264")},
+      {"camera.wrist.camera_info_topic", std::string("")},
+      {"camera.pkt.topic", std::string("/doctor_probe/packet")},
+      {"camera.pkt.mode", std::string("h264")},
+      {"camera.pkt.camera_info_topic", std::string("")},
+  });
+  auto node = std::make_shared<cognitive3d_ros::Cognitive3DNode>(options);
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
+      << node->configure_error();
+
+  // Made while every type support loads, as on the camera's own host, and offering keep_last(10).
+  auto publishers = std::make_shared<rclcpp::Node>("doctor_probe_publishers");
+  auto video = publishers->create_generic_publisher(
+      "/doctor_probe/video", cognitive3d_ros::kFoxgloveCompressedVideoType,
+      rclcpp::QoS(10).reliable());
+  auto packets = publishers->create_generic_publisher(
+      "/doctor_probe/packet", cognitive3d_ros::kFfmpegPacketType, rclcpp::QoS(10).reliable());
+  const auto on_graph = [&node](const std::string& topic) {
+    for (const auto& entry : node->get_topic_names_and_types()) {
+      if (entry.first == topic) return true;
+    }
+    return false;
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!(on_graph("/doctor_probe/video") && on_graph("/doctor_probe/packet")) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_TRUE(on_graph("/doctor_probe/video") && on_graph("/doctor_probe/packet"))
+      << "discovery did not finish";
+
+  const HiddenTypeSupport hidden("ffmpeg_image_transport_msgs");
+  ASSERT_NE(cognitive3d_ros::MissingTypeSupport(cognitive3d_ros::kFfmpegPacketType), "")
+      << "the type support was not hidden, so this test would show nothing";
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node->get_node_base_interface());
+  auto buffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
+  std::vector<cognitive3d_ros::doctor::CameraFovFacts> fovs;
+  bool abandoned = false;
+  const auto facts = cognitive3d_ros::ProbeMediaSensors(
+      node, executor, buffer, "map", &fovs, 1.0, 1ull << 30, [] { return false; }, &abandoned);
+  executor.remove_node(node->get_node_base_interface());
+  EXPECT_FALSE(abandoned);
+  ASSERT_EQ(facts.size(), 2u);
+
+  const cognitive3d_ros::doctor::MediaSensorFacts& wrist = facts[0];
+  EXPECT_EQ(wrist.name, "wrist");
+  EXPECT_TRUE(wrist.type_handled);
+  EXPECT_EQ(wrist.subscribe_problem, "");
+  EXPECT_EQ(wrist.qos, "reliable/volatile/keep_last(60)");
+
+  const cognitive3d_ros::doctor::MediaSensorFacts& pkt = facts[1];
+  EXPECT_EQ(pkt.name, "pkt");
+  EXPECT_EQ(pkt.type, cognitive3d_ros::kFfmpegPacketType);
+  EXPECT_TRUE(pkt.type_handled);
+  EXPECT_EQ(pkt.subscribe_problem.rfind("the type support for "
+                                        "ffmpeg_image_transport_msgs/msg/FFMPEGPacket is not "
+                                        "installed on this host",
+                                        0),
+            0u)
+      << pkt.subscribe_problem;
+  const Check check = cognitive3d_ros::doctor::CheckMediaSensor(pkt);
+  EXPECT_EQ(check.severity, Severity::kFatal);
+  EXPECT_NE(check.detail.find("`sudo apt install ros-$ROS_DISTRO-ffmpeg-image-transport-msgs`"),
+            std::string::npos)
+      << check.detail;
+  EXPECT_EQ(check.detail.find("frame_id"), std::string::npos) << check.detail;
+  EXPECT_EQ(packets->get_subscription_count(), 0u);
+
+  node.reset();
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A probe whose subscription throws for any other reason reports that error as itself, as the node
+// would fail to subscribe with it, rather than as a sensor that published nothing. A lidar's type
+// is not checked before it is subscribed, so its type support hidden makes the subscription throw.
+TEST(DoctorMediaProbe, ASubscriptionThatThrowsIsReportedWithItsOwnError) {
+  namespace fs = std::filesystem;
+  const fs::path dir =
+      fs::temp_directory_path() / ("c3d_doctor_probe_throws_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  ::setenv("C3D_APPLICATION_API_KEY", "K", 1);
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({
+      {"scene_id", std::string("a1b2c3d4-0000-4000-8000-000000000001")},
+      {"scene_version", std::string("1")},
+      {"device_id", std::string("robot")},
+      {"spool_dir", dir.string()},
+      {"protocol", std::string("http")},
+      {"gateway", std::string("127.0.0.1:1")},
+      {"pose_convention", std::string("unity")},
+      {"remote_variables", false},
+      {"auto_start_session", false},
+      {"dry_run", true},
+      {"lidars", std::vector<std::string>{"front"}},
+      {"lidar.front.topic", std::string("/doctor_probe_throws/scan")},
+  });
+  auto node = std::make_shared<cognitive3d_ros::Cognitive3DNode>(options);
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
+      << node->configure_error();
+
+  auto publishers = std::make_shared<rclcpp::Node>("doctor_probe_throws_publishers");
+  auto scans = publishers->create_generic_publisher(
+      "/doctor_probe_throws/scan", "sensor_msgs/msg/LaserScan", rclcpp::QoS(10));
+  const auto on_graph = [&node](const std::string& topic) {
+    for (const auto& entry : node->get_topic_names_and_types()) {
+      if (entry.first == topic) return true;
+    }
+    return false;
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!on_graph("/doctor_probe_throws/scan") && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_TRUE(on_graph("/doctor_probe_throws/scan")) << "discovery did not finish";
+
+  const HiddenTypeSupport hidden("sensor_msgs");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node->get_node_base_interface());
+  auto buffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
+  std::vector<cognitive3d_ros::doctor::CameraFovFacts> fovs;
+  bool abandoned = false;
+  const auto facts = cognitive3d_ros::ProbeMediaSensors(
+      node, executor, buffer, "map", &fovs, 1.0, 1ull << 30, [] { return false; }, &abandoned);
+  executor.remove_node(node->get_node_base_interface());
+  ASSERT_EQ(facts.size(), 1u);
+
+  const cognitive3d_ros::doctor::MediaSensorFacts& front = facts[0];
+  EXPECT_EQ(front.kind, "lidar");
+  EXPECT_TRUE(front.type_handled);
+  ASSERT_NE(front.subscribe_problem, "") << "the subscription's error was swallowed";
+  EXPECT_EQ(front.subscribe_problem.find("is not installed on this host"), std::string::npos)
+      << "a lidar's type support is not checked first, so this is the subscription's own error: "
+      << front.subscribe_problem;
+  const Check check = cognitive3d_ros::doctor::CheckMediaSensor(front);
+  EXPECT_EQ(check.severity, Severity::kFatal);
+  EXPECT_NE(check.detail.find("/doctor_probe_throws/scan [sensor_msgs/msg/LaserScan] cannot be "
+                              "subscribed to: " +
+                              front.subscribe_problem),
+            std::string::npos)
+      << check.detail;
+  EXPECT_EQ(scans->get_subscription_count(), 0u);
+
+  node.reset();
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 int main(int argc, char** argv) {

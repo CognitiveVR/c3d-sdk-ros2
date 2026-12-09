@@ -4,14 +4,18 @@
 
 #include "c3d/properties.hpp"
 #include "cognitive3d_ros/destination.hpp"
+#include "cognitive3d_ros/h264_camera.hpp"
 #include "cognitive3d_ros/identity.hpp"
 #include "cognitive3d_ros/image_codec.hpp"
+#include "cognitive3d_ros/pose_rig.hpp"
+#include "cognitive3d_ros/translators/diagnostics_translator.hpp"
 #include "cognitive3d_ros/translators/int32_multi_array_translator.hpp"
 #include "cognitive3d_ros/upload_health.hpp"
 
 #include <lifecycle_msgs/msg/state.hpp>
 #include <rclcpp/version.h>
 #include <rclcpp_components/register_node_macro.hpp>
+#include <tf2/time.h>
 
 #include "c3d/h264_encoder.hpp"
 #include "c3d/session.hpp"
@@ -22,6 +26,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdarg>
 #include <cstdio>
 #include <cmath>
 #include <cstdint>
@@ -35,6 +40,20 @@
 
 namespace cognitive3d_ros {
 namespace {
+
+// printf into a string, for a message logged only after a throttle of the node's own decides.
+__attribute__((format(printf, 1, 2))) std::string Printf(const char* format, ...) {
+  va_list args;
+  va_start(args, format);
+  va_list again;
+  va_copy(again, args);
+  const int size = std::vsnprintf(nullptr, 0, format, args);
+  va_end(args);
+  std::string out(size > 0 ? static_cast<std::size_t>(size) : 0, '\0');
+  if (size > 0) std::vsnprintf(out.data(), out.size() + 1, format, again);
+  va_end(again);
+  return out;
+}
 
 std::string SanitizeForParameter(const std::string& topic) {
   std::string out;
@@ -101,6 +120,14 @@ std::string SdkKeyRefusal(const std::string& where, const std::string& key) {
     return where + " names " + key +
            ", which the SDK owns while remote_variables is true; set remote_variables: false to "
            "supply arms yourself";
+  }
+  if (key == kLobbyIdProperty) {
+    return where + " names " + key + ", which the SDK records from its lobby_id parameter; set "
+           "lobby_id instead";
+  }
+  if (key == kReplayGazeShowVectorProperty) {
+    return where + " names " + key + ", which the SDK records from its replay_gaze_show_vector "
+           "parameter; set replay_gaze_show_vector instead";
   }
   return where + " names " + key + ", in the c3d. namespace the SDK records its own session "
          "properties in, where a value would replace the SDK's. Rename the key";
@@ -187,10 +214,58 @@ constexpr const char* kRemovedFlushKeys[] = {"camera_flush_s", "camera_flush_byt
                                              "lidar_flush_s", "lidar_flush_bytes"};
 constexpr const char* kRemovedFlushKeyWhy =
     ": a camera chunk, a scan block and a cloud object each close by their own rule. ";
+// Model keys a pre-release build of the pose stream read. No release has them: the manifest names
+// no model. Refused by name, saying where the model goes, for a stale params file that sets one.
+constexpr const char* kRemovedPoseKeys[] = {"pose.mesh", "pose.mesh_file_type"};
+constexpr const char* kPoseModelKeyWhy =
+    ": the robot's model is the scene version's body ego, uploaded once per scene version (see "
+    "docs/pose.md). ";
 constexpr const char* kRemovedCameraFields[] = {"format", "jpeg_quality"};
 constexpr const char* kRemovedCameraFieldWhy =
     ": a camera is recorded as H.264 video, its quality set by preset and crf, or as stills with "
     "mode: stills, their quality set by still_jpeg_quality. ";
+
+// An h264 camera's own series, c3d.camera.<name>.h264_*: what its gate did, what became of what
+// it forwarded, and how its frames were posed. Counts for the session so far.
+void RecordH264Series(c3d::Session& session, CameraCapture& capture, const CameraStats& stats,
+                      double wire_time) {
+  const std::string prefix = "c3d.camera." + capture.config().name + ".h264_";
+  const c3d::H264InputStats& h264 = stats.h264;
+  const auto record = [&](const std::string& name, double value) {
+    session.RecordSensor(prefix + name, wire_time, value);
+  };
+  record("forwarded", static_cast<double>(h264.forwarded));
+  record("skipped", static_cast<double>(h264.skipped));
+  record("waiting_for_keyframe", static_cast<double>(h264.waiting_for_keyframe));
+  record("waiting_for_pose", static_cast<double>(stats.waiting_for_pose));
+  record("dropped_to_keyframe", static_cast<double>(h264.dropped_to_keyframe));
+  record("lost_after_gate", static_cast<double>(h264.lost_after_gate));
+  record("parameter_sets_inserted", static_cast<double>(h264.parameter_sets_inserted));
+  record("parameter_set_changes", static_cast<double>(h264.parameter_set_changes));
+  // The losses by reason, each once it is not 0, beside their totals: fifteen reasons each, of
+  // which a healthy camera has none.
+  std::uint64_t faults = 0, gops_broken = 0, frames_lost = 0;
+  for (int i = 0; i < c3d::kH264FaultKinds; ++i) {
+    faults += h264.faults[i];
+    gops_broken += h264.gops_broken[i];
+    frames_lost += h264.frames_lost[i];
+    const std::string reason = c3d::H264FaultName(static_cast<c3d::H264Fault>(i));
+    if (h264.frames_lost[i] > 0 || h264.gops_broken[i] > 0) {
+      record("frames_lost." + reason, static_cast<double>(h264.frames_lost[i]));
+      record("gops_broken." + reason, static_cast<double>(h264.gops_broken[i]));
+    }
+  }
+  record("faults", static_cast<double>(faults));
+  record("gops_broken", static_cast<double>(gops_broken));
+  record("frames_lost", static_cast<double>(frames_lost));
+  record("pose_waited", static_cast<double>(stats.pose_waited));
+  record("pose_newest", static_cast<double>(stats.pose_newest));
+  // The newest poses' age (the frame's arrival less the transform's stamp) over this period.
+  double age_max_ms = 0.0, age_mean_ms = 0.0;
+  capture.TakePoseAgeMs(&age_max_ms, &age_mean_ms);
+  record("pose_age_ms_max", age_max_ms);
+  record("pose_age_ms_mean", age_mean_ms);
+}
 
 // camera.<name>.<field> for a removed field, whatever the name and whether `cameras` lists it.
 bool IsRemovedCameraField(const std::string& key) {
@@ -206,11 +281,44 @@ bool IsRemovedCameraField(const std::string& key) {
   return false;
 }
 
+// camera.<name>.<field> for a field of the station-only build that came before mode h264: the
+// refusal naming what replaced it, or "" for any other key.
+std::string ReplacedCameraKey(const std::string& key) {
+  static const std::pair<const char*, const char*> kReplaced[] = {
+      {"experimental_passthrough_keep", "was renamed keep"},
+      {"experimental_passthrough_gop_stride", "was renamed gop_stride"},
+      {"experimental_offset",
+       "was removed: an h264 camera is posed by its own optical frame in tf. Publish that frame "
+       "(a static transform from the parent the offset was on, or the URDF) and record the "
+       "messages at it, or set frame to it"},
+      {"experimental_pose_fallback",
+       "was removed: a frame tf cannot pose at its stamp within tf_wait_s takes tf's newest pose "
+       "when it is at most max_pose_age_s old, and is dropped otherwise"},
+  };
+  const std::string prefix = "camera.";
+  if (key.rfind(prefix, 0) != 0) return "";
+  for (const auto& [field, why] : kReplaced) {
+    const std::string suffix = std::string(".") + field;
+    if (key.size() > prefix.size() + suffix.size() &&
+        key.compare(key.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      return key + " " + why + " (docs/camera-and-lidar.md, \"H.264 from the camera\")";
+    }
+  }
+  return "";
+}
+
 std::string RemovedKeysRefusal(const std::vector<std::string>& keys, const char* why) {
   std::string named;
   for (const std::string& key : keys) named += (named.empty() ? "" : ", ") + key;
   return named + (keys.size() == 1 ? " was removed" : " were removed") + why +
          (keys.size() == 1 ? "Delete the key" : "Delete the keys");
+}
+
+std::string PoseModelKeysRefusal(const std::vector<std::string>& keys) {
+  std::string named;
+  for (const std::string& key : keys) named += (named.empty() ? "" : ", ") + key;
+  return named + (keys.size() == 1 ? " is not a parameter" : " are not parameters") +
+         kPoseModelKeyWhy + (keys.size() == 1 ? "Delete the key" : "Delete the keys");
 }
 
 // A scene id is a UUID, 8-4-4-4-12 hex digits in either case. The collector answers 200 for one
@@ -273,7 +381,8 @@ std::string JoinConfigurationProblems(std::vector<std::string> first,
 // The parameters a set changes while the node is configured: read again at every session start,
 // or applied at once.
 bool AppliesWhileConfigured(const std::string& name) {
-  return name == "session_name" || name == "session_properties" || name == "uploads_paused";
+  return name == "session_name" || name == "session_properties" || name == "uploads_paused" ||
+         name == "lobby_id" || name == "replay_gaze_show_vector";
 }
 
 // The service QoS argument, in whichever type this rclcpp accepts without complaint. Humble has
@@ -362,7 +471,8 @@ Cognitive3DNode::Cognitive3DNode(const rclcpp::NodeOptions& options)
                           "next one. Clean the node up (`ros2 lifecycle set " +
                           std::string(get_node_base_interface()->get_fully_qualified_name()) +
                           " cleanup`), set it, and configure again; only session_name, "
-                          "session_properties and uploads_paused apply to a configured node.";
+                          "session_properties, lobby_id, replay_gaze_show_vector and "
+                          "uploads_paused apply to a configured node.";
           return result;
         }
         // Read again at every session start, so a set is refused here as configure refuses it.
@@ -385,6 +495,38 @@ Cognitive3DNode::Cognitive3DNode(const rclcpp::NodeOptions& options)
             result.reason = SdkKeyRefusal("session_properties", key);
             return result;
           }
+        }
+        // Refused rather than applied in part: a set that is refused keeps the lobby the open
+        // session already records, and says why.
+        for (const auto& parameter : parameters) {
+          if (parameter.get_name() != "lobby_id" ||
+              parameter.get_type() != rclcpp::ParameterType::PARAMETER_STRING) {
+            continue;
+          }
+          std::string problem;
+          if (!NormalizeLobbyId(parameter.as_string(), nullptr, &problem)) {
+            result.successful = false;
+            result.reason = problem + ", so the set was refused and the lobby is unchanged";
+            RCLCPP_WARN(get_logger(), "%s", result.reason.c_str());
+            return result;
+          }
+        }
+        // Nothing below refuses, so these apply.
+        for (const auto& parameter : parameters) {
+          if (parameter.get_name() != "lobby_id" ||
+              parameter.get_type() != rclcpp::ParameterType::PARAMETER_STRING) {
+            continue;
+          }
+          std::string lobby;
+          NormalizeLobbyId(parameter.as_string(), &lobby, nullptr);
+          ApplyLobbyId(lobby);
+        }
+        for (const auto& parameter : parameters) {
+          if (parameter.get_name() != "replay_gaze_show_vector" ||
+              parameter.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
+            continue;
+          }
+          ApplyReplayGazeShowVector(parameter.as_bool());
         }
         for (const auto& parameter : parameters) {
           if (parameter.get_name() != "uploads_paused") continue;
@@ -534,6 +676,11 @@ void Cognitive3DNode::DeclareParameters() {
   declare_parameter<std::string>("robot_frame", "base_link");
   declare_parameter<std::string>("gaze_frame", "");
   declare_parameter<std::string>("gaze_frame_convention", "auto");
+  // How old the transform an event's own `frame_id` is placed at may be. Declared from the struct
+  // so the two defaults cannot drift apart.
+  DeclareDouble("event_frame_stale_after_s", sampler_config_.event_frame_stale_after_s);
+  // Empty: every diagnostics event is placed where the robot is. See DiagnosticFrameRules.
+  declare_parameter<std::vector<std::string>>("diagnostics_frames", std::vector<std::string>{});
   // Off: the platform draws the robot from the pose timeline, so no object is registered, no
   // dynamics sample is recorded and no mesh has to exist on the dashboard. `robot_mesh`,
   // `robot_display_name` and `robot_object_id` matter only when it is on -- `robot_object_id` is
@@ -548,6 +695,12 @@ void Cognitive3DNode::DeclareParameters() {
   declare_parameter<std::string>("session_name", "");
   declare_parameter<bool>("auto_start_session", true);
   declare_parameter<std::vector<std::string>>("session_properties", std::vector<std::string>{});
+  // Empty is no lobby, and nothing is recorded. As with uploads_paused and replay_gaze_show_vector,
+  // a set applies to the open session as well as to later ones; see ApplyLobbyId.
+  declare_parameter<std::string>("lobby_id", "");
+  // True records nothing, so a default session is unchanged. False asks Session Replay not to draw
+  // this session's gaze ray. Applies to the open session too; see ApplyReplayGazeShowVector.
+  declare_parameter<bool>("replay_gaze_show_vector", true);
   declare_parameter<bool>("remote_variables", true);
   DeclareDouble("remote_variables_timeout_s", 3.0);
 
@@ -561,6 +714,20 @@ void Cognitive3DNode::DeclareParameters() {
   declare_parameter<std::string>("ffmpeg_path", "ffmpeg");
 
   declare_parameter<std::vector<std::string>>("topics", std::vector<std::string>{});
+
+  // The pose stream: the robot's tf tree as a rig. Off by default, so a deployment that does not
+  // ask for it sends nothing new and declares nothing new in its sessions. Provisional, and only
+  // a platform that accepts the stream takes it. The block interval and the send log are core's
+  // own settings, declared from the struct so the two defaults cannot drift apart.
+  declare_parameter<bool>("pose.enabled", false);
+  DeclareDouble("pose.rate_hz", 10.0);
+  DeclareDouble("pose.block_interval_s", c3d_config_.pose_block_interval_s);
+  declare_parameter<std::vector<std::string>>("pose.exclude_frames", std::vector<std::string>{});
+  declare_parameter<std::string>("pose.manifest_id", "");
+  declare_parameter<std::string>("pose.send_log_path", c3d_config_.pose_send_log_path);
+  // On with the stream: a robot description adds the joints' names, types and limits to the rig.
+  // Only whitelisted fields are read and the XML never leaves the node, so it is the default.
+  declare_parameter<bool>("pose.read_robot_description", true);
 
   // Actions and the two standard event types are enrolled without an allowlist
   // entry, because their topic names are a deployment detail the SDK cannot guess
@@ -627,10 +794,15 @@ bool Cognitive3DNode::LoadConfig(std::string* error) {
     return false;
   }
   // One refusal names every removed key the file sets, so a 1.x file is corrected in one pass.
-  std::vector<std::string> removed_flush, removed_camera;
+  std::vector<std::string> removed_flush, removed_camera, removed_pose;
   for (const char* removed : kRemovedFlushKeys) {
     if (get_node_parameters_interface()->get_parameter_overrides().count(removed) != 0) {
       removed_flush.push_back(removed);
+    }
+  }
+  for (const char* removed : kRemovedPoseKeys) {
+    if (get_node_parameters_interface()->get_parameter_overrides().count(removed) != 0) {
+      removed_pose.push_back(removed);
     }
   }
   for (const auto& given : get_node_parameters_interface()->get_parameter_overrides()) {
@@ -641,6 +813,9 @@ bool Cognitive3DNode::LoadConfig(std::string* error) {
   if (!removed_camera.empty()) {
     removed += (removed.empty() ? "" : ". ") +
                RemovedKeysRefusal(removed_camera, kRemovedCameraFieldWhy);
+  }
+  if (!removed_pose.empty()) {
+    removed += (removed.empty() ? "" : ". ") + PoseModelKeysRefusal(removed_pose);
   }
   if (!removed.empty()) {
     if (error) *error = removed;
@@ -821,6 +996,17 @@ bool Cognitive3DNode::LoadConfig(std::string* error) {
       return false;
     }
   }
+  {
+    // Warned about and ignored rather than refused, so a malformed lobby costs the lobby and not
+    // the run. A set at runtime is refused instead, which keeps the lobby already in force.
+    std::string problem;
+    if (!NormalizeLobbyId(get_parameter("lobby_id").as_string(), &lobby_id_, &problem)) {
+      lobby_id_.clear();
+      RCLCPP_WARN(get_logger(), "%s, so it is ignored and sessions record no lobby",
+                  problem.c_str());
+    }
+  }
+  replay_gaze_show_vector_ = get_parameter("replay_gaze_show_vector").as_bool();
   remote_variables_timeout_s_ = get_parameter("remote_variables_timeout_s").as_double();
   // Refused whatever `remote_variables` says: validity that moved with another parameter would
   // let a file that is wrong configure until the day the fetch is switched on.
@@ -856,6 +1042,35 @@ bool Cognitive3DNode::LoadConfig(std::string* error) {
                std::to_string(sampler_config_.reference_frame_grace_s);
     }
     return false;
+  }
+  // 0 turns the check off; an infinite bound would be the same thing spelled as a typo.
+  sampler_config_.event_frame_stale_after_s =
+      get_parameter("event_frame_stale_after_s").as_double();
+  if (!std::isfinite(sampler_config_.event_frame_stale_after_s) ||
+      sampler_config_.event_frame_stale_after_s < 0.0) {
+    if (error) {
+      *error = "event_frame_stale_after_s must be a number of seconds, 0 (no check) or more, got " +
+               std::to_string(sampler_config_.event_frame_stale_after_s);
+    }
+    return false;
+  }
+  // Which diagnostic statuses' events are placed at a frame of their own. Refused whole on one bad
+  // entry: a rule silently dropped puts a gripper's faults back at the base with nothing to say so.
+  DiagnosticFrameRules diagnostic_frames;
+  if (!DiagnosticFrameRules::Parse(get_parameter("diagnostics_frames").as_string_array(),
+                                   &diagnostic_frames, error)) {
+    return false;
+  }
+  // Watched from the session's start, so the stale rule has a history for each by the first event.
+  sampler_config_.watched_event_frames = diagnostic_frames.frames();
+  auto* diagnostics = dynamic_cast<DiagnosticsTranslator*>(
+      translators_.Find("diagnostic_msgs/msg/DiagnosticArray"));
+  if (diagnostics != nullptr) {
+    diagnostics->set_frame_rules(std::move(diagnostic_frames));
+  } else if (!diagnostic_frames.empty()) {
+    RCLCPP_WARN(get_logger(),
+                "diagnostics_frames is set, but diagnostic_msgs/msg/DiagnosticArray is translated "
+                "by a translator other than this package's, which does not read it");
   }
   // At or below 0, every sample that moves at all is a jump.
   if (!ReadPositive("relocalisation_jump_m", &sampler_config_.relocalisation_jump_m, error)) {
@@ -1014,6 +1229,7 @@ bool Cognitive3DNode::LoadConfig(std::string* error) {
 
   if (!LoadMediaConfig(error)) return false;
   if (!LoadSensorConfig(error)) return false;
+  if (!LoadPoseConfig(error)) return false;
 
   // Validated with a stand-in for a key that is missing, because that problem is already in
   // `missing` under the name of the variable that supplies it.
@@ -1085,6 +1301,12 @@ bool Cognitive3DNode::LoadMediaConfig(std::string* error) {
     if (!has_parameter(key + ".qos.history"))
       declare_parameter<std::string>(key + ".qos.history", "");
     if (!has_parameter(key + ".qos.depth")) declare_parameter<int>(key + ".qos.depth", -1);
+    // Mode h264 only.
+    if (!has_parameter(key + ".keep")) declare_parameter<std::string>(key + ".keep", defaults.keep);
+    if (!has_parameter(key + ".gop_stride"))
+      declare_parameter<int>(key + ".gop_stride", defaults.gop_stride);
+    DeclareDouble(key + ".tf_wait_s", defaults.tf_wait_s);
+    DeclareDouble(key + ".max_pose_age_s", defaults.max_pose_age_s);
   }
 
   const auto lidar_names = get_parameter("lidars").as_string_array();
@@ -1129,6 +1351,15 @@ bool Cognitive3DNode::LoadMediaConfig(std::string* error) {
       declare_parameter<int>(key + ".pointcloud.zstd_level", defaults.zstd_level);
   }
 
+  // The keys of the station-only build before mode h264, named with what replaced them, so its
+  // params file is corrected in one pass rather than spelled out key by key.
+  for (const auto& given : get_node_parameters_interface()->get_parameter_overrides()) {
+    const std::string replaced = ReplacedCameraKey(given.first);
+    if (!replaced.empty()) {
+      if (error) *error = replaced;
+      return false;
+    }
+  }
   std::string unread = UnreadBlockKey("camera", "cameras", cameras_listed);
   if (unread.empty()) unread = UnreadBlockKey("lidar", "lidars", lidars_listed);
   if (!unread.empty()) {
@@ -1191,6 +1422,11 @@ bool Cognitive3DNode::LoadMediaConfig(std::string* error) {
       return false;
     }
     camera.qos.depth = static_cast<int>(narrowed);
+    camera.keep = get_parameter(key + ".keep").as_string();
+    if (!ReadInt(key + ".gop_stride", 1, kMaxGopStride, &narrowed, error)) return false;
+    camera.gop_stride = static_cast<int>(narrowed);
+    camera.tf_wait_s = get_parameter(key + ".tf_wait_s").as_double();
+    camera.max_pose_age_s = get_parameter(key + ".max_pose_age_s").as_double();
 
     const std::string problem = ValidateCameraConfig(camera);
     if (!problem.empty()) {
@@ -1272,6 +1508,11 @@ bool Cognitive3DNode::LoadMediaConfig(std::string* error) {
       return false;
     }
   }
+
+  // The type support an h264 camera reads through is not checked here: which of its types the
+  // topic has is known only once the topic is discovered, and one of them, sensor_msgs'
+  // CompressedImage, is installed wherever this SDK is. The discovered type's support is checked
+  // before subscribing, and a missing one refused there, naming that type's package.
 
   for (const auto& camera : camera_configs_) {
     cameras_.push_back(std::make_unique<CameraCapture>(camera, ffmpeg_path_));
@@ -1388,6 +1629,80 @@ bool Cognitive3DNode::LoadSensorConfig(std::string* error) {
       }
     }
     sensor_configs_.push_back(sensor);
+  }
+  return true;
+}
+
+bool Cognitive3DNode::LoadPoseConfig(std::string* error) {
+  // The group's names are fixed, so an override under `pose.` that is not one of them is a
+  // misspelling, which rclcpp would otherwise ignore while the run looked configured.
+  for (const auto& given : get_node_parameters_interface()->get_parameter_overrides()) {
+    const std::string& key = given.first;
+    if (key.rfind("pose.", 0) != 0 || has_parameter(key)) continue;
+    std::string fields;
+    for (const std::string& declared : list_parameters({"pose"}, 0).names) {
+      fields += (fields.empty() ? "" : ", ") + declared.substr(5);
+    }
+    if (error) *error = key + " is not a parameter: the pose stream's fields are " + fields +
+                        ". Correct the spelling";
+    return false;
+  }
+
+  // Every value is checked whether or not the stream is on: validity that moved with
+  // `pose.enabled` would let a wrong file configure until the day the stream is switched on.
+  pose_enabled_ = get_parameter("pose.enabled").as_bool();
+  if (!ReadInRange("pose.block_interval_s", 0.1, 10.0, "a number of seconds from 0.1 to 10",
+                   &c3d_config_.pose_block_interval_s, error)) {
+    return false;
+  }
+  // A replay seeks from the keyframe every 30 s period starts with, and a visible object must
+  // be sampled at least every 30 s less the block interval for every period to have one.
+  const double slowest_period_s = 30.0 - c3d_config_.pose_block_interval_s;
+  std::ostringstream range;
+  range << "a rate from one sample every " << slowest_period_s
+        << " seconds (30 less pose.block_interval_s, the slowest a replay can still seek in) to "
+           "100 Hz";
+  if (!ReadInRange("pose.rate_hz", 1.0 / slowest_period_s, 100.0, range.str(), &pose_rate_hz_,
+                   error)) {
+    return false;
+  }
+  c3d_config_.pose_send_log_path = get_parameter("pose.send_log_path").as_string();
+  pose_read_robot_description_ = get_parameter("pose.read_robot_description").as_bool();
+
+  rig_config_ = TfRigSamplerConfig();
+  rig_config_.robot_frame = sampler_config_.robot_frame;
+  const std::vector<std::string> excluded =
+      get_parameter("pose.exclude_frames").as_string_array();
+  for (const std::string& frame : excluded) {
+    if (frame.empty() || frame == rig_config_.robot_frame) {
+      if (error) {
+        *error = "pose.exclude_frames names '" + frame + "': " +
+                 (frame.empty() ? std::string("an empty frame name excludes nothing")
+                                : "robot_frame is the rig's root, and excluding it would leave "
+                                  "no rig. Set pose.enabled: false to send none");
+      }
+      return false;
+    }
+    rig_config_.excluded.insert(frame);
+  }
+  RigManifestOptions& manifest = rig_config_.manifest;
+  manifest.manifest_id = get_parameter("pose.manifest_id").as_string();
+  if (manifest.manifest_id.empty()) {
+    manifest.manifest_id = DefaultPoseManifestId(c3d_config_.device_id);
+  }
+  manifest.robot_name = c3d_config_.device_id;
+  std::vector<std::pair<std::string, std::string>> kinds;
+  for (const auto& camera : camera_configs_) kinds.emplace_back(camera.frame, "camera");
+  for (const auto& lidar : lidar_configs_) kinds.emplace_back(lidar.frame, "lidar");
+  for (const auto& sensor : sensor_configs_) kinds.emplace_back(sensor.frame, sensor.kind);
+  manifest.kinds = RigFrameKinds(kinds);
+  rig_config_.stale_after_s = StaleTransformAfterSeconds(pose_rate_hz_);
+  // A manifest the platform would refuse is refused here, by what it says.
+  const std::string problem = c3d::pose::ManifestProblem(
+      BuildRigManifest({RigFrame{rig_config_.robot_frame, ""}}, manifest));
+  if (!problem.empty()) {
+    if (error) *error = "the pose stream's manifest would be refused: " + problem;
+    return false;
   }
   return true;
 }
@@ -1520,6 +1835,24 @@ LifecycleNodeInterface::CallbackReturn Cognitive3DNode::on_configure(
                                              /*automatically_add_to_executor_with_node=*/false);
   pose_sampler_ = std::make_unique<PoseSampler>(tf_buffer_, sampler_config_);
   pose_sampler_->set_event_limiter(&event_limiter_);
+  rig_sampler_.reset();
+  if (pose_enabled_) {
+    // How long tf itself keeps a frame's history: a frame gone longer has left the rig.
+    rig_config_.frame_lost_after_s = tf2::durationToSec(tf_buffer_->getCacheLength());
+    rig_sampler_ = std::make_unique<TfRigSampler>(
+        std::make_shared<Tf2RigTransforms>(tf_buffer_), rig_config_);
+    RCLCPP_INFO(get_logger(),
+                "pose stream on (provisional): the tf tree under '%s' at %.2f Hz as rig '%s', in "
+                "blocks of %.1fs; %zu frame(s) excluded; %s. Only a platform that "
+                "accepts the pose stream takes it; on a gateway without the pose route the parts "
+                "stay in the spool and are retried and deferred, not dropped.",
+                rig_config_.robot_frame.c_str(), pose_rate_hz_,
+                rig_config_.manifest.manifest_id.c_str(), c3d_config_.pose_block_interval_s,
+                rig_config_.excluded.size(),
+                pose_read_robot_description_
+                    ? "joint names, types and limits from /robot_description when it has one"
+                    : "/robot_description not read (pose.read_robot_description is false)");
+  }
 
   if (!sampler_config_.gaze_frame.empty()) {
     const FrameConvention resolved = pose_sampler_->resolved_gaze_frame_convention();
@@ -1741,6 +2074,17 @@ bool Cognitive3DNode::BringUp() {
   // receives no topic traffic at all. On a thread of its own, so tf ingestion cannot be starved by
   // this node's callbacks.
   StartTransformListener();
+  if (rig_sampler_ && pose_read_robot_description_) {
+    // What robot_state_publisher offers: reliable and transient-local, so the description it
+    // published before this node subscribed is delivered now. Absolute, as tf's topics are: a
+    // robot in a namespace remaps it with the node's tf remaps.
+    robot_description_sub_ = create_subscription<std_msgs::msg::String>(
+        "/robot_description", rclcpp::QoS(1).reliable().transient_local(),
+        [this](const std_msgs::msg::String::SharedPtr message) {
+          OnRobotDescription(message->data);
+        },
+        SubscriptionOptionsInGroup());
+  }
   // Reliable with a deep queue: a mission's events are low-rate and each one is a fact nothing
   // else records, so losing one to a full queue is not a trade-off worth making.
   event_sub_ = create_subscription<cognitive3d_ros_msgs::msg::Event>(
@@ -1753,6 +2097,10 @@ bool Cognitive3DNode::BringUp() {
 
   sample_timer_ = CreateActivationTimer(
       std::chrono::duration<double>(1.0 / sampler_config_.rate_hz), [this]() { OnSampleTimer(); });
+  if (rig_sampler_) {
+    pose_timer_ = CreateActivationTimer(std::chrono::duration<double>(1.0 / pose_rate_hz_),
+                                        [this]() { OnPoseTimer(); });
+  }
   discovery_timer_ = CreateActivationTimer(std::chrono::duration<double>(discovery_period_s_),
                                            [this]() { OnDiscoveryTimer(); });
   report_timer_ = CreateActivationTimer(std::chrono::duration<double>(report_period_s_),
@@ -1771,9 +2119,13 @@ rclcpp::TimerBase::SharedPtr Cognitive3DNode::CreateActivationTimer(
 
 void Cognitive3DNode::BringDown(const std::string& reason) {
   sample_timer_.reset();
+  pose_timer_.reset();
   discovery_timer_.reset();
   report_timer_.reset();
   media_hold_timer_.reset();
+  // While tf still runs: the teardown clears its buffer, and a frame held for its pose would
+  // then find none at all.
+  FinishCameraHolds();
   TearDownSubscriptions();
   StopSession(reason);
   if (diagnostics_pub_) diagnostics_pub_->on_deactivate();
@@ -1806,11 +2158,14 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
   warned_event_before_session_ = false;
   event_properties_dropped_ = 0;
   warned_event_property_keys_.clear();
+  event_position_requests_ = 0;
+  event_position_fallbacks_ = 0;
   // Per session like every translator: the `seq` each sensor stamps its records
   // with counts from the session start, and a counter carried across a boundary
   // would put session N+1's first frame at seq 400.
   for (auto& capture : cameras_) capture->Reset();
   for (auto& capture : lidars_) capture->Reset();
+  camera_holds_finished_ = false;
   ResetPoseSamplingState();
   // Before Begin as well as after it: Begin makes the session active, and a record landing in
   // between would otherwise be placed against the previous session's anchor.
@@ -1860,6 +2215,9 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
         "c3d.ros.gaze_frame_convention",
         std::string(FrameConventionName(pose_sampler_->resolved_gaze_frame_convention())));
   }
+  // The pose stream's own rate. Nothing at all when it is off, so a session from a deployment
+  // that never asked for it is what it was before the stream existed.
+  if (rig_sampler_) session->SetProperty("c3d.ros.pose.rate_hertz", pose_rate_hz_);
   // Which sensors this session carries, and where each came from, so a stored
   // session answers "what was recording?" without the launch configuration beside
   // it -- the same reason `c3d.ros.gaze_frame` is recorded.
@@ -1877,6 +2235,14 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
       if (camera.stills()) {
         session->SetProperty(prefix + "codec", std::string("jpeg"));
         session->SetProperty(prefix + "jpeg_quality", camera.still_jpeg_quality);
+      } else if (camera.h264()) {
+        // As published: none of the encoder's settings apply, and nothing is resized.
+        session->SetProperty(prefix + "codec", std::string("h264"));
+        session->SetProperty(prefix + "keep", camera.keep);
+        session->SetProperty(prefix + "gop_stride", camera.gop_stride);
+        session->SetProperty(prefix + "tf_wait_seconds", camera.tf_wait_s);
+        session->SetProperty(prefix + "max_pose_age_seconds", camera.max_pose_age_s);
+        session->SetProperty(prefix + "frame", camera.frame);
       } else {
         session->SetProperty(prefix + "codec", std::string("h264"));
         session->SetProperty(prefix + "preset", camera.preset);
@@ -1891,6 +2257,7 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
       session->SetProperty(prefix + "vfov_degrees", camera.vfov_degrees);
       session->SetProperty(prefix + "fov_source", std::string(capture->fov_source()));
       session->SetProperty(prefix + "camera_info_topic", camera.camera_info_topic);
+      RecordCameraLens(*capture);
     }
     session->SetProperty("c3d.ros.cameras", names);
   }
@@ -1925,6 +2292,10 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
   const std::string identifier = participant_id.empty() ? c3d_config_.device_id : participant_id;
   session->SetParticipantId(identifier);
   ApplySessionIdentity("");
+  // Session-scoped like every property set after Begin, so every session start sets it again.
+  if (!lobby_id_.empty()) session->SetProperty(kLobbyIdProperty, lobby_id_);
+  // Only false is written: true is the platform's default, so a default session is unchanged.
+  if (!replay_gaze_show_vector_) session->SetProperty(kReplayGazeShowVectorProperty, false);
   // After Begin, always: End restores the properties to the Begin snapshot, so an arm set
   // before Begin would leak into the next session.
   if (reuse_remote_variables) ReapplyRemoteVariables(identifier);
@@ -2008,6 +2379,54 @@ void Cognitive3DNode::ReapplyRemoteVariables(const std::string& identifier) {
   } else if (reader) {
     RecordRemoteVariablesUnavailable(identifier);
   }
+}
+
+void Cognitive3DNode::ApplyLobbyId(const std::string& lobby) {
+  const std::string previous = lobby_id_;
+  lobby_id_ = lobby;
+  c3d::Session* session = runner_ && runner_->active() ? runner_->session() : nullptr;
+  if (session == nullptr) {
+    if (lobby == previous) return;
+    if (lobby.empty()) {
+      RCLCPP_INFO(get_logger(), "lobby_id cleared; sessions started from now record no lobby");
+    } else {
+      RCLCPP_INFO(get_logger(), "lobby_id set to '%s'; the next session records it",
+                  lobby.c_str());
+    }
+    return;
+  }
+  // `lobby_id_` is what the open session records: it was set at the session's start and at every
+  // change since. A property cannot be taken back off a session once sent, so a clear writes it
+  // empty, which Session Replay reads as no lobby; the platform keeps the last value written.
+  if (lobby.empty()) {
+    if (previous.empty()) return;
+    session->SetProperty(kLobbyIdProperty, std::string());
+    RCLCPP_INFO(get_logger(), "lobby_id cleared: session %s now records an empty %s, read as no "
+                "lobby", session->session_id().c_str(), kLobbyIdProperty);
+    return;
+  }
+  session->SetProperty(kLobbyIdProperty, lobby);
+  RCLCPP_INFO(get_logger(), "session %s records lobby '%s'", session->session_id().c_str(),
+              lobby.c_str());
+}
+
+void Cognitive3DNode::ApplyReplayGazeShowVector(bool show) {
+  const bool previous = replay_gaze_show_vector_;
+  replay_gaze_show_vector_ = show;
+  if (show == previous) return;
+  c3d::Session* session = runner_ && runner_->active() ? runner_->session() : nullptr;
+  if (session == nullptr) {
+    RCLCPP_INFO(get_logger(), "replay_gaze_show_vector set to %s; sessions started from now %s",
+                show ? "true" : "false",
+                show ? "record nothing for it" : "ask Session Replay not to draw the gaze ray");
+    return;
+  }
+  // The open session records `previous`: false since its start or the last change, or nothing
+  // while true. A property cannot be taken back off a session once sent and the platform keeps the
+  // last value written, so going back to true writes true rather than nothing.
+  session->SetProperty(kReplayGazeShowVectorProperty, show);
+  RCLCPP_INFO(get_logger(), "session %s records %s %s", session->session_id().c_str(),
+              kReplayGazeShowVectorProperty, show ? "true" : "false");
 }
 
 bool Cognitive3DNode::RemoteVariablesFetchEnabled() const {
@@ -2274,14 +2693,102 @@ void Cognitive3DNode::OnEvent(const cognitive3d_ros_msgs::msg::Event::SharedPtr 
   // stands and a property says so rather than the point quietly lying. Where the
   // robot is on ARRIVAL, stamped or not: a pose looked up at the stamp would be a
   // tf wait inside the node's one callback group.
+  //
+  // A publisher may name a frame of its own instead, with a point in it: a grasp is at the palm,
+  // not at the base. Looked up on arrival too, at tf's latest, so both placements are the same
+  // moment. One that cannot be honoured falls back to the robot rather than costing the event,
+  // and is COUNTED, as an unresolvable `gaze_frame` is: the event is still well formed and on the
+  // map, a metre from where it happened, and nothing else would say so.
+  //
+  // A transform whose stamp has stood still for longer than `event_frame_stale_after_s` is a
+  // broadcaster that stopped, and a point that is not a number is no place at all: both fall back
+  // and are counted the same way, because either way the event is on the map somewhere other than
+  // where its publisher said.
   c3d::Vec3 position;
-  if (pose_sampler_ == nullptr || !pose_sampler_->last_body_position(&position)) {
+  bool placed = false;
+  const auto& point = message->point;
+  const bool point_given = point.x != 0.0 || point.y != 0.0 || point.z != 0.0;
+  const bool point_finite =
+      std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
+  if (!message->frame_id.empty() || point_given) {
+    ++event_position_requests_;
+    if (message->frame_id.empty()) {
+      ++event_position_fallbacks_;
+      RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 10000,
+                           "event '%s' gives a point but no frame_id to read it in; it is placed "
+                           "where the robot is (%llu event(s) this session placed at the robot "
+                           "instead, counted in c3d.event_position_fallbacks)",
+                           message->name.c_str(),
+                           static_cast<unsigned long long>(event_position_fallbacks_));
+    } else if (!point_finite) {
+      ++event_position_fallbacks_;
+      RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 10000,
+                           "event '%s': its point in '%s' is not a finite number (%g, %g, %g); it "
+                           "is placed where the robot is (%llu event(s) this session placed at "
+                           "the robot instead, counted in c3d.event_position_fallbacks)",
+                           message->name.c_str(), message->frame_id.c_str(), point.x, point.y,
+                           point.z, static_cast<unsigned long long>(event_position_fallbacks_));
+    } else {
+      placed = PlaceEventAtFrame(message->name, /*from_diagnostics=*/false, message->frame_id,
+                                 c3d::Vec3{point.x, point.y, point.z}, &position);
+    }
+  }
+  if (!placed && (pose_sampler_ == nullptr || !pose_sampler_->last_body_position(&position))) {
     position = c3d::Vec3{};
     properties.emplace_back("c3d.position_unknown", true);
   }
   runner_->RecordEventAt(wire_time, message->name, position, properties,
                          message->dynamic_object_id);
   ++events_recorded_;
+}
+
+bool Cognitive3DNode::PlaceEventAtFrame(const std::string& event_name, bool from_diagnostics,
+                                        const std::string& frame, const c3d::Vec3& point,
+                                        c3d::Vec3* position) {
+  double stale_for_s = 0.0;
+  if (pose_sampler_ != nullptr &&
+      pose_sampler_->LookupEventPoint(frame, point, get_clock()->now(), position, &stale_for_s)) {
+    return true;
+  }
+  ++event_position_fallbacks_;
+  const char* named_by = from_diagnostics ? "diagnostics_frames frame" : "frame_id";
+  const bool stale = stale_for_s > 0.0;
+  // At most every 10 seconds for each source and reason, so a published event's warning never
+  // hides a diagnostics event's, or the other way round.
+  const double now_s = steady_clock_.now().seconds();
+  double& warned_at = event_frame_warned_at_[from_diagnostics ? 1 : 0][stale ? 1 : 0];
+  if (warned_at >= 0.0 && now_s - warned_at < 10.0) return false;
+  warned_at = now_s;
+  if (stale) {
+    const std::string reference = pose_sampler_->reference_frame_in_force();
+    RCLCPP_WARN(get_logger(), "%s",
+                Printf("event '%s': %s '%s' has had no new transform in '%s' for %.1fs, more "
+                       "than event_frame_stale_after_s (%.1fs); it is placed where the robot is "
+                       "(%llu event(s) this session placed at the robot instead, counted in "
+                       "c3d.event_position_fallbacks). Check that whatever broadcasts the frame "
+                       "is still running, and every link on its way to '%s': `ros2 run tf2_ros "
+                       "tf2_echo %s %s` shows the transform and its stamp.",
+                       event_name.c_str(), named_by, frame.c_str(), reference.c_str(),
+                       stale_for_s, sampler_config_.event_frame_stale_after_s,
+                       static_cast<unsigned long long>(event_position_fallbacks_),
+                       reference.c_str(), reference.c_str(), frame.c_str())
+                    .c_str());
+    return false;
+  }
+  const std::string reference =
+      pose_sampler_ != nullptr ? pose_sampler_->reference_frame_in_force() : std::string();
+  const std::string why =
+      reference.empty() ? "cannot be placed before the pose timeline has a reference frame"
+                        : "does not resolve in '" + reference + "'";
+  RCLCPP_WARN(get_logger(), "%s",
+              Printf("event '%s': %s '%s' %s; it is placed where the robot is (%llu event(s) "
+                     "this session placed at the robot instead, counted in "
+                     "c3d.event_position_fallbacks). Check the frame name against `ros2 run "
+                     "tf2_tools view_frames --wait-time 15`.",
+                     event_name.c_str(), named_by, frame.c_str(), why.c_str(),
+                     static_cast<unsigned long long>(event_position_fallbacks_))
+                  .c_str());
+  return false;
 }
 
 void Cognitive3DNode::OnEndSessionRequest(
@@ -2312,8 +2819,10 @@ std::optional<double> Cognitive3DNode::SessionEndOnWire() const {
 }
 
 void Cognitive3DNode::StopSession(const std::string& reason) {
+  FinishCameraHolds();
   // Before End: the runner must still take the last access units each encoder drains.
   StopCameraEncoders(cameras_);
+  RecordPoseStreamTotals();
   if (runner_) runner_->End(reason, SessionEndOnWire());
   session_from_activation_ = false;
   // The remembered request dies with the session it described. Every deliberate end comes through
@@ -2348,6 +2857,7 @@ LifecycleNodeInterface::CallbackReturn Cognitive3DNode::on_cleanup(
   action_topics_.clear();
   action_topics_logged_ = 0;
   pose_sampler_.reset();
+  rig_sampler_.reset();
   tf_buffer_.reset();
   tf_callback_group_.reset();
   runner_.reset();
@@ -2366,9 +2876,12 @@ LifecycleNodeInterface::CallbackReturn Cognitive3DNode::on_shutdown(
   // Shutdown can come straight from ACTIVE, without a deactivate, and a discovery tick left
   // running would subscribe everything again.
   sample_timer_.reset();
+  pose_timer_.reset();
   discovery_timer_.reset();
   report_timer_.reset();
   media_hold_timer_.reset();
+  // While tf still runs, as in BringDown.
+  FinishCameraHolds();
   TearDownSubscriptions();
   // An orderly end here is what stops the next process start from reporting
   // this session as having died abnormally.
@@ -2424,6 +2937,9 @@ void Cognitive3DNode::TearDownSubscriptions() {
   media_subscriptions_.clear();
   for (auto& kv : stats_) kv.second.subscribed = false;
   event_sub_.reset();
+  robot_description_sub_.reset();
+  // Read again at the next activation, from whatever publishes it then.
+  if (rig_sampler_) rig_sampler_->SetDescription(nullptr);
   StopTransformListener();
   // Its dynamic transforms go too, so a later activation never samples a pose from before this
   // one. tf2 keeps static transforms through a clear, which is what they are.
@@ -2638,6 +3154,14 @@ MediaEnvironment Cognitive3DNode::MakeMediaEnvironment() {
     return pose_sampler_ != nullptr &&
            pose_sampler_->LookupSensorPose(frame, stamp, position, rotation);
   };
+  environment.lookup_latest_pose = [this](const std::string& frame, c3d::Vec3* position,
+                                          c3d::Quat* rotation, double* transform_stamp_s) {
+    return pose_sampler_ != nullptr &&
+           pose_sampler_->LookupLatestSensorPose(frame, position, rotation, transform_stamp_s);
+  };
+  environment.pose_reference_ready = [this]() {
+    return pose_sampler_ != nullptr && !pose_sampler_->reference_frame_in_force().empty();
+  };
   environment.wire_time = [this](const rclcpp::Time& stamp) {
     // The clock rule, at the one point these two streams touch it: the message's
     // own stamp mapped into wall clock by its age. Under use_sim_time the stamp
@@ -2648,6 +3172,9 @@ MediaEnvironment Cognitive3DNode::MakeMediaEnvironment() {
   };
   environment.warn_once = [this](const std::string& text) {
     RCLCPP_WARN(get_logger(), "%s", text.c_str());
+  };
+  environment.info = [this](const std::string& text) {
+    RCLCPP_INFO(get_logger(), "%s", text.c_str());
   };
   environment.arrival_time = [this]() { return GateNow(); };
   environment.pose_wait_s = HeldRecords::kPoseHoldSeconds;
@@ -2717,18 +3244,32 @@ void Cognitive3DNode::DiscoverAndSubscribeMedia() {
     if (media_subscriptions_.count(key)) continue;
     const std::string type = type_on_graph(capture->config().topic);
     if (type.empty()) continue;
-    if (!IsCameraType(type)) {
-      refuse_type(key, capture->config().topic, type,
-                  "sensor_msgs/msg/Image and sensor_msgs/msg/CompressedImage");
+    if (!CameraTakesType(capture->config(), type)) {
+      const std::string taken = CameraTypesTaken(capture->config());
+      refuse_type(key, capture->config().topic, type, taken.c_str());
       continue;
     }
-    subscribe(key, capture->config().topic, type, capture->config().qos,
+    // A generic subscription loads the type's support library when it is created, so an h264
+    // camera whose type is not installed here would otherwise fail on every discovery tick.
+    if (capture->config().h264()) {
+      const std::string missing = MissingTypeSupport(type);
+      if (!missing.empty()) {
+        if (media_type_refusals_.insert(key).second) {
+          RCLCPP_ERROR(get_logger(), "camera.%s: %s. Nothing from %s is recorded.",
+                       capture->config().name.c_str(), missing.c_str(),
+                       capture->config().topic.c_str());
+        }
+        continue;
+      }
+    }
+    // An h264 camera's defaults are reliable and deep: a message lost costs its whole GOP.
+    subscribe(key, capture->config().topic, type, CameraQos(capture->config()),
               "camera." + capture->config().name);
   }
-  // A camera's CameraInfo, for its field of view. Not while the parameters are set, since they
-  // win; with no QoS override, so the subscription takes whatever its publisher offers.
+  // A camera's CameraInfo, for its lens and, while the parameters are unset, its field of view;
+  // with no QoS override, so the subscription takes whatever its publisher offers.
   for (const auto& capture : cameras_) {
-    if (!capture->wants_camera_info()) continue;
+    if (!capture->subscribes_camera_info()) continue;
     const std::string key = "camera_info:" + capture->config().name;
     if (media_subscriptions_.count(key)) continue;
     const std::string& topic = capture->config().camera_info_topic;
@@ -2753,6 +3294,31 @@ void Cognitive3DNode::DiscoverAndSubscribeMedia() {
     subscribe(key, capture->config().topic, type, QosOverride{}, "");
     if (media_subscriptions_.count(key)) RecordLidarTypeProperties(capture->config(), type);
   }
+}
+
+void Cognitive3DNode::RecordCameraLens(CameraCapture& capture) {
+  if (runner_ == nullptr || !runner_->active()) return;
+  CameraLens lens;
+  if (!capture.TakeLensToRecord(&lens)) return;
+  auto* session = runner_->session();
+  const std::string prefix = "c3d.ros.camera." + capture.config().name + ".";
+  session->SetProperty(prefix + "width_pixels", static_cast<double>(lens.width_pixels));
+  session->SetProperty(prefix + "height_pixels", static_cast<double>(lens.height_pixels));
+  session->SetProperty(prefix + "fx_pixels", lens.fx_pixels);
+  session->SetProperty(prefix + "fy_pixels", lens.fy_pixels);
+  session->SetProperty(prefix + "cx_pixels", lens.cx_pixels);
+  session->SetProperty(prefix + "cy_pixels", lens.cy_pixels);
+  // Always written, empty when the driver publishes none: a property left out would keep the
+  // previous lens's distortion beside the new intrinsics.
+  std::string coefficients;
+  for (const double value : lens.distortion_coefficients) {
+    char text[40];
+    std::snprintf(text, sizeof(text), "%.9g", value);
+    if (!coefficients.empty()) coefficients += ",";
+    coefficients += text;
+  }
+  session->SetProperty(prefix + "distortion_model", lens.distortion_model);
+  session->SetProperty(prefix + "distortion_coefficients", coefficients);
 }
 
 void Cognitive3DNode::RecordLidarTypeProperties(const LidarConfig& lidar,
@@ -2788,7 +3354,9 @@ void Cognitive3DNode::OnMediaMessage(const std::string& key,
   // session is open, and the first frame of the next one should carry it.
   if (key.rfind("camera_info:", 0) == 0) {
     for (const auto& capture : cameras_) {
-      if (capture->config().name == name) capture->HandleCameraInfo(message, media_environment_);
+      if (capture->config().name != name) continue;
+      capture->HandleCameraInfo(message, media_environment_);
+      RecordCameraLens(*capture);
     }
     return;
   }
@@ -2853,6 +3421,13 @@ void Cognitive3DNode::OnMessage(const std::string& topic,
     ctx.position_known = pose_sampler_->last_body_position(&ctx.body_position);
   }
   ctx.event_limiter = &event_limiter_;
+  // A translator's event at a frame (`diagnostics_frames`) is placed, refused and counted as a
+  // published event's `frame_id` is, in the same series.
+  ctx.place_at_frame = [this](const std::string& event_name, const std::string& frame,
+                              c3d::Vec3* position) {
+    ++event_position_requests_;
+    return PlaceEventAtFrame(event_name, /*from_diagnostics=*/true, frame, c3d::Vec3{}, position);
+  };
 
   translator->Translate(message, ctx, *runner_);
   ++stat.translated;
@@ -2880,6 +3455,8 @@ void Cognitive3DNode::ResetPoseSamplingState() {
   // counter it compares against, which is the only arrangement where one
   // Reset() cannot miss half of a decision.)
   if (pose_sampler_) pose_sampler_->Reset();
+  if (rig_sampler_) rig_sampler_->Reset();
+  next_pose_wire_ = 0.0;
   pose_samples_ = 0;
   pose_failures_ = 0;
   last_gaze_frame_warn_ = 0.0;
@@ -2913,7 +3490,9 @@ void Cognitive3DNode::OnSampleTimer() {
       properties = requested_session_properties_;
     }
     // Before End, as in StopSession: the runner must still take the last access units.
+    FinishCameraHolds();
     StopCameraEncoders(cameras_);
+    RecordPoseStreamTotals();
     runner_->End("ros_time_jumped_backwards", SessionEndOnWire());
     if (!StartSession(participant_id, /*reuse_remote_variables=*/true)) {
       RCLCPP_ERROR(get_logger(), "could not reopen a session after the backward clock jump");
@@ -2939,12 +3518,17 @@ void Cognitive3DNode::OnSampleTimer() {
   }
   const double steady_now = steady_clock_.now().seconds();
   std::string status;
+  // The frames events were placed at, looked up again on every tick, so one whose broadcaster
+  // stops between two events is seen to stop. On the ROS clock, as OnEvent's check is.
+  pose_sampler_->ObserveEventFrames(get_clock()->now());
   if (pose_sampler_->Sample(wire_time, *runner_, &status)) {
     ++pose_samples_;
-  } else if (pose_sampler_->holding_for_preferred_frame()) {
+  } else if (pose_sampler_->holding_for_preferred_frame() ||
+             pose_sampler_->holding_for_gaze_frame()) {
     // Bounded by reference_frame_grace_s, and not a failure: a pose was there
     // and was deliberately not taken. Counting it would put a fabricated
-    // `c3d.pose_failures` step at the start of every localised robot's session.
+    // `c3d.pose_failures` step at the start of every localised robot's session,
+    // and of every session whose gaze_frame's chain starts after the body's.
   } else if (pose_sampler_->last_sample_stale()) {
     ++pose_failures_;
     if (steady_now - last_pose_warn_ > 10.0) {
@@ -2989,6 +3573,97 @@ void Cognitive3DNode::OnSampleTimer() {
   RecordSelfTelemetry(wire_time);
 }
 
+void Cognitive3DNode::OnPoseTimer() {
+  if (runner_ == nullptr || !runner_->active() || rig_sampler_ == nullptr ||
+      pose_sampler_ == nullptr) {
+    return;
+  }
+  const double wire_time = WireNow();
+  // As OnSampleTimer: under `sim_time_on_wire` the rate is held on the wire's own timeline.
+  if (sim_time_on_wire_) {
+    const double period = 1.0 / pose_rate_hz_;
+    if (next_pose_wire_ > 0.0 && wire_time < next_pose_wire_ - 0.1 * period) return;
+    next_pose_wire_ = next_pose_wire_ > 0.0 && wire_time < next_pose_wire_ + period
+                          ? next_pose_wire_ + period
+                          : wire_time + period;
+  }
+  SessionRigSink sink(*runner_, &event_limiter_);
+  // In the reference frame once it resolves and, with a gaze_frame, once the wait for that frame is
+  // over too (PoseSampler::rig_reference_frame): a gaze_frame on an arm is in tf once the arm is.
+  // Then the rig's own start-of-session wait for its whole tree (TfRigSamplerConfig::
+  // start_settle_s) starts. Together they cover the links that are in tf by the time the gaze frame
+  // resolves (or its wait runs out), and those that join while the tree is still changing, each
+  // within start_settle_s of the last change and start_wait_limit_s at most; a link later than that
+  // is a manifest re-send. Cameras, lidar and frame-placed events do not wait for gaze_frame.
+  rig_sampler_->Tick(wire_time, pose_sampler_->rig_reference_frame(wire_time), sink);
+  for (const std::string& warning : rig_sampler_->TakeWarnings()) {
+    RCLCPP_WARN(get_logger(), "%s", warning.c_str());
+  }
+}
+
+void Cognitive3DNode::OnRobotDescription(const std::string& xml) {
+  if (rig_sampler_ == nullptr) return;
+  auto description = std::make_shared<UrdfDescription>();
+  std::string error;
+  if (!ParseUrdfDescription(xml, description.get(), &error)) {
+    // The parser's refusal names a joint or link at most, never the XML around it.
+    RCLCPP_WARN(get_logger(),
+                "pose stream: the robot description on /robot_description cannot be read (%s); "
+                "the rig is sent from tf alone",
+                error.c_str());
+    rig_sampler_->SetDescription(nullptr);
+    return;
+  }
+  const auto& current = rig_sampler_->description();
+  if (current && current->sha256 == description->sha256) return;
+  RCLCPP_INFO(get_logger(),
+              "pose stream: robot description read: %s. The rig's frames that are its links carry "
+              "their joints' names, types and limits; nothing else in it is kept or sent",
+              DescribeUrdf(*description).c_str());
+  rig_sampler_->SetDescription(std::move(description));
+}
+
+void Cognitive3DNode::FinishCameraHolds() {
+  if (runner_ == nullptr || !runner_->active() || runner_->session() == nullptr) return;
+  // The telemetry tick that would record what the flush counted comes after the session has
+  // ended, so the series of an h264 camera, and of any other camera that had frames held, are
+  // recorded here, once more, at the end.
+  // A second call in the same session (deactivate and shutdown finish the holds before the
+  // teardown, then StopSession does again) records a camera only if frames were held since.
+  std::vector<CameraCapture*> flushed;
+  for (const auto& capture : cameras_) {
+    if ((capture->config().h264() && !camera_holds_finished_) || capture->held() > 0) {
+      flushed.push_back(capture.get());
+    }
+    capture->FlushHeld(media_environment_, *runner_);
+  }
+  camera_holds_finished_ = true;
+  if (flushed.empty()) return;
+  const double wire_time = WireNow();
+  for (CameraCapture* capture : flushed) {
+    const CameraStats stats = capture->stats();
+    const std::string prefix = "c3d.camera." + capture->config().name + ".";
+    runner_->session()->RecordSensor(prefix + "frames", wire_time,
+                                     static_cast<double>(stats.frames));
+    runner_->session()->RecordSensor(prefix + "pose_failures", wire_time,
+                                     static_cast<double>(stats.pose_failures));
+    if (capture->config().h264()) {
+      RecordH264Series(*runner_->session(), *capture, stats, wire_time);
+    }
+  }
+}
+
+void Cognitive3DNode::RecordPoseStreamTotals() {
+  if (rig_sampler_ == nullptr || runner_ == nullptr || !runner_->active() ||
+      runner_->session() == nullptr || rig_sampler_->manifest_sends() == 0) {
+    return;
+  }
+  // The platform's name and spelling: the values sent again for a frame tf could not look up,
+  // summed over the session's samples.
+  runner_->session()->SetProperty("c3d.stream.pose.heldFrames",
+                                  static_cast<std::int64_t>(rig_sampler_->held_frames()));
+}
+
 void Cognitive3DNode::RecordSelfTelemetry(double wire_time) {
   if (runner_ == nullptr || runner_->session() == nullptr) return;
   // A member, not a function-local static: this node ships as a composable
@@ -3020,10 +3695,22 @@ void Cognitive3DNode::RecordSelfTelemetry(double wire_time) {
     session->RecordSensor("c3d.stale_poses", wire_time,
                           static_cast<double>(pose_sampler_->stale_transforms()));
   }
+  if (rig_sampler_) {
+    session->RecordSensor("c3d.pose.samples", wire_time,
+                          static_cast<double>(rig_sampler_->samples()));
+    session->RecordSensor("c3d.pose.held_frames", wire_time,
+                          static_cast<double>(rig_sampler_->held_frames()));
+  }
   session->RecordSensor("c3d.events_suppressed", wire_time,
                         static_cast<double>(event_limiter_.suppressed()));
   session->RecordSensor("c3d.event_properties_dropped", wire_time,
                         static_cast<double>(event_properties_dropped_));
+  // Only once a published event has asked for a position of its own, as `c3d.gaze_frame_failures`
+  // is only recorded with a `gaze_frame` set.
+  if (event_position_requests_ > 0) {
+    session->RecordSensor("c3d.event_position_fallbacks", wire_time,
+                          static_cast<double>(event_position_fallbacks_));
+  }
   if (pose_sampler_) {
     session->RecordSensor("c3d.localisation_jumps", wire_time,
                           static_cast<double>(pose_sampler_->relocalisation_jumps()));
@@ -3063,6 +3750,7 @@ void Cognitive3DNode::RecordSelfTelemetry(double wire_time) {
                           static_cast<double>(stats.dropped_replay));
     session->RecordSensor(prefix + "backward_stamps", wire_time,
                           static_cast<double>(stats.backward_stamps));
+    if (capture->config().h264()) RecordH264Series(*session, *capture, stats, wire_time);
     const auto rejected = too_large.find(capture->config().name);
     session->RecordSensor(prefix + "rejected_too_large", wire_time,
                           rejected == too_large.end() ? 0.0
@@ -3115,8 +3803,13 @@ void Cognitive3DNode::OnReportTimer() {
     const c3d::Stats st = runner_->session()->stats();
     const UploadHealth health = DescribeUploads(st, c3d_config_.retry_max_s);
     summary << "\n  session " << runner_->session()->session_id() << "  poses=" << pose_samples_
-            << " frame=" << (pose_sampler_ ? pose_sampler_->active_reference_frame() : "-")
-            << "  recorded=" << st.records_recorded << " dropped=" << st.records_dropped
+            << " frame=" << (pose_sampler_ ? pose_sampler_->active_reference_frame() : "-");
+    if (rig_sampler_) {
+      summary << "  rig=" << rig_sampler_->joints().size() << "/" << rig_sampler_->samples()
+              << " rig_held=" << rig_sampler_->held_frames()
+              << " rig_lost=" << rig_sampler_->frames_lost();
+    }
+    summary << "  recorded=" << st.records_recorded << " dropped=" << st.records_dropped
             << "  uploaded=" << st.chunks_uploaded << " spooled=" << st.spool_count
             << health.report;
     // Reported SEPARATELY, and neither claims the other's cause. `chunks_discarded` is

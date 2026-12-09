@@ -2,11 +2,33 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "c3d/scan_block.hpp"
 #include "c3d/sensor_blocks.hpp"
+#include "c3d/types.hpp"
+#include "pose_queue.hpp"
 
 namespace c3d {
+
+// One pose manifest entry as it goes on the wire: c3d::pose::Manifest with the two fields a
+// session fills in, each joint's `j` (its index) and the send's `firstSeq`.
+struct PoseJointRecord {
+  std::uint32_t j = 0;
+  std::string mesh_name;
+  Properties properties;
+};
+struct PoseManifestRecord {
+  std::string manifest_id;
+  std::string name;
+  std::string mesh;
+  std::string file_type;
+  std::string rigging_mapping_type;
+  std::vector<PoseJointRecord> joints;
+  std::string root;
+  Properties properties;
+  std::uint32_t first_seq = 0;
+};
 
 // The seven header fields every payload shares, at the same ordinals. Written out
 // once here and once per schema on the wire, because Cap'n Proto has no inheritance.
@@ -40,5 +62,14 @@ std::string SerializeCameraStills(const BinaryEnvelope& envelope,
 
 // The cameraId of a packed CameraPayload; empty when `packed` is not one.
 std::string CameraIdOfPayload(const std::string& packed);
+
+// A pose part carries manifests or blocks, never both, so this takes one
+// list or the other; `start_us` and `end_us` are the part's envelope times, 0 on a manifest
+// part. Unlike the camera and lidar payloads, a pose payload carries a `part`, numbered by the
+// pose upload queue. A property's int and double both travel as the schema's number.
+std::string SerializePosePayload(const BinaryEnvelope& envelope, std::uint32_t part,
+                                 const std::vector<PoseManifestRecord>& manifests,
+                                 const std::vector<pose::QueuedBlock>& blocks,
+                                 std::int64_t start_us, std::int64_t end_us);
 
 }  // namespace c3d

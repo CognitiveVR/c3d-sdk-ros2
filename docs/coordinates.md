@@ -10,14 +10,16 @@ frame, and the frame the gaze channel reports. The exact conversions are specifi
 At `sample_rate_hz` (30 by default) the node looks up `reference_frame` to `robot_frame` in tf,
 `map` to `base_link` by default, falling back to `odom`. It converts the pose into the scene's axes
 under `pose_convention` and records its position and rotation. This is the gaze channel, the spatial timeline Session Replay draws the robot
-from. Every event is placed at the robot body's position from the latest sample.
+from. Every event is placed at the robot body's position from the latest sample, unless its
+publisher names a frame to place it at ([Placing an event at a frame](recording.md#placing-an-event-at-a-frame)).
 
 Without a pose the session has no spatial timeline. A sample that finds no transform is counted in
 `c3d.pose_failures`, and the node warns every 10 seconds. doctor's `robot pose` check says which
 frames resolve before you launch.
 
-The robot can also be drawn as a Dynamic Object with a mesh of its own, `robot_dynamic_object`;
-see [Scenes](scenes.md).
+The robot can also be drawn with a model of its own: the scene version's `body` ego, with the pose
+stream on ([The robot's model](pose.md#the-robots-model)), or a Dynamic Object with a mesh of its
+own, `robot_dynamic_object` ([Scenes](scenes.md#the-robot-as-a-dynamic-object)).
 
 ## Choosing a pose convention
 
@@ -97,7 +99,7 @@ wait. An empty `reference_frame` is a deliberate fallback-only run: no wait, and
 ### Choosing the body frame
 
 `robot_frame` is the frame whose pose the node samples. The gaze channel reports it unless
-`gaze_frame` is set, every event is placed at it, and the robot's Dynamic Object is drawn at it.
+`gaze_frame` is set, every event is placed at it unless its publisher names another frame, and the robot's Dynamic Object is drawn at it.
 Choose the frame the robot's body is built around, normally `base_link`, the default.
 
 Many robots also have `base_footprint`, the body's position on the floor. It is a child of
@@ -201,8 +203,17 @@ record is still well formed. At configure the node logs the frame, the conventio
 inferred: read that line. The node also warns when a frame named like an optical frame is set to
 `body_forward_x`.
 
-A `gaze_frame` that does not resolve falls back to the body's pose for that sample, so the session
+A session's gaze path waits for `gaze_frame` to first resolve: until it does, for up to
+`reference_frame_grace_s` after the first body pose, the gaze channel records no sample, the
+Dynamic Object none, and an event placed at the robot carries `c3d.position_unknown`. A frame on a
+moving chain, such as a palm at the end of an arm, is in tf only once the chain's first joint
+states are, which can be seconds after the body. The pose stream's rig waits with it, so its
+first manifest has the arm in it. Nothing else waits for it: cameras, lidars and events placed at a
+frame of their own are posed in the reference frame from the moment it resolves, so a camera on a
+static chain from the reference frame records from the start and one on the arm once the arm is in
+tf. They wait only for `reference_frame` itself. After the wait, and once it has resolved, a
+`gaze_frame` that does not resolve falls back to the body's pose for that sample, so the session
 looks healthy with its viewpoint at floor level. The node counts those samples in
 `c3d.gaze_frame_failures` and warns every 10 seconds, and doctor's `gaze frame` check fails for a
-frame that does not resolve. Each session records `c3d.ros.gaze_frame` and the convention in force,
-`c3d.ros.gaze_frame_convention`.
+frame that does not resolve. Each session records `c3d.ros.gaze_frame` and the
+convention in force, `c3d.ros.gaze_frame_convention`.

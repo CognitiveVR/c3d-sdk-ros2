@@ -86,12 +86,13 @@ misplaced or filed under another project. `doctor` finds most of them before you
 | -- | -- |
 | [Install](docs/install.md) | Platforms, the prebuilt packages, a source build, containers |
 | [Quickstart](docs/quickstart.md) | From an installed SDK to a first session on the dashboard |
-| [Scenes](docs/scenes.md) | Getting a scene, exporting a Gazebo world, the robot as a Dynamic Object |
+| [Scenes](docs/scenes.md) | Getting a scene, exporting a Gazebo world, the robot's model as a `body` ego or a Dynamic Object |
 | [Configuration](docs/configuration.md) | Every parameter and environment variable |
 | [Sessions](docs/sessions.md) | The lifecycle, the session services, time, the spool, the report line, containers and systemd |
 | [Coordinates](docs/coordinates.md) | The pose convention, reference frames, the gaze channel |
 | [Recording](docs/recording.md) | The allowlist, sensor series, events, objectives, Nav2, health series |
 | [Camera and lidar](docs/camera-and-lidar.md) | Camera chunks, laser scans and point clouds, and what they cost |
+| [Pose stream](docs/pose.md) | Provisional: the robot's tf tree as a rig, off by default |
 | [Remote variables](docs/remote-variables.md) | Remote variables and A/B tests |
 | [Doctor and verification](docs/doctor-and-verification.md) | Every `doctor` check, and checking a stored session |
 | [Troubleshooting](docs/troubleshooting.md) | What goes wrong, by symptom |
@@ -111,7 +112,7 @@ own repository's `.claude/skills/`, which shares it with your team, or into `~/.
 yourself:
 
 ```bash
-git clone --depth 1 --branch v2.0.0 https://github.com/CognitiveVR/c3d-sdk-ros2.git /tmp/c3d-sdk-ros2
+git clone --depth 1 --branch v3.0.0 https://github.com/CognitiveVR/c3d-sdk-ros2.git /tmp/c3d-sdk-ros2
 mkdir -p .claude/skills
 cp -r /tmp/c3d-sdk-ros2/.claude/skills/integrate-cognitive3d-ros2 .claude/skills/
 ```

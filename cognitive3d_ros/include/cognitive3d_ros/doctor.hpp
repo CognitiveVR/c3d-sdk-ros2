@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "c3d/config.hpp"
+#include "c3d/h264_stream_sampler.hpp"
 #include "cognitive3d_ros/action_discovery.hpp"
 #include "cognitive3d_ros/media_config.hpp"
 #include "cognitive3d_ros/sensor_config.hpp"
@@ -473,6 +474,22 @@ struct PoseChannelFacts {
 };
 Check CheckPoseChannel(const PoseChannelFacts& facts);
 
+// The pose stream, the robot's tf tree as a rig, as doctor found it. Off by default, and then
+// one `ok` line saying so. On, it names the frames the rig would carry now and says that the
+// platform must take the stream: on a gateway without the pose route, pose parts are not dropped
+// but stay in the spool, are retried, and are deferred behind the other streams.
+struct PoseStreamFacts {
+  bool enabled = false;
+  double rate_hz = 0.0;
+  std::string robot_frame;
+  std::string manifest_id;
+  // Whether tf knows `robot_frame` at all, and the rig's frames, root first, as it stands.
+  bool robot_frame_known = false;
+  std::vector<std::string> frames;
+  std::size_t excluded = 0;
+};
+Check CheckPoseStream(const PoseStreamFacts& facts);
+
 // One configured camera or lidar, as doctor found it on the graph.
 //
 // A lidar's size is MEASURED rather than assumed: doctor encodes one real message
@@ -492,6 +509,11 @@ struct MediaSensorFacts {
   std::string type;  // as the graph reports it; empty when the topic is absent
   bool type_handled = false;
   std::string qos;    // the profile that was resolved, empty when it was not
+  // Why doctor could not subscribe to the topic, which the node could not either. For an h264
+  // camera, its type's support missing from this host, checked before subscribing as the node
+  // checks it at discovery (MissingTypeSupport, whose text names the line that installs it);
+  // otherwise what the subscription threw. Empty when it subscribed.
+  std::string subscribe_problem;
   std::string frame;  // the frame a pose will be looked up for, empty when unknown
   bool frame_resolves = false;
   bool sample_seen = false;
@@ -502,6 +524,16 @@ struct MediaSensorFacts {
   // read. `still_as_published` is whether the still is the published JPEG, sent as it came.
   bool stills = false;
   bool still_as_published = false;
+  // The camera is in mode h264. Its topic is SAMPLED rather than one message read: every message
+  // of the window goes through the parser the run uses into a c3d::H264StreamSampler, so the
+  // verdict covers what only a stream shows (parameter sets sent once, the keyframe interval,
+  // whole chunks). The window lasts until kH264MinCompleteGops GOPs have closed, or
+  // `h264_sample_cap_s`. prepared_width, prepared_height and encoded_bytes are not read.
+  bool h264 = false;
+  c3d::H264StreamReport h264_report;
+  // Messages the parser could not read, the first one's reason in encode_error.
+  std::uint64_t h264_unreadable = 0;
+  double h264_sample_cap_s = 0.0;
   int still_jpeg_quality = 0;
   // A camera's: what one sample prepares to, 0 by 0 when it could not be, and the
   // crf in force.
@@ -545,6 +577,22 @@ Check CheckCameraFov(const CameraFovFacts& facts);
 
 Check CheckMediaSensor(const MediaSensorFacts& facts);
 
+// How long doctor samples an h264 camera at most when C3D_DOCTOR_H264_SAMPLE_S is unset. Long
+// enough for two GOPs and the wait for the first IDR at a keyframe every 4.5 s, the slowest
+// camera this was sized on (2 x 4.5 + 4.5 = 13.5 s); a camera with 1 s GOPs is done in about 3 s,
+// since sampling stops once every h264 camera has kH264MinCompleteGops complete GOPs.
+constexpr double kDoctorH264SampleSeconds = 15.0;
+constexpr double kDoctorH264SampleMaxSeconds = 120.0;
+// C3D_DOCTOR_H264_SAMPLE_S's value (null when unset) as seconds. A value that is not a number
+// from 1 to kDoctorH264SampleMaxSeconds gives the default, and why in `problem`.
+double DoctorH264SampleSeconds(const char* value, std::string* problem);
+
+// The h264 cameras' share of the spool while the robot is offline, from their measured rates:
+// spool_max_bytes over their bytes per minute together, as the spool keeps a camera chunk
+// (c3d::kH264SpoolBytesPerByte). Visibility only, never a failure. Absent (an empty name) when
+// no h264 camera is configured.
+Check CheckH264Spool(const std::vector<MediaSensorFacts>& facts, std::uint64_t spool_max_bytes);
+
 // What the configured streams will cost, added up: a lidar's measured sample and a
 // camera's estimate, each at its `rate_hz`. WARN above this, because the only
 // limit is the configuration: nothing on the platform rate-limits a session's
@@ -559,6 +607,8 @@ struct CameraEncoderFacts {
   // Cameras that record video, and cameras in stills mode.
   std::size_t cameras = 0;
   std::size_t stills_cameras = 0;
+  // Cameras in mode h264, which send their publisher's H.264 and need no ffmpeg.
+  std::size_t h264_cameras = 0;
   std::string ffmpeg_path;
   // c3d::ProbeFfmpeg's answer: empty when it runs and lists libx264.
   std::string problem;

@@ -3,6 +3,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -36,6 +37,7 @@
 #include "cognitive3d_ros/pose_sampler.hpp"
 #include "cognitive3d_ros/qos_resolver.hpp"
 #include "cognitive3d_ros/sensor_config.hpp"
+#include "cognitive3d_ros/tf_rig_sampler.hpp"
 #include "cognitive3d_ros/session_runner.hpp"
 #include "cognitive3d_ros/topic_plan.hpp"
 #include "cognitive3d_ros/translators.hpp"
@@ -159,6 +161,20 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   const std::string& resolved_ffmpeg_path() const { return ffmpeg_path_; }
   // The described sensors, series included, as the node RESOLVED them.
   const std::vector<SensorConfig>& resolved_sensors() const { return sensor_configs_; }
+  // The pose stream as the node RESOLVED it: whether it is on, its rate, and the rig sampler's
+  // configuration -- the frame set's rules and the manifest's id, mesh and kinds.
+  bool resolved_pose_enabled() const { return pose_enabled_; }
+  double resolved_pose_rate_hz() const { return pose_rate_hz_; }
+  const TfRigSamplerConfig& resolved_rig_config() const { return rig_config_; }
+  bool resolved_pose_read_robot_description() const { return pose_read_robot_description_; }
+  // The robot description the rig is decorated from, or null: none read, the stream off, or the
+  // node not active.
+  std::shared_ptr<const UrdfDescription> robot_description() const {
+    return rig_sampler_ ? rig_sampler_->description() : nullptr;
+  }
+  // The pose stream's rig sampler, for its manifest sends and joints in the session, or null with
+  // the stream off or the node not configured. Read it from the thread that spins the node.
+  const TfRigSampler* rig_sampler() const { return rig_sampler_.get(); }
 
   // Types taken without an allowlist entry. Both carry a robot's most useful
   // events and neither has a topic name this SDK could guess -- `/battery_state`,
@@ -217,6 +233,9 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   // The `sensors` group, declared lazily as the camera group is. Runs after the allowlist is
   // read, because a sensor's series is the one its topic's rule names.
   bool LoadSensorConfig(std::string* error);
+  // The `pose.*` group. Runs after the cameras, lidars and described sensors, whose frames the
+  // rig tags with `c3d.kind`, and after `device_id`, which names the rig.
+  bool LoadPoseConfig(std::string* error);
   // The refusal for the first `<block>.<name>.<field>` override nothing reads, or empty: a name
   // `list` leaves out, or a field `<block>.<name>` does not declare. Asked once every listed
   // name's block is declared, so the declarations are the one list of a block's fields. For
@@ -235,6 +254,7 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   void DiscoverAndSubscribeMedia();
   // The half of a lidar's configuration its message type uses, and the type, into the open
   // session. Nothing without one.
+  void RecordCameraLens(CameraCapture& capture);
   void RecordLidarTypeProperties(const LidarConfig& lidar, const std::string& type);
   void OnMediaMessage(const std::string& key, const rclcpp::SerializedMessage& message);
   void OnMediaHoldTimer();
@@ -247,6 +267,20 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   // no topic at all.
   void WarnOnSuppressedSources();
   void OnSampleTimer();
+  // The pose stream's own tick, at `pose.rate_hz`, apart from the gaze timeline's.
+  void OnPoseTimer();
+  // One message on `/robot_description`: parsed, and the rig decorated from it, or from nothing
+  // when it cannot be read.
+  void OnRobotDescription(const std::string& xml);
+  // The pose stream's session totals, into the session about to end: every path to
+  // `SessionRunner::End` comes through here first.
+  void RecordPoseStreamTotals();
+  // Before a session ends, on every path that ends one: each camera's frames still held for their
+  // pose are posed now if tf can, or given up on by the camera's rules, so none is lost uncounted;
+  // and each h264 camera's series are recorded once more, since the next telemetry tick comes
+  // after the session. Deactivate and shutdown call it while tf still runs, then again through
+  // StopSession: the second call records a camera's series again only if it had frames held.
+  void FinishCameraHolds();
   // `participant_id` is the identity the platform draws A/B arms for and the session's
   // participant; empty means the node's device_id. A refusal this node can explain goes to
   // `refusal`.
@@ -259,6 +293,12 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   // runs on the sample timer, which must never wait on a socket.
   void ReapplyRemoteVariables(const std::string& identifier);
   bool RemoteVariablesFetchEnabled() const;
+  // A valid, trimmed `lobby_id` into force: recorded on the open session at once, if there is one,
+  // and on every session started after. Empty clears it.
+  void ApplyLobbyId(const std::string& lobby);
+  // `replay_gaze_show_vector` into force: written to the open session at once when it changes what
+  // that session records, and at the start of every later session it is false for.
+  void ApplyReplayGazeShowVector(bool show);
   void RecordRemoteVariablesUnavailable(const std::string& identifier);
   void StopSession(const std::string& reason);
 
@@ -269,6 +309,12 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
       const std::shared_ptr<cognitive3d_ros_msgs::srv::StartSession::Request> request,
       std::shared_ptr<cognitive3d_ros_msgs::srv::StartSession::Response> response);
   void OnEvent(const cognitive3d_ros_msgs::msg::Event::SharedPtr message);
+  // Where `point` in `frame` is, for an event named `event_name` placed there, or false when it is
+  // placed at the robot instead: counted in `event_position_fallbacks_` and warned about, naming
+  // the frame as a published event's `frame_id` or as a `diagnostics_frames` frame. The caller
+  // counts the request.
+  bool PlaceEventAtFrame(const std::string& event_name, bool from_diagnostics,
+                         const std::string& frame, const c3d::Vec3& point, c3d::Vec3* position);
   void OnEndSessionRequest(
       const std::shared_ptr<cognitive3d_ros_msgs::srv::EndSession::Request> request,
       std::shared_ptr<cognitive3d_ros_msgs::srv::EndSession::Response> response);
@@ -321,6 +367,14 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   std::thread tf_thread_;
   std::atomic<bool> tf_stop_{false};
   std::unique_ptr<PoseSampler> pose_sampler_;
+  // The pose stream. Built at configure when `pose.enabled`, over the same buffer, and null
+  // otherwise, which is the whole of "off": no timer, no manifest, no property.
+  bool pose_enabled_ = false;
+  double pose_rate_hz_ = 10.0;
+  TfRigSamplerConfig rig_config_;
+  std::unique_ptr<TfRigSampler> rig_sampler_;
+  // `pose.read_robot_description`: whether the rig is decorated from `/robot_description`.
+  bool pose_read_robot_description_ = true;
 
   std::map<std::string, rclcpp::GenericSubscription::SharedPtr> subscriptions_;
   // The first topic subscribed for each message type, for SharedSeriesWarning.
@@ -347,6 +401,9 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   std::vector<SensorConfig> sensor_configs_;
   std::vector<std::unique_ptr<CameraCapture>> cameras_;
   std::vector<std::unique_ptr<LidarCapture>> lidars_;
+  // Whether FinishCameraHolds has run in this session, so a second call does not record every
+  // h264 camera's final series twice: its pose age, taken per period, would end the session at 0.
+  bool camera_holds_finished_ = false;
   std::map<std::string, MediaSubscription> media_subscriptions_;
   // Built once at activate: the three callbacks a capture needs, all closing over
   // this node. Rebuilding them per message would allocate three std::functions on
@@ -361,12 +418,15 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   rclcpp::TimerBase::SharedPtr discovery_timer_;
   rclcpp::TimerBase::SharedPtr report_timer_;
   rclcpp::TimerBase::SharedPtr sample_timer_;
+  rclcpp::TimerBase::SharedPtr pose_timer_;
   // Retries camera frames and lidar scans held for their pose. Only while a sensor is configured.
   rclcpp::TimerBase::SharedPtr media_hold_timer_;
 
   rclcpp::Service<cognitive3d_ros_msgs::srv::StartSession>::SharedPtr start_session_srv_;
   rclcpp::Service<cognitive3d_ros_msgs::srv::EndSession>::SharedPtr end_session_srv_;
   rclcpp::Subscription<cognitive3d_ros_msgs::msg::Event>::SharedPtr event_sub_;
+  // Only while active, and only with the pose stream on and `pose.read_robot_description`.
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
   double last_event_warn_ = 0.0;
   // Per session: a stamp from before the session is said once, not once per event.
   bool warned_event_before_session_ = false;
@@ -375,6 +435,14 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   // Per session: `c3d.*` keys taken out of published events, and the keys already warned about.
   std::uint64_t event_properties_dropped_ = 0;
   std::set<std::string> warned_event_property_keys_;
+  // Per session: published events that asked for a position of their own (`frame_id`, or a
+  // `point`), and diagnostics events `diagnostics_frames` placed at a frame, and those placed at the
+  // robot instead because it could not be honoured.
+  std::uint64_t event_position_requests_ = 0;
+  std::uint64_t event_position_fallbacks_ = 0;
+  // When PlaceEventAtFrame last warned, on the steady clock, per source (a published event, a
+  // diagnostics event) and reason (unresolved, stale); negative for never.
+  double event_frame_warned_at_[2][2] = {{-1.0, -1.0}, {-1.0, -1.0}};
   // Per source, so a translator in a loop spends its own budget. Keyed by topic
   // for a translator event and by `~/events` for an externally published one.
   EventRateLimiter event_limiter_;
@@ -415,6 +483,13 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   std::string requested_session_name_;
   c3d::Properties requested_session_properties_;
   std::string requested_participant_id_;
+  // `lobby_id` as validated and trimmed; empty is no lobby. While a session is open, what it
+  // records. Touched only on the default callback group, like every parameter set.
+  std::string lobby_id_;
+  // `replay_gaze_show_vector`. While a session is open, false means that session records
+  // `c3d.replay.gaze.showVector` false; true means it records true or nothing. Touched only on the
+  // default callback group, like `lobby_id_`.
+  bool replay_gaze_show_vector_ = true;
   c3d::RemoteVariableSet last_remote_variables_;
   // Reads run here, never through the runner's transport: that one belongs to the worker.
   std::shared_ptr<c3d::IHttpGet> remote_variables_reader_;
@@ -440,6 +515,8 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   double last_self_telemetry_ = 0.0;
   // The wire time the next pose sample is due at under `sim_time_on_wire`; 0 is "now".
   double next_sample_wire_ = 0.0;
+  // The same, for the pose stream's tick.
+  double next_pose_wire_ = 0.0;
 };
 
 }  // namespace cognitive3d_ros

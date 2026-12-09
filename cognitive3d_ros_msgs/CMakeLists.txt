@@ -4,12 +4,13 @@ project(cognitive3d_ros_msgs)
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(builtin_interfaces REQUIRED)
+find_package(geometry_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   msg/Event.msg
   srv/StartSession.srv
   srv/EndSession.srv
-  DEPENDENCIES builtin_interfaces
+  DEPENDENCIES builtin_interfaces geometry_msgs
 )
 
 install(FILES LICENSE DESTINATION share/${PROJECT_NAME})

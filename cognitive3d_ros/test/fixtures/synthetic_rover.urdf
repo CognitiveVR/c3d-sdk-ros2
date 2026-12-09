@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A synthetic four-wheeled rover with a two-joint camera gimbal, written for these tests.
+     URDF 1.0 (no version attribute), CRLF line ends, six continuous joints: the wheels have no
+     <limit>, the gimbal joints a 0/0 one, and l2__Link keeps its double underscore. The meshes
+     do not exist: nothing here reads them. -->
+<robot name="synthetic-rover">
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://synthetic_rover_description/meshes/base_link.stl"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="l1_Link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://synthetic_rover_description/meshes/l1_link.stl"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="l2__Link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://synthetic_rover_description/meshes/l2__link.stl"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="r1_Link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://synthetic_rover_description/meshes/r1_link.stl"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="r2_Link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://synthetic_rover_description/meshes/r2_link.stl"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="arm1_Link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://synthetic_rover_description/meshes/arm1_link.stl"/>
+      </geometry>
+    </visual>
+  </link>
+  <link name="arm2_Link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://synthetic_rover_description/meshes/arm2_link.stl"/>
+      </geometry>
+    </visual>
+  </link>
+  <joint name="l1_Joint" type="continuous">
+    <origin xyz="0.05 0.065 0.015" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="l1_Link"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+  <joint name="l2_Joint" type="continuous">
+    <origin xyz="-0.05 0.065 0.015" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="l2__Link"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+  <joint name="r1_Joint" type="continuous">
+    <origin xyz="0.05 -0.065 0.015" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="r1_Link"/>
+    <axis xyz="0 -1 0"/>
+  </joint>
+  <joint name="r2_Joint" type="continuous">
+    <origin xyz="-0.05 -0.065 0.015" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="r2_Link"/>
+    <axis xyz="0 -1 0"/>
+  </joint>
+  <joint name="arm1_Joint" type="continuous">
+    <origin xyz="0.06 0 0.06" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="arm1_Link"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="0" upper="0" effort="0" velocity="0"/>
+  </joint>
+  <joint name="arm2_Joint" type="continuous">
+    <origin xyz="0.015 -0.02 0.03" rpy="0 0 0"/>
+    <parent link="arm1_Link"/>
+    <child link="arm2_Link"/>
+    <axis xyz="0 -1 0"/>
+    <limit lower="0" upper="0" effort="0" velocity="0"/>
+  </joint>
+</robot>

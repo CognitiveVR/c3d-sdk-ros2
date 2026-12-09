@@ -19,6 +19,12 @@ struct CameraConfig {
   // from video under the same camera id. Stills use none of rate_hz, preset, crf,
   // max_bitrate_kbps or replay_max_mb, and run no encoder. Every setting is validated in either
   // mode.
+  //
+  // "h264" (kH264Mode, h264_camera.hpp): the topic carries H.264 already encoded, by the camera or
+  // its driver, one access unit a message, and the access units are sent as published, with no
+  // decode, no encoder and no ffmpeg (docs/camera-and-lidar.md has the stream contract). It reads
+  // rate_hz (as the chunks' nominal rate only: nothing is rate gated), frame, the field of view,
+  // camera_info_topic, qos, keep, gop_stride, tf_wait_s and max_pose_age_s, and ignores the rest.
   std::string mode = "video";
   double rate_hz = 30.0;
   // Stills a second in stills mode, above 0 and at most kMaxStillRateHz.
@@ -58,12 +64,46 @@ struct CameraConfig {
   // of view frame by frame.
   std::string camera_info_topic;
   QosOverride qos;
+  // h264 only. "all" sends every access unit; "keyframes" only the IDRs, each a chunk of one frame.
+  std::string keep = "all";
+  // h264 only. Sends one GOP in this many, from 1 (every GOP) to kMaxGopStride, dropping the
+  // others whole.
+  int gop_stride = 1;
+  // h264 only. How long a frame is held for tf to have its frame's pose at the frame's stamp, in
+  // seconds on the tf buffer's clock, from 0 (not held) to kMaxTfWaitSeconds.
+  double tf_wait_s = 0.2;
+  // h264 only. A frame tf could not pose at its stamp within tf_wait_s is recorded with the newest
+  // pose tf has for its frame, as long as that pose is at most this old: the frame's arrival less
+  // the transform's stamp, both on the tf buffer's clock, never below 0. Otherwise it is dropped,
+  // and with it the rest of its GOP. 0 takes no newest pose at all. At most kMaxPoseAgeSeconds.
+  double max_pose_age_s = 0.5;
 
   bool fov_set() const { return hfov_degrees != 0.0 || vfov_degrees != 0.0; }
   bool stills() const { return mode == "stills"; }
+  // Sends H.264 its publisher encoded, as published.
+  bool h264() const;
+  // Records H.264 it encodes itself, and so needs ffmpeg.
+  bool video() const { return mode == "video"; }
   // The rate the camera's rate gate admits messages at.
   double gate_rate_hz() const { return stills() ? still_rate_hz : rate_hz; }
 };
+
+constexpr int kMaxGopStride = 1000;
+// tf_wait_s holds a frame on the node's callback thread's queue, not the thread itself, but every
+// frame held is memory and the session's latency; a second is far past any tf chain's lag.
+constexpr double kMaxTfWaitSeconds = 1.0;
+constexpr double kMaxPoseAgeSeconds = 10.0;
+// An h264 camera's subscription depth when its qos.depth is unset: two seconds of frames at
+// rate_hz, and never fewer than this. One message lost to a shallow queue costs its whole GOP.
+constexpr int kMinH264QueueDepth = 60;
+// An h264 camera's QoS where its own qos.* leave a field unset: reliable, keep_last, and
+// kMinH264QueueDepth or two seconds of frames at rate_hz, whichever is more. Every other field as
+// `camera.qos` sets it, and nothing changed for a camera in another mode.
+QosOverride CameraQos(const CameraConfig& camera);
+// Whether a frame id names an optical frame by the usual convention (REP 103's `_optical` suffix,
+// or "optical" anywhere in it). Session Replay takes a camera's viewing axis from its frame's
+// name: an optical frame looks along +z, any other along +x.
+bool LooksLikeOpticalFrame(const std::string& frame_id);
 
 // Each still is a record of its own on the platform, so a stills camera is rate limited harder
 // than a video one.
@@ -155,6 +195,13 @@ std::string ValidateLidarConfig(const LidarConfig& lidar);
 // configured: a topic's type is a fact, and asking an operator to restate it is
 // asking them to get it wrong.
 bool IsCameraType(const std::string& type);
+// Whether a camera in `camera`'s mode takes `type`: an h264 camera takes the types H264CameraTypes
+// names, the other modes Image and CompressedImage. And the sentence naming them, for a refusal.
+bool CameraTakesType(const CameraConfig& camera, const std::string& type);
+std::string CameraTypesTaken(const CameraConfig& camera);
+// "" when the C++ type support of `type` ("pkg/msg/Type") loads on this host, which a generic
+// subscription to it needs at runtime; otherwise what is missing and the line that installs it.
+std::string MissingTypeSupport(const std::string& type);
 bool IsLidarType(const std::string& type);
 
 }  // namespace cognitive3d_ros
