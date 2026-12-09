@@ -200,9 +200,12 @@ bool ParseH264Sps(const std::string& nal, H264Sps* out, std::string* why) {
   }
   const std::uint64_t full_w = (static_cast<std::uint64_t>(width_mbs) + 1) * 16;
   const std::uint64_t full_h = (static_cast<std::uint64_t>(height_units) + 1) * 16 * field_factor;
-  const std::uint64_t crop_w = static_cast<std::uint64_t>(crop_x) * (left + right);
-  const std::uint64_t crop_h = static_cast<std::uint64_t>(crop_y) * (top + bottom);
-  if (crop_w >= full_w || crop_h >= full_h) return fail("frame_crop_offsets (crops everything)");
+  std::uint64_t crop_w = 0, crop_h = 0;
+  if (cropping) {
+    crop_w = static_cast<std::uint64_t>(crop_x) * (static_cast<std::uint64_t>(left) + right);
+    crop_h = static_cast<std::uint64_t>(crop_y) * (static_cast<std::uint64_t>(top) + bottom);
+    if (crop_w >= full_w || crop_h >= full_h) return fail("frame_crop_offsets (crops everything)");
+  }
   sps.width = static_cast<std::uint32_t>(full_w - crop_w);
   sps.height = static_cast<std::uint32_t>(full_h - crop_h);
   *out = sps;

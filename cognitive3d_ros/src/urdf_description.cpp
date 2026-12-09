@@ -7,6 +7,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <string_view>
 #include <system_error>
 
 #include "c3d/sha256.hpp"
@@ -27,9 +28,9 @@ bool HasPositionLimits(const std::string& type) {
 // A limit's text as a number: optional surrounding whitespace and a leading '+', then the
 // shortest-round-trip grammar, in the C locale whatever the process's locale says. "inf" reads
 // as unbounded; NaN is not a limit.
-bool ParseNumber(const char* text, double* out) {
-  const char* begin = text;
-  const char* end = text + std::strlen(text);
+bool ParseNumber(std::string_view text, double* out) {
+  const char* begin = text.data();
+  const char* end = begin + text.size();
   while (begin < end && std::strchr(" \t\r\n", *begin) != nullptr) ++begin;
   while (end > begin && std::strchr(" \t\r\n", *(end - 1)) != nullptr) --end;
   if (begin < end && *begin == '+') ++begin;
@@ -53,7 +54,7 @@ bool ReadLimits(const tinyxml2::XMLElement* limit, const std::string& version, U
   const bool positional = HasPositionLimits(joint->type);
   UrdfLimits& limits = joint->limits;
   // Reads `name` into `*value` when present. False only for a value that is not a number.
-  const auto read = [&](const char* name, double* value, bool* present) {
+  const auto read_attribute = [&](const char* name, double* value, bool* present) {
     const char* text = limit->Attribute(name);
     *present = text != nullptr;
     if (text == nullptr) return true;
@@ -65,7 +66,10 @@ bool ReadLimits(const tinyxml2::XMLElement* limit, const std::string& version, U
   if (positional) {
     double lower = 0.0, upper = 0.0;
     bool has_lower = false, has_upper = false;
-    if (!read("lower", &lower, &has_lower) || !read("upper", &upper, &has_upper)) return false;
+    if (!read_attribute("lower", &lower, &has_lower) ||
+        !read_attribute("upper", &upper, &has_upper)) {
+      return false;
+    }
     if (v12 && (!has_lower || !has_upper)) {
       return Fail(error, where + ": a " + joint->type + " joint in URDF 1.2 gives both <limit " +
                              "lower> and <limit upper>");
@@ -79,10 +83,10 @@ bool ReadLimits(const tinyxml2::XMLElement* limit, const std::string& version, U
   // without end, and a 0/0 written on one is not a joint that cannot move.
 
   double effort = UrdfLimits::kInf, velocity = UrdfLimits::kInf;
-  if (!read("effort", &effort, &present)) return false;
+  if (!read_attribute("effort", &effort, &present)) return false;
   if (!present && !v12) return Fail(error, where + ": <limit> has no effort, which URDF " +
                                                version + " requires");
-  if (!read("velocity", &velocity, &present)) return false;
+  if (!read_attribute("velocity", &velocity, &present)) return false;
   if (!present && !v12) return Fail(error, where + ": <limit> has no velocity, which URDF " +
                                                version + " requires");
   limits.effort = effort;
@@ -92,9 +96,9 @@ bool ReadLimits(const tinyxml2::XMLElement* limit, const std::string& version, U
     double acceleration = UrdfLimits::kInf, deceleration = UrdfLimits::kInf,
            jerk = UrdfLimits::kInf;
     bool has_deceleration = false;
-    if (!read("acceleration", &acceleration, &present) ||
-        !read("deceleration", &deceleration, &has_deceleration) ||
-        !read("jerk", &jerk, &present)) {
+    if (!read_attribute("acceleration", &acceleration, &present) ||
+        !read_attribute("deceleration", &deceleration, &has_deceleration) ||
+        !read_attribute("jerk", &jerk, &present)) {
       return false;
     }
     limits.acceleration = acceleration;
