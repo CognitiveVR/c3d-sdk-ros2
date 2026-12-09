@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 
 #include <nlohmann/json.hpp>
@@ -15,6 +16,7 @@
 #include "c3d/environment.hpp"
 #include "c3d/version.hpp"
 #include "c3d/wall_clock.hpp"
+#include "cognitive3d_ros/h264_camera.hpp"
 #include "cognitive3d_ros/media_config.hpp"
 #include "cognitive3d_ros/qos_resolver.hpp"
 #include <sstream>
@@ -92,6 +94,11 @@ std::string Fixed(double value, int places) {
   std::ostringstream out;
   out << std::fixed << std::setprecision(places) << value;
   return out.str();
+}
+
+// Two figures or so, as the stream sampler prints its own: 0.75, 2.1, 45.
+std::string Figure(double value) {
+  return Fixed(value, std::fabs(value) < 1.0 ? 2 : std::fabs(value) < 10.0 ? 1 : 0);
 }
 
 const char* Label(Severity severity) {
@@ -1346,6 +1353,38 @@ double TiltDegrees(double qx, double qy, double qz, double qw) {
 
 bool CarriesTilt(double qx, double qy) { return qx != 0.0 || qy != 0.0; }
 
+Check CheckPoseStream(const PoseStreamFacts& facts) {
+  const char* kName = "pose stream";
+  if (!facts.enabled) {
+    return {kName, Severity::kOk, "off (pose.enabled is false); nothing is sent on it", ""};
+  }
+  std::ostringstream joined;
+  for (std::size_t i = 0; i < facts.frames.size() && i < 20; ++i) {
+    joined << (i ? ", " : "") << facts.frames[i];
+  }
+  if (facts.frames.size() > 20) joined << ", ... (" << (facts.frames.size() - 20) << " more)";
+  const std::string platform =
+      "Provisional: only a platform that accepts the pose stream takes it. On a gateway without "
+      "the pose route, pose parts are not dropped: they stay in the spool, are retried, and are "
+      "deferred behind the other streams on an interval of up to an hour.";
+  if (!facts.robot_frame_known) {
+    return {kName, Severity::kAdvisory,
+            "on, at " + Fixed(facts.rate_hz, 2) + " Hz, and tf has no frame '" + facts.robot_frame +
+                "' yet, so the rig has no root",
+            "Fine while the robot is starting up: the rig is sent from the first tick the body "
+            "resolves, and frames join as they appear. " + platform};
+  }
+  return {kName, Severity::kOk,
+          "on, at " + Fixed(facts.rate_hz, 2) + " Hz, rig '" + facts.manifest_id + "' of " +
+              std::to_string(facts.frames.size()) + " frame(s) under " + facts.robot_frame +
+              " now: " + joined.str() +
+              (facts.excluded > 0 ? "; " + std::to_string(facts.excluded) + " excluded" : "") +
+              "; its model is the scene version's body ego, drawn when the ego's nodes name "
+              "every frame. " +
+              platform,
+          ""};
+}
+
 Check CheckPoseChannel(const PoseChannelFacts& facts) {
   const char* kName = "pose channel";
   const char* kSkipped = "pose channel (NOT CHECKED)";
@@ -1436,19 +1475,22 @@ CameraConfig SizedCamera(const MediaSensorFacts& facts) {
 // A lidar's measured sample, or a camera's estimate, at its rate; 0 when there is neither.
 double SensorBytesPerSecond(const MediaSensorFacts& facts) {
   if (!facts.sample_seen) return 0.0;
-  if (facts.kind == "camera" && !facts.stills) {
+  // Measured over the sample: its mean bitrate, 0 while it is not measured.
+  if (facts.kind == "camera" && facts.h264) return facts.h264_report.bitrate_bit_s / 8.0;
+  if (facts.kind == "camera" && !facts.stills && !facts.h264) {
     return CameraBytesPerSecond(SizedCamera(facts), facts.prepared_width, facts.prepared_height);
   }
   return static_cast<double>(facts.encoded_bytes) * facts.rate_hz;
 }
 
+// In decimal units, as an h264 camera's report gives its chunks and its MB a minute, so that one
+// MB means one thing throughout doctor's output. A size in binary units is labelled MiB.
 std::string Bytes(std::uint64_t n) {
   std::ostringstream os;
-  if (n >= 1024 * 1024) {
-    os << std::fixed << std::setprecision(1) << static_cast<double>(n) / (1024.0 * 1024.0)
-       << " MB";
-  } else if (n >= 1024) {
-    os << std::fixed << std::setprecision(1) << static_cast<double>(n) / 1024.0 << " KB";
+  if (n >= 1000 * 1000) {
+    os << std::fixed << std::setprecision(1) << static_cast<double>(n) / 1e6 << " MB";
+  } else if (n >= 1000) {
+    os << std::fixed << std::setprecision(1) << static_cast<double>(n) / 1e3 << " KB";
   } else {
     os << n << " B";
   }
@@ -1473,9 +1515,26 @@ Check CheckMediaSensor(const MediaSensorFacts& facts) {
   if (!facts.type_handled) {
     check.severity = Severity::kFatal;
     check.detail = facts.topic + " is " + facts.type + ", which this SDK does not handle";
-    check.remedy = facts.kind == "camera"
-                       ? "a camera takes sensor_msgs/msg/Image or sensor_msgs/msg/CompressedImage"
-                       : "a lidar takes sensor_msgs/msg/LaserScan or sensor_msgs/msg/PointCloud2";
+    if (facts.kind == "camera") {
+      const std::vector<std::string>& types = H264CameraTypes();
+      std::string h264_types;
+      for (std::size_t i = 0; i < types.size(); ++i) {
+        h264_types += (i == 0 ? "" : i + 1 == types.size() ? " or " : ", ") + types[i];
+      }
+      check.remedy = "a camera in mode video or stills takes sensor_msgs/msg/Image or "
+                     "sensor_msgs/msg/CompressedImage, and one in mode " + std::string(kH264Mode) +
+                     " takes H.264 as " + h264_types;
+    } else {
+      check.remedy = "a lidar takes sensor_msgs/msg/LaserScan or sensor_msgs/msg/PointCloud2";
+    }
+    return check;
+  }
+  if (!facts.subscribe_problem.empty()) {
+    check.severity = Severity::kFatal;
+    check.detail = facts.topic + " [" + facts.type + "] cannot be subscribed to: " +
+                   facts.subscribe_problem;
+    check.remedy = "the node cannot subscribe to it either, so nothing from this " + facts.kind +
+                   " would be recorded. Fix what is named above, then run doctor again.";
     return check;
   }
   if (facts.frame.empty()) {
@@ -1506,6 +1565,74 @@ Check CheckMediaSensor(const MediaSensorFacts& facts) {
     return check;
   }
   const bool camera = facts.kind == "camera";
+  if (camera && facts.h264) {
+    const c3d::H264StreamReport& report = facts.h264_report;
+    std::ostringstream detail;
+    detail << facts.topic << " [" << facts.type << "] qos=" << facts.qos
+           << " frame=" << facts.frame << ", h264 sent as published, sampled for up to "
+           << Figure(facts.h264_sample_cap_s) << " s:\n"
+           << c3d::FormatH264StreamReport(report, facts.name);
+    if (facts.h264_unreadable > 0) {
+      detail << "  FAIL " << facts.h264_unreadable << " message(s) could not be read: "
+             << facts.encode_error << "\n";
+    }
+    check.detail = detail.str();
+    check.detail.pop_back();  // the report's last newline: Render ends the line
+    const bool parameter_sets_missing =
+        report.parameter_sets == c3d::H264ParameterSetPlacement::kMissing;
+    // Parameter sets that went by before the sample are within the contract, and no sample tells
+    // them from parameter sets never sent (the sampler leaves the item unchecked): a note, saying
+    // what it costs and how to find out.
+    std::string parameter_sets_note =
+        "the IDRs sampled refer to an SPS and PPS that nothing before them in the sample carried. "
+        "The contract allows a camera to send them once, at its start, and that is what a camera "
+        "started before doctor subscribed looks like; but no sample, however long, can tell it "
+        "from a camera that never sends them, since one that sends them once does not send them "
+        "again. Sent once, the node records this camera only when it is running before the "
+        "camera starts; never sent, not at all. To tell which, start doctor first and the camera "
+        "while it samples. To be safe either way, have the encoder repeat them on every IDR (x264 "
+        "repeat-headers, GStreamer h264parse config-interval=-1).";
+    if (report.contract_failed || facts.h264_unreadable > 0) {
+      check.severity = Severity::kFatal;
+      check.remedy =
+          "the camera sends what the H.264 input refuses, so the node drops it, with the rest of "
+          "each GOP it is in (a stream with B-frames sends nothing at all). See \"What the stream "
+          "must be\" in docs/camera-and-lidar.md.";
+      if (parameter_sets_missing) {
+        parameter_sets_note[0] = 'T';
+        check.remedy += " " + parameter_sets_note;
+      }
+    } else {
+      if (parameter_sets_missing) {
+        check.severity = Severity::kAdvisory;
+        check.remedy = parameter_sets_note;
+      }
+      if (!report.warnings.empty()) {
+        check.severity = Severity::kAdvisory;
+        // A remedy begins in lower case, as every other does; after the note, a sentence. The
+        // ~1 s advice only where the report gives it: an HD stream with keyframes far apart.
+        check.remedy +=
+            std::string(check.remedy.empty() ? "the" : " The") +
+            " stream is taken as it is: these are what it costs. Session Replay downloads a "
+            "whole chunk, one keyframe interval, before it shows any frame of it, so " +
+            (report.hd_keyframe_advice
+                 ? "for HD set the camera's keyframe interval to about 1 s"
+                 : "a shorter keyframe interval or a lower bitrate makes seeks quicker") +
+            ". See \"What the stream costs\" in docs/camera-and-lidar.md.";
+      } else if (!report.enough) {
+        check.severity = Severity::kAdvisory;
+      }
+    }
+    if (!report.enough && check.severity != Severity::kFatal) {
+      check.remedy += std::string(check.remedy.empty() ? "" : " ") +
+                      "Fewer than " + std::to_string(c3d::kH264MinCompleteGops) +
+                      " complete GOPs arrived while doctor sampled, so the figures are "
+                      "PROVISIONAL: set C3D_DOCTOR_H264_SAMPLE_S to more than three of the "
+                      "camera's keyframe intervals, in seconds (at most " +
+                      Figure(kDoctorH264SampleMaxSeconds) + "), and run doctor again.";
+    }
+    return check;
+  }
   if (camera ? facts.prepared_width == 0 : facts.encoded_bytes == 0) {
     check.severity = Severity::kFatal;
     check.detail = std::string("a sample arrived and could not be ") +
@@ -1545,8 +1672,8 @@ Check CheckMediaSensor(const MediaSensorFacts& facts) {
     if (facts.max_bitrate_kbps > 0) detail << ", capped by max_bitrate_kbps";
     detail << ", by a model fitted to recorded footage; not measured on this camera); chunks of "
            << chunk_s << " s, about " << Bytes(static_cast<std::uint64_t>(per_second * chunk_s))
-           << " each (sized to stay under "
-           << Bytes(static_cast<std::uint64_t>(kCameraChunkTargetBytes)) << "); ";
+           << " each (sized to stay under " << Figure(kCameraChunkTargetBytes / (1024.0 * 1024.0))
+           << " MiB); ";
     if (facts.max_bitrate_kbps > 0) {
       detail << "the bitrate is capped at max_bitrate_kbps " << facts.max_bitrate_kbps;
     } else if (ReplayNeedsBitrateCap(sized, facts.prepared_width, facts.prepared_height)) {
@@ -1746,8 +1873,10 @@ Check CheckMediaBandwidth(const std::vector<MediaSensorFacts>& facts) {
 Check CheckCameraEncoder(const CameraEncoderFacts& facts) {
   if (facts.cameras == 0) {
     return {"camera encoder (NOT CHECKED)", Severity::kOk,
-            std::string(facts.stills_cameras > 0 ? "every camera records stills"
-                                                 : "no camera is configured") +
+            std::string(facts.h264_cameras > 0
+                            ? "no camera encodes video (stills, or H.264 passed through)"
+                        : facts.stills_cameras > 0 ? "every camera records stills"
+                                                   : "no camera is configured") +
                 ", so nothing runs " + facts.ffmpeg_path,
             ""};
   }
@@ -1755,6 +1884,67 @@ Check CheckCameraEncoder(const CameraEncoderFacts& facts) {
     return CameraEncoderRefused(FfmpegProblem(facts.ffmpeg_path, facts.problem));
   }
   return {"camera encoder", Severity::kOk, facts.ffmpeg_path + ": " + facts.version, ""};
+}
+
+double DoctorH264SampleSeconds(const char* value, std::string* problem) {
+  if (value == nullptr) return kDoctorH264SampleSeconds;
+  const std::string text = value;
+  char* end = nullptr;
+  const double seconds = text.empty() ? 0.0 : std::strtod(text.c_str(), &end);
+  if (text.empty() || end == nullptr || *end != '\0' || !std::isfinite(seconds) ||
+      seconds < 1.0 || seconds > kDoctorH264SampleMaxSeconds) {
+    if (problem != nullptr) {
+      *problem = "C3D_DOCTOR_H264_SAMPLE_S is '" + text + "', not a number of seconds from 1 to " +
+                 Figure(kDoctorH264SampleMaxSeconds) + "; the h264 cameras were sampled for up "
+                 "to the default " + Figure(kDoctorH264SampleSeconds) + " s";
+    }
+    return kDoctorH264SampleSeconds;
+  }
+  return seconds;
+}
+
+Check CheckH264Spool(const std::vector<MediaSensorFacts>& facts, std::uint64_t spool_max_bytes) {
+  Check check;
+  double bytes_per_minute = 0.0;
+  std::vector<std::string> rates;
+  std::vector<std::string> unmeasured;
+  bool other_media = false;
+  for (const MediaSensorFacts& sensor : facts) {
+    if (sensor.kind == "camera" && sensor.h264) {
+      const double mb_per_minute = sensor.h264_report.mb_per_minute;
+      if (sensor.sample_seen && mb_per_minute > 0.0) {
+        bytes_per_minute += mb_per_minute * 1e6;
+        rates.push_back(sensor.name + " " + Figure(mb_per_minute) + " MB");
+      } else {
+        unmeasured.push_back(sensor.name);
+      }
+    } else if (SensorBytesPerSecond(sensor) > 0.0) {
+      other_media = true;
+    }
+  }
+  if (rates.empty() && unmeasured.empty()) return check;
+  check.name = "h264 cameras/spool";
+  const std::string spool_mb = std::to_string(spool_max_bytes / (1024 * 1024));
+  if (rates.empty()) {
+    check.name += " (NOT CHECKED)";
+    check.detail = "no h264 camera's rate was measured (" + Joined(unmeasured, ", ") +
+                   "), so their share of the " + spool_mb + " MiB spool is not known";
+    return check;
+  }
+  const double minutes = static_cast<double>(spool_max_bytes) /
+                         (bytes_per_minute * c3d::kH264SpoolBytesPerByte);
+  check.detail =
+      "while the robot is offline, spool_max_mb " + spool_mb + " keeps the last " +
+      Figure(minutes) + " min of the h264 cameras' video (" + Joined(rates, ", ") +
+      " a minute, and a third more than that on disk, as base64)";
+  if (!unmeasured.empty()) {
+    check.detail += ", less with " + Joined(unmeasured, ", ") + ", not measured";
+  }
+  check.detail +=
+      ". At its cap the spool evicts the oldest camera and lidar chunks first, before any pose, "
+      "gaze or event" +
+      std::string(other_media ? "; the other cameras and lidars share those minutes" : "");
+  return check;
 }
 
 std::string Render(const std::vector<Check>& checks, const std::string& runtime) {
@@ -1769,8 +1959,15 @@ std::string Render(const std::vector<Check>& checks, const std::string& runtime)
   std::size_t width = 0;
   for (const auto& check : checks) width = std::max(width, check.name.size());
   for (const auto& check : checks) {
+    // A detail of several lines (an h264 camera's stream report) continues under the remedy's
+    // indent.
+    std::string detail = check.detail;
+    for (std::size_t at = detail.find('\n'); at != std::string::npos;
+         at = detail.find('\n', at + 1)) {
+      detail.insert(at + 1, "         ");
+    }
     out << "  [" << Label(check.severity) << "] " << check.name
-        << std::string(width - check.name.size(), ' ') << "  " << check.detail << "\n";
+        << std::string(width - check.name.size(), ' ') << "  " << detail << "\n";
     if (!check.remedy.empty()) out << "         -> " << check.remedy << "\n";
   }
   const Severity worst = Aggregate(checks);

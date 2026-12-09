@@ -48,7 +48,7 @@
     # again as stills, a LaserScan stored as range codes, and a point cloud that goes
     # through the voxel pass and zstd. Neither video camera sets `preset` or `crf`,
     # so the defaults are what the tier exercises.
-    cameras: ["front", "zoom", "left", "rear"]
+    cameras: ["front", "zoom", "left", "rear", "wrist", "scene", "packet", "isaac"]
     camera:
       front:
         topic: "/fake/camera/image_raw"
@@ -78,6 +78,34 @@
         mode: "stills"
         still_rate_hz: 1.0
         max_width_px: 160
+      # Mode h264: H.264 sent as published, from tools/fake_compressed_video_publisher.py (one
+      # access unit a message, no AUD, SPS and PPS on every IDR). Each camera is its own optical
+      # frame in tf, the messages' frame_id, published by its publisher as a static transform:
+      # "wrist" under wrist_mount, which moves in map and is published late and with silences, so
+      # its frames wait for tf, take the newest pose and are dropped as stale; "scene" straight
+      # under map, the reference frame, so its pose on the wire is that transform exactly. rate_hz
+      # is each publisher's rate in run_synthetic_integration.sh. QoS is the mode's default:
+      # reliable, keep_last and two seconds deep.
+      wrist:
+        topic: "/capture/camera0/color/video"
+        mode: "h264"
+        rate_hz: 30.0
+      scene:
+        topic: "/capture/camera1/color/video"
+        mode: "h264"
+        rate_hz: 6.6
+      # The same mode on the two other message types it takes, found from each topic's type on the
+      # graph: "packet" an ffmpeg_image_transport_msgs/FFMPEGPacket stream (ffmpeg_image_transport
+      # 3.x's encoding, keyframe flag and pts), "isaac" a sensor_msgs/CompressedImage with format
+      # h264 (Isaac ROS's encoder). Both straight under map, like scene.
+      packet:
+        topic: "/capture/camera2/color/image_raw/ffmpeg"
+        mode: "h264"
+        rate_hz: 15.0
+      isaac:
+        topic: "/capture/camera3/color/image_compressed"
+        mode: "h264"
+        rate_hz: 10.0
     lidars: ["scan", "depth"]
     lidar:
       scan:
@@ -87,6 +115,7 @@
       depth:
         topic: "/fake/points"
         rate_hz: 1.0
+        frame: "base_scan"
         pointcloud:
           voxel_leaf_m: 0.05
           position: "int16_mm"
@@ -94,3 +123,12 @@
           intensity: "none"
           max_points: 100000
           zstd_level: 1
+
+    # The pose stream: the fake robot's tf tree under base_link, with base_scan tagged as the
+    # depth lidar's frame and camera_link on a panning gimbal. One-second blocks, so a run of this
+    # length cuts several, and the send log for the platform's upload check.
+    pose:
+      enabled: true
+      rate_hz: 10.0
+      block_interval_s: 1.0
+      send_log_path: "/tmp/c3d_capture/pose_send_log.jsonl"

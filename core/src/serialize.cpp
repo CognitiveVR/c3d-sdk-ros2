@@ -7,7 +7,7 @@
 #include <sstream>
 
 #include "json_dump.hpp"
-#include "sha256.hpp"
+#include "c3d/sha256.hpp"
 #include "util.hpp"
 
 namespace c3d {
@@ -77,14 +77,18 @@ std::uint64_t PartBase(Stream stream) {
     case Stream::kLidar:
     case Stream::kCameraStills:
       break;
+    case Stream::kPose:
+      return 1;
   }
   return 0;
 }
 
 const char* FormatVersion(Stream stream) {
-  // The stills payload is versioned on its own, apart from the camera video payload's.
-  if (stream == Stream::kCameraStills) return "1.0";
-  if (stream == Stream::kSensors || IsBinaryStream(stream)) return "2.0";
+  // The stills payload and the pose payload are versioned on their own, apart from the camera
+  // video and lidar payloads; a pose block also has its own format.
+  if (stream == Stream::kSensors || stream == Stream::kCamera || stream == Stream::kLidar) {
+    return "2.0";
+  }
   return "1.0";
 }
 
@@ -180,7 +184,12 @@ std::string SerializeGaze(const EnvelopeContext& ctx,
   root["sessionid"] = ctx.session_id;
   root["part"] = ctx.part;
   root["hmdtype"] = ctx.device_type;
+  // The sample interval under two keys. `gazeinterval` is the one the gateway reads, and the only
+  // one that reaches the platform's session metadata; without it every session is stored with the
+  // platform's default interval whatever the sample rate. `interval` is what every Cognitive3D
+  // SDK's gaze envelope carries, and is kept so a reader of the stored part finds it there too.
   root["interval"] = Round5(ctx.gaze_interval);
+  root["gazeinterval"] = Round5(ctx.gaze_interval);
   root["formatversion"] = FormatVersion(Stream::kGaze);
   // Session properties ride the gaze stream and only the gaze stream. There is
   // no /sessions or /participants endpoint. A payload with an empty data array

@@ -1,20 +1,37 @@
 #include "cognitive3d_ros/media_config.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <set>
 #include <tuple>
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <utility>
 
+#include <rclcpp/typesupport_helpers.hpp>
+
 #include "c3d/h264_encoder.hpp"
 #include "c3d/sensor_blocks.hpp"
+#include "cognitive3d_ros/h264_camera.hpp"
 
 namespace cognitive3d_ros {
 namespace {
 
 bool Finite(double v) { return std::isfinite(v); }
+
+// A refused value as given, at enough precision that one just past a limit (1.0000001) does not
+// read as the limit itself.
+std::string AsGiven(double v) {
+  std::ostringstream os;
+  os << std::setprecision(15) << v;
+  if (std::isfinite(v) && std::stod(os.str()) != v) {
+    os.str("");
+    os << std::setprecision(17) << v;
+  }
+  return os.str();
+}
 
 // 0 (not set), or an angle the wire carries. Judged on the Float32 the wire field
 // holds, so a double that rounds to 180 or to 0 is refused here rather than
@@ -79,14 +96,82 @@ int DefaultCameraBitrateKbps(double chunk_s) {
   return static_cast<int>(kCameraChunkTargetBytes * 8.0 / chunk_s / 1000.0);
 }
 
+bool CameraConfig::h264() const { return mode == kH264Mode; }
+
+QosOverride CameraQos(const CameraConfig& camera) {
+  QosOverride qos = camera.qos;
+  if (!camera.h264()) return qos;
+  if (qos.reliability.empty()) qos.reliability = "reliable";
+  if (qos.history.empty()) qos.history = "keep_last";
+  if (qos.depth < 0) {
+    // Bounded above so an absurd rate_hz cannot ask the rmw for an absurd queue.
+    const double two_seconds = std::ceil(2.0 * camera.rate_hz);
+    qos.depth = static_cast<int>(
+        std::min(1e6, std::max(static_cast<double>(kMinH264QueueDepth), two_seconds)));
+  }
+  return qos;
+}
+
+bool LooksLikeOpticalFrame(const std::string& frame_id) {
+  std::string lower = frame_id;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return lower.find("optical") != std::string::npos;
+}
+
+std::string RosPackageOfType(const std::string& type) {
+  const auto slash = type.find('/');
+  return slash == std::string::npos ? type : type.substr(0, slash);
+}
+
+std::string AptInstallLine(const std::string& package) {
+  std::string debian = package;
+  std::replace(debian.begin(), debian.end(), '_', '-');
+  return "sudo apt install ros-$ROS_DISTRO-" + debian;
+}
+
 std::string ValidateCameraConfig(const CameraConfig& camera) {
   const std::string where = "camera." + camera.name + ".";
   if (camera.topic.empty()) {
     return where + "topic is unset: a name in `cameras` with no topic records nothing while the "
                    "run looks configured";
   }
-  if (camera.mode != "video" && camera.mode != "stills") {
-    return where + "mode must be 'video' or 'stills', got '" + camera.mode + "'";
+  if (camera.mode == "experimental_h264_passthrough") {
+    return where + "mode 'experimental_h264_passthrough' was renamed '" + kH264Mode +
+           "'; see docs/camera-and-lidar.md for what else changed with it";
+  }
+  if (camera.mode != "video" && camera.mode != "stills" && !camera.h264()) {
+    return where + "mode must be 'video', 'stills' or '" + kH264Mode + "', got '" + camera.mode +
+           "'";
+  }
+  if (camera.keep != "all" && camera.keep != "keyframes") {
+    return where + "keep must be 'all' or 'keyframes', got '" + camera.keep + "'";
+  }
+  if (camera.gop_stride < 1 || camera.gop_stride > kMaxGopStride) {
+    return where + "gop_stride must be from 1 (every GOP) to " + std::to_string(kMaxGopStride) +
+           ", got " + std::to_string(camera.gop_stride);
+  }
+  // keep "keyframes" sends every IDR and no other frame, so there is no GOP to stride over: a
+  // gop_stride beside it would be ignored, and an operator who set it would think it applied.
+  if (camera.keep == "keyframes" && camera.gop_stride > 1) {
+    return where + "gop_stride is " + std::to_string(camera.gop_stride) + " and " + where +
+           "keep is 'keyframes': gop_stride applies only to keep 'all' (one GOP in N sent "
+           "whole), and keep 'keyframes' sends every keyframe. Set gop_stride to 1, or keep to "
+           "'all'";
+  }
+  if (!Finite(camera.tf_wait_s) || camera.tf_wait_s < 0.0 ||
+      camera.tf_wait_s > kMaxTfWaitSeconds) {
+    std::ostringstream os;
+    os << where << "tf_wait_s must be from 0 (not held) to " << kMaxTfWaitSeconds
+       << " seconds, got " << AsGiven(camera.tf_wait_s);
+    return os.str();
+  }
+  if (!Finite(camera.max_pose_age_s) || camera.max_pose_age_s < 0.0 ||
+      camera.max_pose_age_s > kMaxPoseAgeSeconds) {
+    std::ostringstream os;
+    os << where << "max_pose_age_s must be from 0 (never take the newest pose) to "
+       << kMaxPoseAgeSeconds << " seconds, got " << AsGiven(camera.max_pose_age_s);
+    return os.str();
   }
   if (!Finite(camera.rate_hz) || camera.rate_hz <= 0.0) {
     return where + "rate_hz must be a positive number of frames per second";
@@ -153,13 +238,13 @@ std::string FfmpegProblem(const std::string& ffmpeg_path, const std::string& why
 std::string ProbeCameraEncoders(const std::string& ffmpeg_path,
                                 const std::vector<CameraConfig>& cameras, std::string* version) {
   bool any_video = false;
-  for (const CameraConfig& camera : cameras) any_video = any_video || !camera.stills();
+  for (const CameraConfig& camera : cameras) any_video = any_video || camera.video();
   if (!any_video) return "";
   const std::string unusable = c3d::ProbeFfmpeg(ffmpeg_path, version);
   if (!unusable.empty()) return unusable;
   std::set<std::tuple<std::string, int, int>> probed;
   for (const CameraConfig& camera : cameras) {
-    if (camera.stills()) continue;
+    if (!camera.video()) continue;
     if (!probed.emplace(camera.preset, camera.crf, camera.max_bitrate_kbps).second) continue;
     c3d::H264EncoderSettings settings;
     settings.ffmpeg_path = ffmpeg_path;
@@ -235,7 +320,42 @@ std::string SiblingCameraInfoTopic(const std::string& image_topic) {
 }
 
 bool IsCameraType(const std::string& type) {
+  if (type == "sensor_msgs/msg/Image" || type == "sensor_msgs/msg/CompressedImage") return true;
+  const auto& h264 = H264CameraTypes();
+  return std::find(h264.begin(), h264.end(), type) != h264.end();
+}
+
+bool CameraTakesType(const CameraConfig& camera, const std::string& type) {
+  if (camera.h264()) {
+    const auto& h264 = H264CameraTypes();
+    return std::find(h264.begin(), h264.end(), type) != h264.end();
+  }
   return type == "sensor_msgs/msg/Image" || type == "sensor_msgs/msg/CompressedImage";
+}
+
+std::string CameraTypesTaken(const CameraConfig& camera) {
+  if (camera.h264()) {
+    std::string named;
+    for (const std::string& type : H264CameraTypes()) named += (named.empty() ? "" : ", ") + type;
+    return named + " (mode " + kH264Mode + ")";
+  }
+  // A topic of encoded video found by a camera in another mode is most likely a mode left unset.
+  return "sensor_msgs/msg/Image and sensor_msgs/msg/CompressedImage (mode " + camera.mode +
+         "; a camera that publishes H.264 already encoded is mode " + kH264Mode + ")";
+}
+
+std::string MissingTypeSupport(const std::string& type) {
+  try {
+    // The library a generic subscription loads for the type, found through the ament index.
+    rclcpp::get_typesupport_library(type, "rosidl_typesupport_cpp");
+    return "";
+  } catch (const std::exception& e) {
+    const std::string package = RosPackageOfType(type);
+    return "the type support for " + type + " is not installed on this host (" + e.what() +
+           "), and the SDK reads the messages through it at runtime. Install it with `" +
+           AptInstallLine(package) + "`, or build " + package + " into a workspace, and source " +
+           "that environment before starting the node";
+  }
 }
 
 bool IsLidarType(const std::string& type) {

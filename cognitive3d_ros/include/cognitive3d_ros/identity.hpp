@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 #include "c3d/session.hpp"
@@ -45,5 +46,27 @@ bool DistroHasDiscoveryRange();
 // the properties to their pre-Begin snapshot, so a session that is closed and reopened has to be
 // given them again.
 void SetHostIdentityProperties(c3d::Session& session);
+
+// The session property a multiplayer lobby is recorded under: the one Unity's
+// `Cognitive3D_Manager.SetLobbyId` writes, and the one Session Replay groups sessions by, aligning
+// every session of one lobby on a shared wall-clock timeline. The SDK writes it from the node's
+// `lobby_id` parameter; a consumer-supplied `c3d.*` property is still refused.
+inline constexpr const char* kLobbyIdProperty = "c3d.multiplayer.lobbyId";
+// No platform limit is documented for a session property's string value; this one keeps a lobby id
+// an identifier rather than a payload. A GUID, Unity's usual id, is 36.
+inline constexpr std::size_t kLobbyIdMaxBytes = 256;
+
+// `lobby_id` as the node records it, trimmed of surrounding whitespace the way Session Replay
+// trims what it reads. An empty `raw` is "no lobby": true, with `normalized` empty. False, with
+// the reason in `problem`, for a value that is blank once trimmed (Session Replay would read it as
+// no lobby, so it is an error rather than a quiet unset) or longer than kLobbyIdMaxBytes once
+// trimmed.
+bool NormalizeLobbyId(const std::string& raw, std::string* normalized, std::string* problem);
+
+// The session property that, false, tells Session Replay not to draw this session's gaze ray; true
+// or absent has no effect, and a viewer can still turn the ray on. A boolean on the wire. The SDK
+// writes it from the node's `replay_gaze_show_vector` parameter, and only when that is false or is
+// set back to true mid-session; a consumer-supplied `c3d.*` property is still refused.
+inline constexpr const char* kReplayGazeShowVectorProperty = "c3d.replay.gaze.showVector";
 
 }  // namespace cognitive3d_ros

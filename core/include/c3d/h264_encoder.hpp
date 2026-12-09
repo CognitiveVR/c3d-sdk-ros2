@@ -126,6 +126,10 @@ std::string ProbeFfmpegEncode(H264EncoderSettings settings);
 // argv after the program name.
 std::vector<std::string> FfmpegArguments(const H264EncoderSettings& settings);
 
+// The NAL unit types this SDK reads (ITU-T H.264 table 7-1).
+constexpr std::uint8_t kNalSlice = 1, kNalIdr = 5, kNalSei = 6, kNalSps = 7, kNalPps = 8,
+                       kNalAud = 9;
+
 // `offset` is the start code's, `length` runs through to the next start code.
 struct NalUnit {
   std::uint8_t type = 0;

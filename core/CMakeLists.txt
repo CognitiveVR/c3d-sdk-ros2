@@ -61,7 +61,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 
 # Relative to this directory, and SRC_PREFIX points at the same place, so the generated headers
-# land flat in the build dir as `camera_payload.capnp.h`. java.capnp is an import of all four and
+# land flat in the build dir as `camera_payload.capnp.h`. java.capnp is an import of every schema and
 # is compiled as part of them; it declares annotations only and needs no output of its own.
 set(CAPNPC_SRC_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/capnp")
 set(CAPNPC_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}")
@@ -74,6 +74,37 @@ capnp_generate_cpp(C3D_CAPNP_SOURCES C3D_CAPNP_HEADERS
   capnp/camera_payload.capnp
   capnp/camera_still_payload.capnp
   capnp/lidar_payload.capnp)
+
+# pose_payload.capnp and camera_still_payload.capnp each declare a `struct Property` in C++
+# namespace cvr::capnp, so their generated headers cannot share a translation unit. Java keeps
+# them apart by outer class; here the pose schema is compiled from a build-time copy whose one
+# `$Cxx.namespace` line says cvr::capnp::pose. The vendored file stays byte for byte the
+# platform's (CHECKSUMS), and nothing on the wire changes: Cap'n Proto sends no type names.
+set(C3D_POSE_CAPNP_DIR "${CMAKE_CURRENT_BINARY_DIR}/capnp-pose")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/capnp/pose_payload.capnp" C3D_POSE_SCHEMA)
+string(REPLACE "$Cxx.namespace(\"cvr::capnp\");" "$Cxx.namespace(\"cvr::capnp::pose\");"
+       C3D_POSE_SCHEMA_RENAMED "${C3D_POSE_SCHEMA}")
+if(C3D_POSE_SCHEMA_RENAMED STREQUAL C3D_POSE_SCHEMA)
+  message(FATAL_ERROR "pose_payload.capnp no longer says $Cxx.namespace(\"cvr::capnp\"); "
+                      "see the comment above this check")
+endif()
+# Rewritten only when its content changes, so a reconfigure does not regenerate it.
+set(C3D_POSE_SCHEMA_COPY "")
+if(EXISTS "${C3D_POSE_CAPNP_DIR}/pose_payload.capnp")
+  file(READ "${C3D_POSE_CAPNP_DIR}/pose_payload.capnp" C3D_POSE_SCHEMA_COPY)
+endif()
+if(NOT C3D_POSE_SCHEMA_COPY STREQUAL C3D_POSE_SCHEMA_RENAMED)
+  file(WRITE "${C3D_POSE_CAPNP_DIR}/pose_payload.capnp" "${C3D_POSE_SCHEMA_RENAMED}")
+endif()
+# Its relative import of java.capnp resolves next to the copy.
+configure_file(capnp/java.capnp "${C3D_POSE_CAPNP_DIR}/java.capnp" COPYONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS capnp/pose_payload.capnp)
+set(CAPNPC_SRC_PREFIX "${C3D_POSE_CAPNP_DIR}")
+capnp_generate_cpp(C3D_POSE_CAPNP_SOURCES C3D_POSE_CAPNP_HEADERS
+  "${C3D_POSE_CAPNP_DIR}/pose_payload.capnp")
+set(CAPNPC_SRC_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/capnp")
+list(APPEND C3D_CAPNP_SOURCES ${C3D_POSE_CAPNP_SOURCES})
+list(APPEND C3D_CAPNP_HEADERS ${C3D_POSE_CAPNP_HEADERS})
 
 find_package(nlohmann_json 3.9 QUIET)
 if(NOT nlohmann_json_FOUND)
@@ -103,9 +134,15 @@ add_library(c3d_core STATIC
   src/scan_block.cpp
   src/sensor_blocks.cpp
   src/h264_encoder.cpp
+  src/h264_inspect.cpp
+  src/h264_input.cpp
+  src/h264_stream_sampler.cpp
   src/camera_fov.cpp
   src/capnp_payloads.cpp
   src/jpeg.cpp
+  src/pose_block.cpp
+  src/pose_queue.cpp
+  src/pose_manifest.cpp
   ${C3D_CAPNP_SOURCES}
 )
 add_library(c3d::core ALIAS c3d_core)
@@ -148,6 +185,7 @@ endif()
 option(C3D_BUILD_TESTS "Build the core test suite" ON)
 if(C3D_BUILD_TESTS)
   enable_testing()
+  add_subdirectory(tools)
   add_subdirectory(test)
 endif()
 

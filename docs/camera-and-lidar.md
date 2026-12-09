@@ -32,7 +32,8 @@ its history joined. It must not be empty, contain `.` or `/`, or be longer than 
 
 [Configuration](configuration.md) lists every camera parameter with its default and range. The
 topic's type is read from the ROS graph, and must be `sensor_msgs/msg/Image` or
-`sensor_msgs/msg/CompressedImage`:
+`sensor_msgs/msg/CompressedImage` (a camera that publishes H.264 already is [mode
+`h264`](#h264-from-the-camera)):
 
 - **An `Image`** in `rgb8`, `bgr8`, `rgba8`, `bgra8` or `mono8` is scaled down to `max_width_px`
   when it is wider, with its aspect ratio kept, and fed to the H.264 encoder. The depth encodings
@@ -200,7 +201,8 @@ gives no field of view; the node says so once, naming the two parameters below. 
 `camera_info_topic` to read another topic, or to `""` to read none.
 
 To set it yourself, from the lens datasheet or a measurement, use `hfov_degrees` and
-`vfov_degrees`. They win over the CameraInfo, which is then not subscribed:
+`vfov_degrees`. They win over the CameraInfo for the field of view; it is still read for the
+[lens properties](#what-the-session-records):
 
 ```yaml
     camera:
@@ -216,6 +218,351 @@ by 0, and Session Replay draws no frustum for the camera. `doctor`'s `camera/<na
 check says which source a camera has. During a run, the node warns once per session when a
 camera's first frame finds its CameraInfo topic with no publisher, naming the topic and the two
 parameters.
+
+## H.264 from the camera
+
+A camera, or its driver, that already encodes H.264 can be recorded as it publishes it: set
+`mode: "h264"`. Each message's access unit is sent as published, through the same chunks as video
+the node encodes, with no decode, no encoder and no `ffmpeg`. The stream keeps its own size and
+bitrate, so `preset`, `crf`, `max_bitrate_kbps`, `replay_max_mb`, `max_width_px` and the stills
+settings do not apply, and the camera is left out of the `ffmpeg` checks of configure and `doctor`.
+They are still checked, as in every mode: a value out of its range refuses configure.
+The node never transcodes: a stream that is too large, or outside the contract below, has to be
+changed at the camera, or recorded in mode `video` from a raw or JPEG topic instead.
+
+```yaml
+/**:
+  ros__parameters:
+    cameras: ["wrist"]
+    camera:
+      wrist:
+        topic: "/capture/camera0/color/video"   # foxglove_msgs/msg/CompressedVideo
+        mode: "h264"
+        rate_hz: 30.0                           # the rate the camera publishes at
+        max_pose_age_s: 0.5                     # raise it when tf lags; see "Where the camera is"
+```
+
+Set `rate_hz` to the rate the camera really publishes at. It drops nothing in this mode, since
+dropping one frame would break the rest of its GOP, but it is the chunks' nominal frame rate, it
+sizes the subscription's queue, and it sizes how many frames can wait for tf at once (see [Where
+the camera is](#where-the-camera-is)). A camera that publishes much faster than its `rate_hz`
+overflows that wait, and frames are given up on before their time.
+
+### The message types
+
+The topic is one of three message types, and the node takes whichever the topic has on the graph;
+there is no parameter for it:
+
+| Type | Published by | Read as |
+|---|---|---|
+| `foxglove_msgs/msg/CompressedVideo` | Foxglove's schema; camera drivers that publish it | `format` must be `h264`; the stamp is `timestamp` |
+| `ffmpeg_image_transport_msgs/msg/FFMPEGPacket` | `ffmpeg_image_transport` (the `ffmpeg` image transport), any version | `encoding` must name the H.264 codec (`h264;yuv420p;...` from 3.x, or an H.264 encoder such as `libx264` or `h264_nvenc` from 1.x and 2.x); the stamp is `header.stamp` |
+| `sensor_msgs/msg/CompressedImage` | Isaac ROS's H.264 encoder, Isaac Sim | `format` must be `h264`; the stamp is `header.stamp` |
+
+The node reads the messages from their serialized bytes, so the SDK does not build against
+`foxglove_msgs` or `ffmpeg_image_transport_msgs`. **The robot still needs the topic's message
+package installed at runtime**, because subscribing to a type loads its type support. When the
+topic appears on the graph with a type whose package is not installed, the node refuses the camera
+once, records nothing from it, and logs the line that installs the package:
+
+```bash
+sudo apt install ros-$ROS_DISTRO-foxglove-msgs                 # CompressedVideo
+sudo apt install ros-$ROS_DISTRO-ffmpeg-image-transport-msgs   # FFMPEGPacket
+```
+
+`sensor_msgs` is always there. A topic of another type is refused when it appears on the graph,
+saying which type it found. A CompressedImage of another format (a JPEG or PNG camera) is refused
+at every message and counted in `refused`; the warning, naming the format it carried, comes with
+the first such message once the session's pose timeline has decided its reference frame (see
+[Where the camera is](#where-the-camera-is)). Such a camera is mode `video` or `stills`,
+which take CompressedImage as before, and a camera in either of those modes given H.264 in a
+CompressedImage is told to use mode `h264`.
+
+An FFMPEGPacket also carries a keyframe flag and a `pts`. Neither is trusted over the bytes: the
+node reads the keyframes from the stream itself, and a packet whose flag disagrees with its bytes,
+or whose `pts` goes back inside a GOP (which, with no B-frames, it cannot), is a fault
+(`packet_disagrees`). `ffmpeg_image_transport` sends the SPS and PPS in-band on every keyframe. A
+publisher that opens its encoder with a global header (libav's `AV_CODEC_FLAG_GLOBAL_HEADER`) keeps
+them in the encoder's extradata instead, which an FFMPEGPacket has no field for: its stream never
+carries them, and every IDR is dropped as `waiting_for_parameter_sets`, said once with that reason.
+
+### The subscription
+
+**The subscription is reliable by default**, keep-last and two seconds of frames at `rate_hz` deep
+(at least 60), unless the camera's own `qos` says otherwise. A message lost to a best-effort queue
+costs the rest of its GOP, so the node asks the publisher not to drop any. The cost is that **a
+driver that publishes best effort only records nothing** until you set the camera's
+`qos.reliability` to match it. The node logs an error naming the line to set
+([QoS](#qos) shows it):
+
+```yaml
+      wrist:
+        qos:
+          reliability: "best_effort"
+```
+
+`doctor` subscribes with the same profile, so it reports such a camera as having published nothing.
+With best effort, a message lost on the way shows as a `frame_num_gap` and costs the rest of its
+GOP.
+
+### What is sent
+
+Each chunk is one GOP, from an IDR to the frame before the next: Session Replay decodes a chunk on
+its own, from its first frame, and fetches the whole chunk before it shows any frame of it. Every
+frame the node sends opens on an access unit delimiter, which the node puts in front of a unit that
+has none, and every IDR carries its SPS and PPS, put back from earlier messages when it came
+without them. Two settings send less, for a camera whose full stream is more than you need:
+
+- `keep: "keyframes"` sends the IDRs alone, each a chunk of one frame. Its bitrate is the IDRs'
+  alone, one picture a keyframe interval.
+- `gop_stride: N` sends one GOP in N and drops the others whole: the first GOP of the session, then
+  the (N+1)th, and so on. It applies with `keep: "all"` only: `keep: "keyframes"` sends every IDR,
+  and a `gop_stride` above 1 beside it is refused at configure rather than ignored.
+
+Frames left out on purpose are counted in `h264_skipped`, not lost.
+
+### Where the camera is
+
+**The camera must be its own optical frame in tf**, published by a static transform or the robot's
+URDF: z forward, x right, y down. Its frames are posed and recorded at that frame: the message's
+frame id, or `frame` when it is set. Session Replay takes a camera's viewing axis from its frame's
+name, an optical frame looking along +z and any other along +x, so the node warns once when the
+frame's name does not contain `optical`. A frame with no frame id, and no `frame` set, has no pose
+and is dropped as `no_pose`.
+
+**Each message's stamp must be the frame's capture time, on the clock tf uses.** The frame is
+posed at that stamp. Frames are held for tf, in order, for up to `tf_wait_s` (0.2 s by default, at
+most 1 s) for the pose at their stamp, which covers a chain published a little after the camera.
+A frame tf still cannot pose then is recorded with the newest pose tf has for its frame, as long as
+that pose is at most `max_pose_age_s` old (0.5 s by default, at most 10; 0 takes no newest pose).
+The age is the frame's arrival at the node less the stamp of that newest transform, both on the
+node's ROS clock, and never less than 0; a chain of static transforms is never old. A frame whose
+newest pose is older is dropped as `stale_pose`, and one tf has no pose for at all as `no_pose`;
+the rest of its GOP is dropped with it. The series `h264_pose_waited`, `h264_pose_newest` and
+`h264_pose_age_ms_max` say which rule posed a camera's frames and how old the newest poses were.
+
+At most `max(8, ceil(2 x rate_hz x tf_wait_s) + 2)` frames are held at once: 14 at 30 Hz and the
+default wait. When one more arrives, the oldest is given up on at once, by the newest-pose rule. So
+a camera that publishes well above its `rate_hz` loses the end of its wait, which is one more
+reason to set `rate_hz` to the real rate.
+
+**A robot whose tf lags behind its camera** loses frames to `stale_pose`. A camera on an arm is
+posed through the arm's joint states, and an arm driver that publishes them late, or in bursts,
+leaves tf's newest pose of the camera older than the 0.5 s default. On one real arm station the
+wrist camera's newest pose was 0.8 to 1.5 s old while the arm moved under teleoperation. There,
+set `max_pose_age_s` to about 2: each such frame is then recorded with tf's newest pose, up to
+that old, where the camera was at its last transform rather than when it took the frame, instead
+of being dropped with its GOP. Raising
+`tf_wait_s` towards 1 s instead poses more frames at their own stamp, at the cost of holding every
+frame that long, and of a larger hold. Fixing the lag at its source is better than either: read
+`h264_pose_age_ms_max` and `h264_frames_lost.stale_pose` after a session to see how large it is.
+
+At the start of a session nothing is posed until the pose timeline has decided its reference frame
+(see [pose](pose.md)), and an h264 camera's frames before then are counted in
+`h264_waiting_for_pose`, not lost; a fault in that time is counted in `refused` only. The parameter
+sets it saw meanwhile are kept, and sending begins at the next keyframe. When a session ends,
+frames still held for their pose are posed if tf can, and counted otherwise.
+
+### What the stream must be
+
+The node checks each of these on every message, with the reason it counts a break under:
+
+- **One Annex B access unit per message.** `format` is `h264`, or an FFMPEGPacket's `encoding` names
+  the H.264 codec (`format`). `data` opens on a start code: length-prefixed (avcC) framing is not
+  taken (`not_annex_b`). It holds exactly one picture, and an access unit delimiter, if any, comes
+  first (`not_one_access_unit`).
+- **Closed GOPs, each opening on an IDR, and no B-frames.** The chunks carry frames in decode order
+  with no presentation order. A B slice (`b_slice`) stops the camera for the rest of the session,
+  since a stream with B-frames has them in every GOP.
+- **Constrained Baseline, Baseline, Main or High profile, 8-bit 4:2:0, level at most 5.1**
+  (`unsupported_profile`). An SPS or PPS that cannot be read is `unreadable_parameter_sets`.
+- **The SPS and PPS either on every IDR or sent earlier in the stream.** The node keeps the last
+  ones it saw, across sessions, and puts them in front of an IDR that lacks them, so every chunk
+  carries its own. An IDR before any is dropped (`waiting_for_parameter_sets`). A camera that sends
+  them once, at its own start, before the node subscribed, is never taken: make its encoder repeat
+  them on every IDR.
+- **Changes at an IDR only.** A new size, profile or bitrate starts at an IDR, with its own SPS and
+  PPS, and a new chunk with it; chunks of different sizes in one session are fine. A change inside
+  a GOP is a fault (`parameter_sets_changed`).
+- **No lost frames.** `frame_num` must follow from the previous reference frame (`frame_num_gap`),
+  which catches a frame lost before it reached the node.
+- **Stamps are capture times, on tf's clock, and do not go backwards inside a GOP**
+  (`backward_stamp`).
+- **An FFMPEGPacket's keyframe flag says what its bytes say**, and its `pts` does not go back
+  inside a GOP (`packet_disagrees`).
+- **A GOP fits a chunk: at most 8 MiB, its IDR at most 9 MiB** (`session_refused`). A GOP that
+  passes 8 MiB is cut there: its frames so far go out as a chunk that still decodes, and the rest
+  is dropped, logged with the bitrate it implies.
+
+Frames before the session's first IDR are not a fault: they are counted in
+`h264_waiting_for_keyframe`.
+
+### When a stream breaks the contract
+
+A message that breaks the contract is dropped together with the rest of its GOP, and sending
+resumes at the next IDR that passes: a GOP is never sent with a hole in it. Nothing is lost
+silently. For each reason, the node:
+
+- **warns once a session**, naming the camera, the topic, what it found and the series it counts in,
+  for example, from the capture tier's test of a missing frame:
+
+  ```text
+  [WARN] [1796763300.843094716] [cognitive3d]: camera 'frame_num_gap' (h264) on /refusal/frame_num_gap/video: frame_num went from 3 to 5: a frame was lost before it reached this node. That frame and the rest of its GOP are dropped, and sending resumes at the next good keyframe; counted in c3d.camera.frame_num_gap.h264_frames_lost.frame_num_gap
+  ```
+
+- **counts** the frames and the GOPs it cost in `c3d.camera.<name>.h264_frames_lost.<reason>` and
+  `c3d.camera.<name>.h264_gops_broken.<reason>`, beside their totals `h264_frames_lost`,
+  `h264_gops_broken` and `h264_faults`, and the message in `refused`;
+- **drops to the next good IDR**, counting the frames in between in `h264_dropped_to_keyframe` and
+  under the reason that broke their GOP.
+
+A B slice is the one exception to recovering: the camera records nothing more that session, and
+says so, because the next GOP would have B-frames too. A new session tries the stream again.
+
+| Reason | What breaks it |
+|---|---|
+| `format` | A CompressedVideo or CompressedImage whose `format` is not `h264`; an FFMPEGPacket whose `encoding` names another codec |
+| `not_annex_b` | `data` that does not open on a start code: length-prefixed (avcC) framing |
+| `not_one_access_unit` | No picture, more than one, a slice header that cannot be read, or an access unit delimiter past the start |
+| `unreadable_parameter_sets` | An SPS or PPS that cannot be read; an SPS that gives a width or height of 0 or over 65535; or an SPS and PPS that no avcC record can be built from |
+| `unsupported_profile` | A profile, chroma format, bit depth or level outside the contract, such as High 10, 4:2:2 or level 5.2 |
+| `waiting_for_parameter_sets` | An IDR whose SPS or PPS neither it nor any earlier message carried |
+| `parameter_sets_changed` | A frame inside a GOP carrying, or referring to, parameter sets unlike its IDR's |
+| `b_slice` | A B slice: the camera stops for the session |
+| `frame_num_gap` | A reference frame missing before the node: lost by the driver, the network or a best-effort queue |
+| `backward_stamp` | A stamp earlier than the frame before it in the GOP |
+| `packet_disagrees` | An FFMPEGPacket flagged a keyframe without an IDR (an open-GOP I-frame or intra-refresh point), an IDR not flagged, or a `pts` that goes back |
+| `session_refused` | A GOP past 8 MiB, or an IDR past 9 MiB |
+| `no_pose` | No frame id, or a frame tf has no pose for |
+| `stale_pose` | tf's newest pose of the frame older than `max_pose_age_s` |
+| `lost_before_session` | Lost between arrival and the session for a reason the node could not name; it should not happen |
+
+`doctor` checks the same contract on a sample of the topic before a session, item by item, so a
+stream that breaks it is FATAL there first, with one exception. IDRs whose SPS and PPS no message
+in the sample carried are a note, not a failure: no sample can tell a camera that sent them once,
+before `doctor` subscribed, from one that never sends them. The note says how to find out
+([doctor and verification](doctor-and-verification.md)).
+
+### What is not supported
+
+These streams are outside the contract, and each is refused with its reason rather than recorded:
+
+- **B-frames**, at any setting: the camera stops at the first B slice. Turn them off at the
+  encoder (`bframes=0`, or a Baseline or Constrained Baseline profile).
+- **Open GOPs and intra refresh.** A chunk can begin only at an IDR. A stream that recovers at
+  I-frames that are not IDRs, or by refreshing a band of each picture, has nowhere else to begin
+  one: between its IDRs, a GOP has to fit 8 MiB, and with no IDR after its first, nothing is sent
+  once that GOP passes the cap. Set the encoder to send IDRs at a fixed interval.
+- **H.265** and every codec but H.264: refused as `format`.
+- **Length-prefixed (avcC or MP4-style) framing**: refused as `not_annex_b`.
+- **Parameter sets sent only out of band**, in extradata, a separate topic or a CameraInfo: every
+  IDR waits for parameter sets that never come.
+- **High 10, 4:2:2, 4:4:4, and levels above 5.1**: refused as `unsupported_profile`.
+- **Transcoding.** The node never decodes, scales or re-encodes an h264 camera's stream. To record
+  a smaller picture or a lower bitrate, set the camera's encoder, or record its raw or JPEG topic in
+  mode `video`, which encodes with x264 to `max_width_px` and `crf`.
+
+### What the stream costs
+
+The node caps no camera's size or bitrate: uploads are charged by usage, and the node says what
+each camera costs instead, at start-up and in `doctor`. Once a session's stream has closed two
+GOPs, the node logs one line with what it measured, from the session's first message and before
+`keep` or `gop_stride` leave anything out: the size, profile and level, the frame rate, the keyframe
+interval, the bitrate and the chunk sizes. It logs it after a minute with whatever it has, marked
+`PROVISIONAL`, when two GOPs take longer. From the capture tier's 848 x 480 test stream:
+
+```text
+camera 'wrist' (h264) on /capture/camera0/color/video, as published at the start of this session: 848x480 High 3.1, 30 fps, a keyframe every 30 frames (1.0 s), 0.55 Mbit/s (4.1 MB a minute), chunks of 0.068 MB median and 0.070 MB max; over 2 complete GOPs. Uploads are charged by these bytes; doctor reports the same in full
+```
+
+`doctor` samples the topic for up to 15 seconds and reports the same figures, the contract item by
+item, and how long the spool holds the camera's video offline (see
+[doctor and verification](doctor-and-verification.md)). From the same test run, for a 1080p camera
+with a keyframe every 4.5 seconds:
+
+```text
+  [note] camera/scene                             /capture/camera1/color/video [foxglove_msgs/msg/CompressedVideo] qos=reliable/volatile/keep_last(60) frame=camera1_color_optical_frame, h264 sent as published, sampled for up to 15 s:
+         scene: 1920x1080 High 4.0, 6.6 fps by stamp, 6.6 by arrival, keyframe every 30 frames (4.5 s)
+           0.27 Mbit/s mean, 0.29 Mbit/s in the largest GOP; 2.1 MB a minute; offline, a 1024 MiB spool keeps the last 391 min of this camera alone
+           chunks (one GOP each) 0.16 MB median, 0.16 MB max: a cold seek in Session Replay waits about 0.083 s, 0.087 s for the largest, at 15 Mbit/s
+           contract: passes; parameter sets on every IDR; no B-frames
+           warning: keyframes up to 4.5 s apart (over ~2.0 s; mean 4.5 s over 2 complete GOPs): each chunk is that long, and a seek waits for its whole chunk
+           warning: advice for HD (1920x1080): a keyframe interval of about 1.0 s (7 frames at 6.6 fps) keeps chunks small and seeks quick in Session Replay
+           sampled 76 frames over 11 s, 2 complete GOPs
+         -> the stream is taken as it is: these are what it costs. Session Replay downloads a whole chunk, one keyframe interval, before it shows any frame of it, so for HD set the camera's keyframe interval to about 1 s. See "What the stream costs" in docs/camera-and-lidar.md.
+```
+
+Both warn, and never refuse, when a stream will be slow to watch. Session Replay downloads a whole
+chunk, one GOP, before it shows any frame of it, so a chunk of `N` megabytes costs a cold seek
+about `8 x N / 15` seconds on a 15 Mbit/s line, and playback freezes at a chunk boundary when the
+next chunk takes longer to download than the ~0.8 s ahead Session Replay fetches it. They warn when
+a chunk is over about 2 MB or keyframes are more than about 2 seconds apart, and advise **a
+keyframe about every second for a high-definition stream** (1280 pixels or more on its longer
+side) whose keyframes are more than 1.5 seconds apart. At 12 Mbit/s, a keyframe a second makes
+chunks of 1.5 MB, which seek in about a second; a keyframe every 4.5 s makes chunks of 6.8 MB,
+which took 3.5 to 6 seconds to seek in a measurement on such a line. Set the keyframe interval at
+the camera (its GOP size, or "keyframe interval", in frames: the frame rate for one second).
+
+### When the robot is offline
+
+Chunks wait in the spool on the robot's disk while there is no network, and upload when it returns.
+The spool is shared by every stream and capped by `spool_max_mb` (1 GiB by default). At the cap it
+evicts camera, stills and lidar chunks first, oldest first, before any pose, gaze, sensor or event
+data ([the size cap](sessions.md#the-size-cap)). A new camera chunk evicts older camera and lidar
+chunks, never poses or events, so an offline robot keeps its most recent video and the spatial
+timeline it belongs to, and the poses and events of a long outage slowly take room from the video.
+A camera chunk takes about a third more on disk than its bytes, because it is stored as base64: a
+1 GiB spool holds the last 18 minutes or so of a 6 Mbit/s camera alone, and every camera and lidar
+shares those minutes. `doctor` gives the figure for your cameras. Evicted video never uploads; it
+is counted in `c3d.chunks_evicted`. Size `spool_max_mb` for the longest time the robot runs offline.
+
+### The series
+
+Every count is for the session so far, under `c3d.camera.<name>.`:
+
+| Series | What it counts |
+|---|---|
+| `h264_forwarded` | Access units that passed the checks. Each reached the session (`frames`) or was lost after the checks (`h264_lost_after_gate`). |
+| `h264_skipped` | Left out on purpose by `keep` or `gop_stride`. |
+| `h264_waiting_for_keyframe` | Before the session's first IDR. |
+| `h264_waiting_for_pose` | Before the session's pose timeline decided its reference frame. |
+| `h264_dropped_to_keyframe` | Dropped because their GOP had broken earlier. |
+| `h264_lost_after_gate` | Passed the checks, then never reached the session: no pose, a stale pose, the session refused it, or lost on the way for a reason the node could not name (`lost_before_session`); and the frames of the same GOP already past the checks when it lost one of those. |
+| `h264_parameter_sets_inserted` | IDRs sent with an SPS or PPS put back from an earlier message. |
+| `h264_parameter_set_changes` | IDRs whose SPS or PPS differ from the previous GOP's, as a change of size or profile makes them. A bitrate that changes under the same parameter sets is not counted. |
+| `h264_faults` | Faults of every reason. |
+| `h264_frames_lost`, `h264_gops_broken` | Frames and GOPs lost, every reason together; and by reason, as `h264_frames_lost.<reason>` and `h264_gops_broken.<reason>`, each once it is not 0. |
+| `h264_pose_waited` | Frames held for tf, then posed at their own stamp. |
+| `h264_pose_newest` | Frames recorded with tf's newest pose, at most `max_pose_age_s` old. |
+| `h264_pose_age_ms_max`, `h264_pose_age_ms_mean` | How old those newest poses were, over the last report period. |
+
+The reasons are those of [When a stream breaks the contract](#when-a-stream-breaks-the-contract).
+Each count is recorded every report period and once more as the session ends, after the frames
+still held for their pose are posed or counted, so at a session's last sample `h264_forwarded` is
+`frames` plus `h264_lost_after_gate`.
+
+### Moving from the experimental build
+
+A station that ran the experimental build before this mode changes its params file:
+
+- `mode: "experimental_h264_passthrough"` is `mode: "h264"`.
+- `experimental_passthrough_keep` is `keep`, and `experimental_passthrough_gop_stride` is
+  `gop_stride`.
+- `experimental_offset` is gone. Publish the camera's optical frame in tf instead, for example
+  `ros2 run tf2_ros static_transform_publisher --frame-id wrist3_Link --child-frame-id
+  camera0_color_optical_frame --x ... --qw ...` with the offset's numbers, and set `frame` to it if
+  the messages' `frame_id` is not that frame.
+- `experimental_pose_fallback` is gone: `tf_wait_s` and `max_pose_age_s` say how long a frame waits
+  for tf and how old a pose it takes after that.
+- The series `experimental_passthrough_*` and `experimental_pose_*` are `h264_*`.
+- The QoS lines the experimental build needed can go: the mode's default is reliable and deep.
+- The robot needs the message package installed at runtime, `ros-$ROS_DISTRO-foxglove-msgs` for a
+  CompressedVideo topic: the SDK no longer builds against it.
+- A station whose arm's tf lags its cameras sets `max_pose_age_s` to about 2, as in [Where the
+  camera is](#where-the-camera-is): under the experimental build such frames took the newest pose
+  whatever its age, and under the 0.5 s default they would be dropped with their GOPs.
+
+Configure refuses each old key by name and says what replaced it.
 
 ## Record a lidar
 
@@ -300,7 +647,9 @@ limit.
 Under `sim_time_on_wire`, the limit runs on the session's simulated clock, so `rate_hz` counts per
 simulated second; see [Sessions](sessions.md).
 
-A camera in stills mode is limited the same way by `still_rate_hz`, 1 unless you set it.
+A camera in stills mode is limited the same way by `still_rate_hz`, 1 unless you set it. A camera
+in mode `h264` is not limited at all, since a dropped frame would break the rest of its GOP: its
+`rate_hz` should be the rate it publishes at ([H.264 from the camera](#h264-from-the-camera)).
 
 A message the limit drops costs a deserialization, not an encode. Nothing else limits these streams
 on the way to the platform: the configuration is the limit, so size it as described in
@@ -323,6 +672,14 @@ So is every record while the pose timeline is still waiting for its preferred re
 sensor whose frame never resolves therefore records nothing while the run looks configured;
 `doctor` checks each configured sensor's frame before a session opens
 ([doctor and verification](doctor-and-verification.md)).
+
+A camera in mode `h264` has rules of its own, because losing one frame costs the rest of its GOP.
+It waits `camera.<name>.tf_wait_s` for tf, not 0.2 seconds; a frame still without a pose at its
+stamp then can take tf's newest pose of its frame, at most `camera.<name>.max_pose_age_s` old; and
+a frame that cannot be posed is counted as `no_pose` or `stale_pose` under
+`c3d.camera.<name>.h264_frames_lost`, with the rest of its GOP. Its frames from before the pose
+timeline has decided its reference frame are counted in `h264_waiting_for_pose`, not as pose
+failures. See [Where the camera is](#where-the-camera-is).
 
 A message whose header stamp is zero is placed at the time it arrived and posed at the latest
 transform, and the node warns once. A message with an empty `header.frame_id` and no configured
@@ -390,6 +747,10 @@ camera:front: QoS incompatibility on /oakd/rgb/preview/image_raw: 3 so far, last
 
 For a lidar, the error asks you to compare the publisher's profile, from
 `ros2 topic info --verbose <topic>`, with the node's.
+
+A camera in mode `h264` does not follow its publishers: unset, its `qos` is reliable, keep-last
+and at least 60 deep, so a driver that publishes best effort only records nothing until its
+`qos.reliability` is `best_effort` ([the subscription](#the-subscription)).
 
 ## What it costs
 
@@ -460,8 +821,9 @@ small CPU: record a reduced-resolution topic there, or lower the point cloud's s
 A record held for its transform, as [Poses and frames](#poses-and-frames) describes, costs the node
 no time: the node goes on with its other work and retries the held records every 10 milliseconds,
 and whenever the sensor's next record arrives. Once a sensor has 8 records waiting, the oldest is
-dropped and counted in `pose_failures`. Records still held when a session ends are discarded and
-not counted.
+dropped and counted in `pose_failures`. When a session ends, deactivate and shutdown included, a
+camera's frames still held are posed if tf can and counted otherwise; a lidar's records still
+held are discarded and not counted.
 
 What the encoder costs the node, and what it loses, is bounded:
 
@@ -495,8 +857,12 @@ Configure refuses, naming the parameter:
 - a `rate_hz` of 0 or less
 - a negative `camera.<name>.max_width_px`, a `preset` other than `ultrafast` or `veryfast`, a `crf`
   outside 24 to 32, or a `max_bitrate_kbps` that is negative or above 1,000,000
-- a `camera.<name>.mode` other than `video` or `stills`, a `still_rate_hz` of 0 or less or above
-  10, or a `still_jpeg_quality` outside 1 to 100
+- a `camera.<name>.mode` other than `video`, `stills` or `h264`, a `keep` other than `all` or
+  `keyframes`, a `gop_stride` outside 1 to 1,000 or above 1 with `keep: "keyframes"`, a
+  `tf_wait_s` outside 0 to 1, a `max_pose_age_s` outside 0 to 10, a `still_rate_hz` of 0 or less
+  or above 10, or a `still_jpeg_quality` outside 1 to 100
+- a key of the experimental h264 build (`experimental_offset` and the like), saying what replaced
+  it
 - a `camera.<name>.format` or `camera.<name>.jpeg_quality`, or any of `camera_flush_s`,
   `camera_flush_bytes`, `lidar_flush_s` and `lidar_flush_bytes`: the refusal names each one the
   file sets and says it was removed
@@ -525,6 +891,10 @@ sensor:
 - A `LaserScan` with more than 65,535 rays is refused and counted in `refused`, because a block
   stores the ray count in 16 bits.
 
+A camera in mode `h264` is also refused when its topic's message package is not installed, as the
+topic appears on the graph; and each message is checked against the stream contract, as
+[When a stream breaks the contract](#when-a-stream-breaks-the-contract) describes.
+
 The platform also validates every camera and lidar upload. It rejects an object whose scene id and
 scene version it cannot resolve for your application key, and the object is discarded with every
 record in it. Check the scene id, the version number and the project as [Scenes](scenes.md)
@@ -539,13 +909,17 @@ properties:
 | -- | -- |
 | `c3d.ros.cameras`, `c3d.ros.lidars` | The configured names, comma-separated |
 | `c3d.ros.camera.<name>.topic` | The camera's topic |
-| `c3d.ros.camera.<name>.mode` | `video` or `stills` |
-| `c3d.ros.camera.<name>.rate_hertz`, `.max_width_pixels` | The camera's settings in force, defaults included. For a stills camera the rate is its `still_rate_hz` |
+| `c3d.ros.camera.<name>.mode` | `video`, `stills` or `h264` |
+| `c3d.ros.camera.<name>.rate_hertz`, `.max_width_pixels` | The camera's settings, defaults included. For a stills camera the rate is its `still_rate_hz`. A camera in mode `h264` records its `max_width_px` too, though nothing of it is resized |
 | `c3d.ros.camera.<name>.codec`, `.jpeg_quality` | For a stills camera: `jpeg`, and its `still_jpeg_quality`. It records none of the properties in the next row |
 | `c3d.ros.camera.<name>.codec`, `.preset`, `.crf`, `.max_bitrate_kilobits_per_second`, `.chunk_seconds` | How the camera is encoded: `h264`, the preset and `crf` in force, the bitrate cap with 0 for none, and the chunk length in seconds. The last two are the configured values when the session starts, and the ones the encoder runs with once the node chooses others. Each chunk's `encoderSettings` names its own |
+| `c3d.ros.camera.<name>.codec`, `.keep`, `.gop_stride`, `.tf_wait_seconds`, `.max_pose_age_seconds`, `.frame` | For an h264 camera: `h264`, and its settings in force. It records none of the encoder's properties |
 | `c3d.ros.camera.<name>.hfov_degrees`, `.vfov_degrees` | The field of view parameters, 0 when unset. Each chunk carries its own field of view; see [A camera's field of view](#a-cameras-field-of-view) |
 | `c3d.ros.camera.<name>.fov_source` | The source the camera is configured to take its chunks' field of view from: `parameter`, `camera_info`, or `none`. `camera_info` does not say that a CameraInfo arrived: a chunk whose first frame precedes the first one carries none |
 | `c3d.ros.camera.<name>.camera_info_topic` | The CameraInfo topic, resolved; empty when switched off |
+| `c3d.ros.camera.<name>.width_pixels`, `.height_pixels` | The image size the CameraInfo was calibrated at, its `width` and `height`. A reader rescales the intrinsics to a frame narrower than this, such as one `max_width_pixels` scaled down |
+| `c3d.ros.camera.<name>.fx_pixels`, `.fy_pixels`, `.cx_pixels`, `.cy_pixels` | The pinhole intrinsics, `K[0]`, `K[4]`, `K[2]` and `K[5]`, as the CameraInfo gives them: a region of interest is not applied |
+| `c3d.ros.camera.<name>.distortion_model`, `.distortion_coefficients` | The CameraInfo's `distortion_model` and `D`, comma-separated at whatever length the driver publishes it. Empty when the driver publishes none |
 | `c3d.ros.lidar.<name>.topic`, `.rate_hertz` | The lidar's topic and rate |
 | `c3d.ros.lidar.<name>.message_type` | `sensor_msgs/msg/LaserScan` or `sensor_msgs/msg/PointCloud2`, once the topic is subscribed |
 | `c3d.ros.lidar.<name>.intensities` | For a `LaserScan`: whether intensities are stored |
@@ -553,6 +927,11 @@ properties:
 | `c3d.ros.lidar.<name>.pointcloud.encoding` | For a `PointCloud2`: how its position planes are coded, `planarDeltaShuffleZstd` or `planarZstd` |
 
 A lidar whose topic never appears records neither `message_type` nor the settings that depend on it.
+
+The lens properties are recorded from the latest CameraInfo with usable intrinsics, whether or not
+`hfov_degrees` is set. A change during a session rewrites them, so the session holds the lens as of
+its last CameraInfo, not one per stretch of the session. A camera whose driver publishes none, or
+only zeros or non-finite values, records no lens.
 
 Every 5 seconds, the session also records what each sensor did since the session started, as sensor
 series, except where a row says otherwise:
@@ -572,6 +951,7 @@ series, except where a row says otherwise:
 | `c3d.camera.<name>.rejected_too_large` | Chunks the platform refused as larger than its 10 MiB, which were deleted. Counted since the node was configured. It reads 0 while the 8 MiB rule above holds, and the first one in a session is logged |
 | `c3d.camera.<name>.dropped_replay` | Frames a size restart could not encode again, because `replay_max_mb` had no room for them or the replacement encoder could not start |
 | `c3d.camera.<name>.backward_stamps`, `c3d.lidar.<name>.backward_stamps` | Frames, scans or clouds whose time is earlier than the one before them, as a simulator's clock, a stamp the clock rule replaced with its arrival, or a clock step makes. Each is stored where it came with its own time, never sorted or clamped |
+| `c3d.camera.<name>.h264_*` | An h264 camera's checks and losses by reason, and how its frames were posed: see [The series](#the-series). Recorded once more as the session ends, with the frames still held for their pose counted |
 | `c3d.lidar.<name>.dropped_oversize` | Clouds dropped whole for exceeding `max_points` |
 | `c3d.lidar.<name>.dropped_range` | Points dropped for being out of `int16_mm` range |
 

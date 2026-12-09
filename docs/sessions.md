@@ -177,6 +177,60 @@ one is rejected; a `~/start_session` whose `properties_json` names one is refuse
 one exception is `c3d.remote_variable.*` with the remote-variables fetch turned off; see
 [Turning the fetch off](remote-variables.md#turning-the-fetch-off).
 
+## Multiplayer lobbies
+
+Sessions that share a multiplayer lobby id are grouped in Session Replay and aligned on one
+wall-clock timeline, so a robot and the operator teleoperating it play back together. The node
+records the `lobby_id` parameter as the session property `c3d.multiplayer.lobbyId`, the property
+Unity's `Cognitive3D_Manager.SetLobbyId` writes, so a Unity session and a ROS session given the same
+id are grouped and aligned too. Session Replay reads the value trimmed, and ignores it when it is
+empty.
+
+```yaml
+lobby_id: "teleop-2026-12-07-a"   # empty, the default, records no lobby
+```
+
+The id is often known only once a teleop connection begins, after the session opened. Set it then:
+
+```bash
+ros2 param set /cognitive3d lobby_id "$LOBBY"
+```
+
+- A set applies to the open session at once, and to every session the node starts after it, until
+  it is changed again. With [`replay_gaze_show_vector`](#hiding-the-gaze-ray-in-session-replay),
+  it is a session parameter that reaches the open session; it works the same whether activation
+  or `~/start_session` opened it.
+- A session keeps one lobby: the last value written. Changing the id mid-session moves the whole
+  session to the new lobby.
+- Setting `""` clears it. A property cannot be taken back off a session once sent, so the open
+  session records an empty `c3d.multiplayer.lobbyId`, which Session Replay reads as no lobby;
+  sessions started after it record none.
+- The value is trimmed. One that is blank once trimmed, or longer than 256 bytes, is warned about
+  and ignored at configure, so the run still starts with no lobby, and a `ros2 param set` of one is
+  rejected with the reason and leaves the lobby in force unchanged.
+- `c3d.multiplayer.lobbyId` is the SDK's key: like any `c3d.` key, it is refused in
+  `session_properties` and `properties_json`, and the refusal points at `lobby_id`.
+
+## Hiding the gaze ray in Session Replay
+
+Session Replay draws a session's gaze as a ray. To have it not drawn for a session, set
+`replay_gaze_show_vector` to `false`:
+
+```yaml
+replay_gaze_show_vector: false   # true, the default, records nothing
+```
+
+- `false` records the session property `c3d.replay.gaze.showVector` as the boolean `false`.
+  Session Replay then does not draw this session's gaze ray; a viewer can still turn it on. Only this session is affected, and the gaze itself is recorded as before.
+- `true`, the default, records nothing: an absent property has no effect, so the session is what
+  it would be without the parameter.
+- A `ros2 param set` applies to the open session at once and to every session the node starts
+  after it. Setting `true` mid-session, after `false` was recorded, writes `true` to the open
+  session, since the platform keeps the last value written; sessions started after it record
+  nothing.
+- Only the node writes `c3d.replay.gaze.showVector`: like any `c3d.` key, it is refused in
+  `session_properties` and `properties_json`, and the refusal points at `replay_gaze_show_vector`.
+
 ## Time
 
 Every timestamp on the wire is Unix epoch seconds from the wall clock. ROS time never reaches the
@@ -292,8 +346,8 @@ the lowest tier are evicted to make room. From the first evicted to the last:
 1. camera and lidar
 2. poses and sensor series
 3. the robot's Dynamic Object samples
-4. events, which carry objectives and session boundaries, and the pose parts that carry session
-   properties
+4. events, which carry objectives and session boundaries, the pose parts that carry session
+   properties, and the [pose stream](pose.md)'s manifests
 
 The pose parts that carry a session's properties are kept with the events because the platform
 discards a session whose properties never arrive, `c3d.app.version` among them. A session's last
@@ -405,6 +459,7 @@ actions. `, refusing <n>` follows when it refuses some. The session line:
 | `session` | The open session's id. Empty between sessions. |
 | `poses=` | Pose samples recorded in this session. It rises at `sample_rate_hz` while the pose resolves. |
 | `frame=` | The reference frame the poses are in: `reference_frame`, or `fallback_reference_frame` after a fallback (see [Reference frames](coordinates.md#reference-frames)). Empty until the first pose. |
+| `rig=`, `rig_held=`, `rig_lost=` | With `pose.enabled` only: the [pose stream](pose.md)'s joints and samples in this session as `<joints>/<samples>`, the values held for a frame tf could not look up, and the frames that left the rig. |
 | `recorded=` | Records taken into sessions since configure: poses, sensor samples, events and Dynamic Object samples. Camera frames and lidar scans are not counted here. |
 | `dropped=` | Records lost before they reached the spool, since configure, as `c3d.records_dropped`. Anything above 0 is lost data; see [The size cap](#the-size-cap). |
 | `uploaded=` | Chunks the platform accepted, since configure. |

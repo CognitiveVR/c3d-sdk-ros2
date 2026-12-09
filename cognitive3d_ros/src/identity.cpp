@@ -91,4 +91,25 @@ void SetHostIdentityProperties(c3d::Session& session) {
   }
 }
 
+bool NormalizeLobbyId(const std::string& raw, std::string* normalized, std::string* problem) {
+  constexpr const char* kWhitespace = " \t\n\r\f\v";
+  const std::size_t first = raw.find_first_not_of(kWhitespace);
+  const std::string trimmed =
+      first == std::string::npos ? std::string()
+                                 : raw.substr(first, raw.find_last_not_of(kWhitespace) - first + 1);
+  if (trimmed.empty() && !raw.empty()) {
+    if (problem) *problem = "lobby_id is only whitespace; set it to \"\" for no lobby";
+    return false;
+  }
+  if (trimmed.size() > kLobbyIdMaxBytes) {
+    if (problem) {
+      *problem = "lobby_id is " + std::to_string(trimmed.size()) + " bytes, longer than the " +
+                 std::to_string(kLobbyIdMaxBytes) + " a lobby id may be";
+    }
+    return false;
+  }
+  if (normalized) *normalized = trimmed;
+  return true;
+}
+
 }  // namespace cognitive3d_ros

@@ -16,6 +16,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -35,6 +37,7 @@
 #include <utility>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include <action_msgs/msg/goal_status_array.hpp>
@@ -45,21 +48,28 @@
 #include <rcutils/logging.h>
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/range.hpp>
 #include <sensor_msgs/msg/temperature.hpp>
 #include <std_msgs/msg/float32.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <rosgraph_msgs/msg/clock.hpp>
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 
 #include "c3d/environment.hpp"
+#include "c3d/h264_inspect.hpp"
 #include "c3d/properties.hpp"
+#include "c3d/sha256.hpp"
 #include "cognitive3d_ros/doctor.hpp"
+#include "cognitive3d_ros/h264_camera.hpp"
+#include "cognitive3d_ros/media_config.hpp"
 #include "cognitive3d_ros/node.hpp"
+#include "hidden_type_support.hpp"
 #include "throttled_http_server.hpp"
 #include "cognitive3d_ros_msgs/msg/event.hpp"
 #include "cognitive3d_ros_msgs/srv/end_session.hpp"
@@ -616,6 +626,494 @@ TEST_F(SessionControlTest, AMalformedPropertiesBlobDoesNotCostTheEvent) {
 
   EXPECT_EQ(SpoolOccurrences("mission.failed"), 2)
       << "both events must survive their bad properties";
+}
+
+// An event placed at a frame of the publisher's own: `frame_id`, and `point` in it. rep103 sends raw
+// ROS axes, so the stored point IS the assertion, with no convention arithmetic in between.
+class EventPositionTest : public SessionControlTest {
+ protected:
+  // No rate cap, so six events published at once all arrive, and no remote variables fetch, whose
+  // `c3d.remote_variables.unavailable` event fires before any pose and carries
+  // `c3d.position_unknown`.
+  std::vector<rclcpp::Parameter> ExtraOverrides() override {
+    return {{"pose_convention", std::string("rep103")},
+            {"event_rate_limit_hz", 0.0},
+            {"remote_variables", false}};
+  }
+
+  // map -> odom at the origin; odom -> base_link 2 m along x and turned 90 degrees left, so a
+  // point in base_link that ignored the rotation would land on the wrong axis; base_link -> palm
+  // 0.5 m forward and 0.25 m up. The palm is therefore at map (2, 0.5, 0.25).
+  void PublishTree(tf2_ros::StaticTransformBroadcaster* tf) {
+    auto make = [&](const std::string& parent, const std::string& child, double x, double y,
+                    double z, double qz, double qw) {
+      geometry_msgs::msg::TransformStamped t;
+      t.header.frame_id = parent;
+      t.child_frame_id = child;
+      t.header.stamp = client_node_->now();
+      t.transform.translation.x = x;
+      t.transform.translation.y = y;
+      t.transform.translation.z = z;
+      t.transform.rotation.z = qz;
+      t.transform.rotation.w = qw;
+      return t;
+    };
+    const double half = std::sqrt(0.5);
+    tf->sendTransform({make("map", "odom", 0, 0, 0, 0, 1),
+                       make("odom", "base_link", 2.0, 0, 0, half, half),
+                       make("base_link", "palm", 0.5, 0, 0.25, 0, 1)});
+  }
+
+  void Publish(const std::string& name, const std::string& frame_id, double x = 0.0,
+               double y = 0.0, double z = 0.0) {
+    Event event;
+    event.name = name;
+    event.frame_id = frame_id;
+    event.point.x = x;
+    event.point.y = y;
+    event.point.z = z;
+    events_->publish(event);
+  }
+
+  void SpinFor(double seconds) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double>(seconds));
+    while (std::chrono::steady_clock::now() < deadline) {
+      executor_.spin_some(std::chrono::milliseconds(20));
+    }
+  }
+
+  // Every spooled body of one stream, parsed.
+  std::vector<nlohmann::json> Bodies(const std::string& stream) {
+    std::vector<nlohmann::json> found;
+    std::error_code ec;
+    for (const auto& entry : fs::recursive_directory_iterator(dir_, ec)) {
+      if (!entry.is_regular_file()) continue;
+      std::ifstream in(entry.path(), std::ios::binary);
+      const std::string text((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+      try {
+        const auto envelope = nlohmann::json::parse(text);
+        if (envelope.value("stream", std::string()) != stream) continue;
+        found.push_back(nlohmann::json::parse(envelope["body"].get<std::string>()));
+      } catch (const nlohmann::json::exception&) {
+        continue;
+      }
+    }
+    return found;
+  }
+
+  // name -> the point each event with that name was stored at.
+  std::map<std::string, std::vector<std::array<double, 3>>> EventPoints() {
+    std::map<std::string, std::vector<std::array<double, 3>>> points;
+    for (const auto& body : Bodies("events")) {
+      for (const auto& record : body["data"]) {
+        const auto& p = record["point"];
+        points[record["name"].get<std::string>()].push_back(
+            {p[0].get<double>(), p[1].get<double>(), p[2].get<double>()});
+      }
+    }
+    return points;
+  }
+
+  // The last value of a sensor series, or -1 when it was never recorded.
+  double LastSensorValue(const std::string& name) {
+    double last_t = -1.0, value = -1.0;
+    for (const auto& body : Bodies("sensors")) {
+      for (const auto& series : body["data"]) {
+        if (series["name"] != name) continue;
+        for (const auto& sample : series["data"]) {
+          if (sample[0].get<double>() >= last_t) {
+            last_t = sample[0].get<double>();
+            value = sample[1].get<double>();
+          }
+        }
+      }
+    }
+    return value;
+  }
+};
+
+void ExpectPoint(const std::map<std::string, std::vector<std::array<double, 3>>>& points,
+                 const std::string& name, double x, double y, double z) {
+  const auto it = points.find(name);
+  ASSERT_NE(it, points.end()) << name << " was not recorded";
+  ASSERT_EQ(it->second.size(), 1u) << name;
+  EXPECT_NEAR(it->second[0][0], x, 1e-4) << name;
+  EXPECT_NEAR(it->second[0][1], y, 1e-4) << name;
+  EXPECT_NEAR(it->second[0][2], z, 1e-4) << name;
+}
+
+TEST_F(EventPositionTest, AFrameAndAPointPlaceTheEventAndAnUnresolvableOneFallsBackCounted) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  PublishTree(&tf);
+  auto started = Start("event_positions");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);  // the pose timeline settles on map and samples the robot
+
+  Publish("test.at_robot", "");
+  Publish("test.at_palm", "palm");
+  Publish("test.ahead_of_palm", "palm", 0.1, 0.0, 0.0);
+  Publish("test.ahead_of_base", "base_link", 1.0, 0.0, 0.0);
+  Publish("test.unresolvable", "plam");
+  Publish("test.point_without_frame", "", 5.0, 5.0, 5.0);
+  // Past one self-telemetry interval, so the fallback series is recorded after all six arrived.
+  SpinFor(6.0);
+
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  const auto points = EventPoints();
+  ExpectPoint(points, "test.at_robot", 2.0, 0.0, 0.0);  // unset: exactly as before
+  ExpectPoint(points, "test.at_palm", 2.0, 0.5, 0.25);
+  // The point is in the palm's own axes, which are the base's, turned 90 degrees left of map's.
+  ExpectPoint(points, "test.ahead_of_palm", 2.0, 0.6, 0.25);
+  ExpectPoint(points, "test.ahead_of_base", 2.0, 1.0, 0.0);
+  // Never dropped: at the robot, and counted.
+  ExpectPoint(points, "test.unresolvable", 2.0, 0.0, 0.0);
+  ExpectPoint(points, "test.point_without_frame", 2.0, 0.0, 0.0);
+  EXPECT_EQ(LastSensorValue("c3d.event_position_fallbacks"), 2.0);
+  EXPECT_EQ(SpoolOccurrences("c3d.position_unknown"), 0);
+}
+
+// A session whose events never ask for a position of their own records no fallback series, as a
+// session without `gaze_frame` records no `c3d.gaze_frame_failures`.
+TEST_F(EventPositionTest, EventsAtTheRobotRecordNoFallbackSeries) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  PublishTree(&tf);
+  auto started = Start("event_positions_unset");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);
+  Publish("test.at_robot", "");
+  SpinFor(6.0);
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  ExpectPoint(EventPoints(), "test.at_robot", 2.0, 0.0, 0.0);
+  EXPECT_EQ(SpoolOccurrences("c3d.event_position_fallbacks"), 0);
+}
+
+// A frame whose broadcaster stops, a frame broadcast on a clock half a minute behind this one, and
+// points that are not numbers. tf keeps answering for the stopped frame, so once its stamp has stood
+// still past event_frame_stale_after_s its events fall back to the robot, counted; the lagging one
+// still advances, so it is live and placed, however far behind its stamps are; and a point that is
+// not a number is no place. The static palm beside them is placed throughout.
+TEST_F(EventPositionTest, AStoppedFrameAndANonFinitePointFallBackCountedAndALaggingClockDoesNot) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  PublishTree(&tf);
+  tf2_ros::TransformBroadcaster dynamic_tf(client_node_);
+  auto make = [&](const std::string& child, double y, double behind_s) {
+    geometry_msgs::msg::TransformStamped t;
+    t.header.frame_id = "base_link";
+    t.child_frame_id = child;
+    t.header.stamp = client_node_->now() - rclcpp::Duration::from_seconds(behind_s);
+    t.transform.translation.x = 0.5;
+    t.transform.translation.y = y;
+    t.transform.rotation.w = 1.0;
+    return t;
+  };
+  // At 20 Hz, on the clock tf stamps are on: the stopping palm until told to stop, and the lagging
+  // palm throughout with every stamp 30 s behind, well past the 5 s bound as an age.
+  bool stopping_alive = true;
+  auto broadcast = client_node_->create_wall_timer(std::chrono::milliseconds(50), [&]() {
+    std::vector<geometry_msgs::msg::TransformStamped> transforms{make("lagging_palm", 0.2, 30.0)};
+    if (stopping_alive) transforms.push_back(make("stopping_palm", -0.2, 0.0));
+    dynamic_tf.sendTransform(transforms);
+  });
+  auto started = Start("event_positions_stale");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.5);  // the pose timeline settles on map, and the node has matched /tf
+
+  // First seen, all three: placed.
+  Publish("test.at_palm", "palm");
+  Publish("test.at_stopping_palm_live", "stopping_palm");
+  Publish("test.at_lagging_palm_first", "lagging_palm");
+  Publish("test.nan_point", "palm", std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0);
+  Publish("test.inf_point", "palm", 0.0, 0.0, std::numeric_limits<double>::infinity());
+  SpinFor(0.5);
+  stopping_alive = false;
+  // Past the 5 s bound since the stopping palm's last stamp, with the node ticking throughout.
+  SpinFor(6.5);
+  Publish("test.at_stopping_palm", "stopping_palm");
+  Publish("test.at_lagging_palm_later", "lagging_palm");
+  // Past one self-telemetry interval, so the fallback series is recorded after every event.
+  SpinFor(6.0);
+  broadcast->cancel();
+
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  // The base is at map (2, 0) turned 90 degrees left, so base_link's (0.5, y) is map (2 - y, 0.5).
+  const auto points = EventPoints();
+  ExpectPoint(points, "test.at_palm", 2.0, 0.5, 0.25);
+  ExpectPoint(points, "test.at_stopping_palm_live", 2.2, 0.5, 0.0);
+  ExpectPoint(points, "test.at_lagging_palm_first", 1.8, 0.5, 0.0);
+  ExpectPoint(points, "test.at_lagging_palm_later", 1.8, 0.5, 0.0);
+  ExpectPoint(points, "test.at_stopping_palm", 2.0, 0.0, 0.0);
+  ExpectPoint(points, "test.nan_point", 2.0, 0.0, 0.0);
+  ExpectPoint(points, "test.inf_point", 2.0, 0.0, 0.0);
+  EXPECT_EQ(LastSensorValue("c3d.event_position_fallbacks"), 3.0);
+  EXPECT_EQ(SpoolOccurrences("c3d.position_unknown"), 0);
+}
+
+// A `gaze_frame` that is not in tf when the session starts -- a wrist at the end of an arm whose
+// joint states come later -- holds the gaze path and nothing posed in the reference frame beside
+// it. While the wait lasts an event at a frame of its own is placed, an event at the robot has no
+// body to be placed at and says so, and the wait is no pose failure: c3d.pose_failures stays 0.
+// Once the wrist is in tf, every gaze sample is the wrist's.
+class GazeFrameWaitTest : public EventPositionTest {
+ protected:
+  std::vector<rclcpp::Parameter> ExtraOverrides() override {
+    auto overrides = EventPositionTest::ExtraOverrides();
+    overrides.push_back({"gaze_frame", std::string("wrist")});
+    return overrides;
+  }
+};
+
+TEST_F(GazeFrameWaitTest, TheWaitHoldsTheGazePathAloneAndIsNoPoseFailure) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  PublishTree(&tf);
+  SpinFor(0.5);  // in the node's buffer before the session's first tick, so no tick misses it
+  auto started = Start("gaze_frame_wait");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);  // the reference frame is map; the wrist is not in tf, so the gaze path waits
+
+  Publish("test.held_at_palm", "palm");
+  Publish("test.held_at_robot", "");
+  SpinFor(0.5);
+  // The arm's chain arrives: the wrist 1 m above the base.
+  geometry_msgs::msg::TransformStamped wrist;
+  wrist.header.frame_id = "base_link";
+  wrist.child_frame_id = "wrist";
+  wrist.header.stamp = client_node_->now();
+  wrist.transform.translation.z = 1.0;
+  wrist.transform.rotation.w = 1.0;
+  tf.sendTransform(wrist);
+  SpinFor(1.0);
+  Publish("test.after_at_robot", "");
+  // Past one self-telemetry interval, so c3d.pose_failures is recorded after the wait.
+  SpinFor(6.0);
+
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  const auto points = EventPoints();
+  ExpectPoint(points, "test.held_at_palm", 2.0, 0.5, 0.25);
+  ExpectPoint(points, "test.held_at_robot", 0.0, 0.0, 0.0);
+  ExpectPoint(points, "test.after_at_robot", 2.0, 0.0, 0.0);
+  EXPECT_EQ(SpoolOccurrences("\"c3d.position_unknown\":true"), 1)
+      << "only the event at the robot during the wait has no body to be placed at";
+  EXPECT_EQ(LastSensorValue("c3d.event_position_fallbacks"), 0.0)
+      << "the event at the palm was placed, not sent to the robot";
+  EXPECT_EQ(LastSensorValue("c3d.pose_failures"), 0.0)
+      << "the wait was counted as a pose failure (-1: the series was never recorded)";
+  EXPECT_EQ(LastSensorValue("c3d.gaze_frame_failures"), 0.0)
+      << "nothing fell back to the body: the wrist resolved inside the wait";
+
+  std::size_t gaze_samples = 0;
+  for (const auto& body : Bodies("gaze")) {
+    for (const auto& record : body["data"]) {
+      if (!record.contains("p")) continue;
+      ++gaze_samples;
+      EXPECT_NEAR(record["p"][2].get<double>(), 1.0, 1e-4)
+          << "a gaze sample at the base, recorded while the wrist was awaited";
+    }
+  }
+  EXPECT_GT(gaze_samples, 0u);
+}
+
+// `diagnostics_frames` through the real node: a diagnostics status the rules give a frame is placed
+// at it, as an Event.msg `frame_id` would be, and one whose frame does not resolve falls back to the
+// robot and is counted in the same series. A status no rule names is at the robot, uncounted.
+class DiagnosticsFramesTest : public EventPositionTest {
+ protected:
+  std::vector<rclcpp::Parameter> ExtraOverrides() override {
+    auto overrides = EventPositionTest::ExtraOverrides();
+    overrides.push_back({"diagnostics_frames",
+                         std::vector<std::string>{"hardware_id:gripper_driver=palm",
+                                                  "name:arm/=no_such_frame"}});
+    overrides.push_back({"discovery_period_s", 0.2});
+    return overrides;
+  }
+
+  // component -> the point its diagnostics event was stored at.
+  std::map<std::string, std::vector<std::array<double, 3>>> DiagnosticPoints() {
+    std::map<std::string, std::vector<std::array<double, 3>>> points;
+    for (const auto& body : Bodies("events")) {
+      for (const auto& record : body["data"]) {
+        if (record["name"] != "robot.diagnostic.degraded") continue;
+        const auto& p = record["point"];
+        points[record["properties"].value("component", std::string())].push_back(
+            {p[0].get<double>(), p[1].get<double>(), p[2].get<double>()});
+      }
+    }
+    return points;
+  }
+};
+
+TEST_F(DiagnosticsFramesTest, AStatusWithAFrameIsPlacedThereAndAnUnresolvableOneFallsBackCounted) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  PublishTree(&tf);
+  auto diagnostics = client_node_->create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+      "/diagnostics", rclcpp::QoS(10).reliable());
+  SpinFor(1.0);  // discovered by type and subscribed
+  auto started = Start("diagnostics_frames");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);  // the pose timeline settles on map and samples the robot
+
+  diagnostic_msgs::msg::DiagnosticArray array;
+  auto status = [](const std::string& name, const std::string& hardware_id) {
+    diagnostic_msgs::msg::DiagnosticStatus s;
+    s.name = name;
+    s.hardware_id = hardware_id;
+    s.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+    return s;
+  };
+  array.status = {status("gripper: motor", "gripper_driver"), status("arm/elbow", ""),
+                  status("battery", "bms")};
+  diagnostics->publish(array);
+  // Past one self-telemetry interval, so the fallback series is recorded after the three.
+  SpinFor(6.0);
+
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  const auto points = DiagnosticPoints();
+  ExpectPoint(points, "gripper: motor", 2.0, 0.5, 0.25);  // the palm
+  ExpectPoint(points, "arm/elbow", 2.0, 0.0, 0.0);        // its frame is not in tf: the robot
+  ExpectPoint(points, "battery", 2.0, 0.0, 0.0);          // no rule: the robot, as ever
+  EXPECT_EQ(LastSensorValue("c3d.event_position_fallbacks"), 1.0);
+  EXPECT_EQ(SpoolOccurrences("c3d.position_unknown"), 0);
+}
+
+// The pose stream's rig at the start of a session, as the node runs it. With a `gaze_frame` on an
+// arm the rig waits with the gaze path, so its own start-of-session wait for a complete tree
+// (TfRigSamplerConfig::start_settle_s, 1 s) starts once the arm is in tf, not once the reference
+// frame resolves. Without one, nothing changes. map -> odom -> base_link are static and in tf
+// before the session starts; the arm's links are published later, each on its own.
+class RigStartTest : public EventPositionTest {
+ protected:
+  std::vector<rclcpp::Parameter> ExtraOverrides() override {
+    auto overrides = EventPositionTest::ExtraOverrides();
+    overrides.push_back({"pose.enabled", true});
+    overrides.push_back({"pose.read_robot_description", false});
+    overrides.push_back({"gaze_frame", GazeFrame()});
+    overrides.push_back({"reference_frame_grace_s", Grace()});
+    return overrides;
+  }
+  virtual std::string GazeFrame() const { return "palm"; }
+  virtual double Grace() const { return 5.0; }
+
+  geometry_msgs::msg::TransformStamped Link(const std::string& parent, const std::string& child,
+                                            double z) {
+    geometry_msgs::msg::TransformStamped t;
+    t.header.frame_id = parent;
+    t.child_frame_id = child;
+    t.header.stamp = client_node_->now();
+    t.transform.translation.z = z;
+    t.transform.rotation.w = 1.0;
+    return t;
+  }
+  void PublishBody(tf2_ros::StaticTransformBroadcaster* tf) {
+    tf->sendTransform({Link("map", "odom", 0.0), Link("odom", "base_link", 0.0)});
+  }
+  void StartWithBodyInTf(tf2_ros::StaticTransformBroadcaster* tf) {
+    PublishBody(tf);
+    SpinFor(0.5);  // in the node's buffer before the session's first tick
+    auto started = Start("rig_start");
+    ASSERT_NE(started, nullptr);
+    ASSERT_TRUE(started->ok) << started->message;
+  }
+  std::uint64_t ManifestSends() { return node_->rig_sampler()->manifest_sends(); }
+  std::vector<std::string> Joints() {
+    std::vector<std::string> names;
+    for (const auto& joint : node_->rig_sampler()->joints()) names.push_back(joint.name);
+    std::sort(names.begin(), names.end());
+    return names;
+  }
+  bool SpinUntilTrue(const std::function<bool()>& condition, double seconds) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double>(seconds));
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (condition()) return true;
+      executor_.spin_some(std::chrono::milliseconds(20));
+    }
+    return condition();
+  }
+};
+
+// The palm hangs off the arm. The arm's first link joins 1.5 s into the session, past the rig's 1 s
+// settle, and the palm 0.5 s after it: the rig sends nothing until the palm has resolved, and then
+// one manifest with the whole arm in it. Posed from the moment the reference frame resolved, it
+// sent a stub of the body at 1 s and the arm in a re-send.
+TEST_F(RigStartTest, AnArmThatJoinsBeforeTheGazeFrameResolvesIsInTheFirstManifest) {
+  ASSERT_NE(node_->rig_sampler(), nullptr);
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  StartWithBodyInTf(&tf);
+  SpinFor(1.5);
+  tf.sendTransform(Link("base_link", "arm_link", 0.3));
+  SpinFor(0.5);
+  EXPECT_EQ(ManifestSends(), 0u)
+      << "a manifest went out while the gaze path still waited for the palm: " << Joints().size()
+      << " joint(s)";
+  tf.sendTransform(Link("arm_link", "palm", 0.2));
+  ASSERT_TRUE(SpinUntilTrue([&] { return ManifestSends() >= 1; }, 5.0))
+      << "the rig was held past the palm resolving";
+  SpinFor(0.5);
+  EXPECT_EQ(ManifestSends(), 1u) << "the first manifest was a stub of the rig";
+  EXPECT_EQ(Joints(), (std::vector<std::string>{"arm_link", "base_link", "palm"}));
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+}
+
+// A gaze frame that never resolves holds the rig no longer than it holds the gaze path: here
+// `reference_frame_grace_s` is 2 s, and the rig's 1 s settle starts when it runs out, so its first
+// manifest is about 3 s in, where a rig that did not wait sends it at about 1 s.
+class RigStartUnresolvedGazeFrameTest : public RigStartTest {
+ protected:
+  std::string GazeFrame() const override { return "wrist"; }
+  double Grace() const override { return 2.0; }
+};
+
+TEST_F(RigStartUnresolvedGazeFrameTest, TheGraceRunningOutReleasesTheRig) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  StartWithBodyInTf(&tf);
+  SpinFor(1.8);
+  EXPECT_EQ(ManifestSends(), 0u) << "the rig did not wait for the gaze frame";
+  ASSERT_TRUE(SpinUntilTrue([&] { return ManifestSends() >= 1; }, 4.0))
+      << "a gaze frame that never resolves held the rig past its grace";
+  EXPECT_EQ(Joints(), (std::vector<std::string>{"base_link"}));
+}
+
+// Without `gaze_frame` the rig settles from the first tick the reference frame resolves at, as
+// before: the body alone at about 1 s, and an arm that joins after that in a re-send.
+class RigStartNoGazeFrameTest : public RigStartTest {
+ protected:
+  std::string GazeFrame() const override { return ""; }
+};
+
+TEST_F(RigStartNoGazeFrameTest, TheRigSettlesFromTheReferenceFrameAsBefore) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  StartWithBodyInTf(&tf);
+  ASSERT_TRUE(SpinUntilTrue([&] { return ManifestSends() >= 1; }, 2.5))
+      << "the rig waited with no gaze_frame to wait for";
+  EXPECT_EQ(Joints(), (std::vector<std::string>{"base_link"}));
+  tf.sendTransform(Link("base_link", "arm_link", 0.3));
+  ASSERT_TRUE(SpinUntilTrue([&] { return ManifestSends() >= 2; }, 3.0));
+  EXPECT_EQ(Joints(), (std::vector<std::string>{"arm_link", "base_link"}));
 }
 
 // The key has one source, the process environment, and the refusals say so by the variable's
@@ -1188,6 +1686,83 @@ TEST_F(LifecycleContractTest, AStaleRobotTransformIsCountedInTheSession) {
   EXPECT_TRUE(counted) << "no c3d.stale_poses sample above zero reached the spool";
 }
 
+namespace {
+
+std::string NamedRobot(const std::string& name) {
+  return "<robot name=\"" + name + "\"><link name=\"base_link\"/><link name=\"laser\"/>"
+         "<joint name=\"laser_mount\" type=\"fixed\"><parent link=\"base_link\"/>"
+         "<child link=\"laser\"/></joint></robot>";
+}
+
+}  // namespace
+
+// robot_state_publisher latches its description: published once, before or after this node
+// subscribes. The node reads it either way, reads a new one mid-run, lets go of one it cannot
+// read, and holds none while inactive.
+TEST_F(LifecycleContractTest, TheRobotDescriptionIsReadWhetherPublishedBeforeOrAfterActivation) {
+  MakeNode(/*auto_start_session=*/false, {{"pose.enabled", true}});
+  auto publisher = client_->create_publisher<std_msgs::msg::String>(
+      "/robot_description", rclcpp::QoS(1).reliable().transient_local());
+  const auto publish = [&](const std::string& xml) {
+    std_msgs::msg::String message;
+    message.data = xml;
+    publisher->publish(message);
+  };
+  const auto robot_is = [this](const std::string& name) {
+    const auto description = node_->robot_description();
+    return description != nullptr && description->robot_name == name &&
+           description->sha256 == c3d::Sha256Hex(NamedRobot(name));
+  };
+  publish(NamedRobot("published_before"));
+
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_TRUE(node_->resolved_pose_read_robot_description()) << "on by default";
+  SpinUntil([] { return false; }, std::chrono::milliseconds(200));
+  EXPECT_EQ(node_->robot_description(), nullptr) << "a configured but inactive node reads nothing";
+  EXPECT_EQ(client_->count_subscribers("/robot_description"), 0u);
+
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  ASSERT_TRUE(SpinUntil([&] { return robot_is("published_before"); }))
+      << "the description latched before the node subscribed";
+  EXPECT_EQ(node_->robot_description()->joints.size(), 1u);
+
+  publish(NamedRobot("published_after"));
+  EXPECT_TRUE(SpinUntil([&] { return robot_is("published_after"); }))
+      << "a new description while active replaces the one in force";
+
+  publish("<robot name=\"broken\"><link name=\"a\"/></robo>");
+  EXPECT_TRUE(SpinUntil([&] { return node_->robot_description() == nullptr; }))
+      << "the latest description is the robot's: one that cannot be read leaves none in force";
+
+  publish(NamedRobot("published_while_active"));
+  EXPECT_TRUE(SpinUntil([&] { return robot_is("published_while_active"); }));
+  ASSERT_EQ(node_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_EQ(node_->robot_description(), nullptr) << "an inactive node holds no description";
+  EXPECT_TRUE(SpinUntil([&] { return client_->count_subscribers("/robot_description") == 0; }));
+
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  EXPECT_TRUE(SpinUntil([&] { return robot_is("published_while_active"); }))
+      << "read again from the latched message at the next activation";
+}
+
+TEST_F(LifecycleContractTest, TheRobotDescriptionIsNotSubscribedWhenTheRigCannotUseIt) {
+  for (const auto& extra : std::vector<std::vector<rclcpp::Parameter>>{
+           {{"pose.enabled", true}, {"pose.read_robot_description", false}},
+           {{"pose.enabled", false}}}) {
+    if (node_) executor_.remove_node(node_->get_node_base_interface());
+    MakeNode(/*auto_start_session=*/false, extra);
+    ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+    // Long enough for the events subscription to be seen, which is created beside it.
+    EXPECT_TRUE(SpinUntil([&] { return client_->count_subscribers("/cognitive3d/events") > 0; }));
+    EXPECT_EQ(client_->count_subscribers("/robot_description"), 0u)
+        << extra[0].get_name() << " " << extra[0].value_to_string();
+    EXPECT_EQ(node_->robot_description(), nullptr);
+    ASSERT_EQ(node_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    EXPECT_TRUE(SpinUntil([&] { return client_->count_subscribers("/cognitive3d/events") == 0; }));
+  }
+}
+
 // An unset spool_dir is a per-user state directory, never a shared world-writable one.
 TEST(SpoolDirectory, TheDefaultIsAPerUserStateDirectory) {
   using Env = std::map<std::string, std::string>;
@@ -1436,7 +2011,8 @@ TEST_F(LifecycleContractTest, TheDefaultSpoolCapIsOneGibibyte) {
   node_->cleanup();
 }
 
-// The gaze envelope's `interval` is the time one sample stands for, so it follows the rate.
+// The gaze envelope's interval is the time one sample stands for, so it follows the rate, under
+// `gazeinterval` (the key the gateway reads) and `interval` (the one the other SDKs send) alike.
 TEST_F(LifecycleContractTest, TheGazeIntervalFollowsTheSampleRate) {
   MakeNode(/*auto_start_session=*/true, {{"sample_rate_hz", 4.0}});
   ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
@@ -1457,7 +2033,10 @@ TEST_F(LifecycleContractTest, TheGazeIntervalFollowsTheSampleRate) {
       const auto body = nlohmann::json::parse(envelope["body"].get<std::string>());
       if (!body.contains("interval")) continue;
       ++gaze;
-      if (body["interval"].get<double>() == 0.25) ++at_the_rate;
+      if (body["interval"].get<double>() == 0.25 && body.contains("gazeinterval") &&
+          body["gazeinterval"].get<double>() == 0.25) {
+        ++at_the_rate;
+      }
     } catch (const nlohmann::json::exception&) {
     }
   }
@@ -3364,8 +3943,10 @@ TEST(GazeFrame, TheFrameItsConventionAndItsFailuresAreRecordedUnderTheGazeFrameN
     return bodies;
   };
 
-  // Past the first self-telemetry record, which can predate the first pose, to the next one.
-  const auto inferred = run("auto", {}, std::chrono::milliseconds(6500));
+  // Past the first self-telemetry record, which can predate the first pose, to the next one. No
+  // wait for the frame to first resolve (pose_sampler's tests have it), so it falls back at once.
+  const auto inferred =
+      run("auto", {{"reference_frame_grace_s", 0.0}}, std::chrono::milliseconds(6500));
   const auto sent = UnionOfProperties(inferred);
   ASSERT_TRUE(sent.contains("c3d.ros.gaze_frame")) << sent.dump();
   EXPECT_EQ(sent["c3d.ros.gaze_frame"], "head_optical_frame");
@@ -3590,10 +4171,14 @@ int SpooledCameraParts(const fs::path& dir) {
 // One camera frame stamped 50 ms ahead of its tf chain, through a running node: the chain stands
 // still for `catch_up_s` of ROS time after the frame is published and then catches up, and no
 // further frame arrives to prompt a retry. With `real_time_factor` above 0 the node runs on a
-// simulated clock that advances that much per wall-clock second. Returns the camera parts the
+// simulated clock that advances that much per wall-clock second. With `freeze_after_frame` (and a
+// simulated clock) the clock stops at the last transform once the frame is sent and the chain never
+// catches up, so the frame is still held when the session ends. Returns the camera parts the
 // session spooled.
-int OneFrameAheadOfItsChain(const fs::path& dir, double catch_up_s, double real_time_factor = 0.0) {
+int OneFrameAheadOfItsChain(const fs::path& dir, double catch_up_s, double real_time_factor = 0.0,
+                            bool freeze_after_frame = false) {
   const bool simulated = real_time_factor > 0.0;
+  std::optional<rclcpp::Time> frozen;
   rclcpp::NodeOptions options;
   auto overrides = OfflineSessionOverrides(dir);
   if (simulated) overrides.push_back({"use_sim_time", true});
@@ -3615,6 +4200,7 @@ int OneFrameAheadOfItsChain(const fs::path& dir, double catch_up_s, double real_
   const auto wall_start = std::chrono::steady_clock::now();
   const auto ros_now = [&]() {
     if (!simulated) return publishers->now();
+    if (frozen) return *frozen;
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
     return rclcpp::Time(static_cast<int64_t>((100.0 + real_time_factor * elapsed) * 1e9),
@@ -3686,6 +4272,15 @@ int OneFrameAheadOfItsChain(const fs::path& dir, double catch_up_s, double real_
   frame.step = 24;
   frame.data.assign(8 * 8 * 3, 64);
   image->publish(frame);
+  if (simulated && freeze_after_frame) {
+    frozen = last_chain;
+    spin_for(std::chrono::milliseconds(600), false);
+    node->deactivate();
+    executor.remove_node(node->get_node_base_interface());
+    executor.remove_node(publishers);
+    node.reset();
+    return SpooledCameraParts(dir);
+  }
   const double catch_up_wall_s = simulated ? catch_up_s / real_time_factor : catch_up_s;
   spin_for(std::chrono::milliseconds(static_cast<int>(catch_up_wall_s * 1000.0)), false);
   spin_for(std::chrono::milliseconds(300), true);
@@ -4088,6 +4683,299 @@ std::vector<double> SpooledSeries(const fs::path& dir, const std::string& name) 
 }
 
 }  // namespace
+
+// A frame still held for tf when its session ends is counted a pose failure, and the count is
+// recorded then, for a video camera as for an h264 one: the telemetry tick that would record it
+// comes after the session has ended. The simulated clock stops with the chain behind the frame, so
+// it is held until the end.
+TEST(NodeMediaHold, AVideoFrameStillHeldAtTheEndIsRecordedAsAPoseFailure) {
+  const auto dir = fs::temp_directory_path() / ("c3d_endhold_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  EXPECT_EQ(OneFrameAheadOfItsChain(dir, 0.0, 1.0, /*freeze_after_frame=*/true), 0)
+      << "the held frame was recorded, so it was not held at the end";
+  const std::vector<double> failures = SpooledSeries(dir, "c3d.camera.front.pose_failures");
+  ASSERT_FALSE(failures.empty()) << "c3d.camera.front.pose_failures was never recorded";
+  EXPECT_EQ(*std::max_element(failures.begin(), failures.end()), 1.0)
+      << "the frame held at the end was not counted in the session's last pose_failures";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+namespace {
+
+// Every sample of one series in the spooled sensor payloads, as (wire time, value).
+std::vector<std::pair<double, double>> SpooledPoints(const fs::path& dir,
+                                                     const std::string& name) {
+  std::vector<std::pair<double, double>> points;
+  for (const auto& body : SpooledBodies(dir)) {
+    for (const auto& series : body.value("data", nlohmann::json::array())) {
+      if (!series.is_object() || series.value("name", "") != name) continue;
+      for (const auto& point : series.value("data", nlohmann::json::array())) {
+        if (point.is_array() && point.size() >= 2) {
+          points.emplace_back(point[0].get<double>(), point[1].get<double>());
+        }
+      }
+    }
+  }
+  std::sort(points.begin(), points.end());
+  return points;
+}
+
+// How a run of HeldH264Camera ends: a deactivate, a shutdown straight from ACTIVE, or a deactivate,
+// a second session (activate, frames again) and a deactivate that ends it.
+enum class HeldEnd { kDeactivate, kShutdown, kSecondSession };
+
+// What a run of HeldH264Camera left in its spool, read before the spool is removed.
+struct HeldRun {
+  std::size_t sent = 0;
+  // The wire time just before the last end: a point at or after it was recorded by that end.
+  double before_end = 0.0;
+  std::map<std::string, std::vector<std::pair<double, double>>> points;
+
+  // The last value of `c3d.camera.wrist.<series>`, or -1 when it was never recorded.
+  double Last(const std::string& series) const {
+    const auto found = points.find(series);
+    return found == points.end() || found->second.empty() ? -1.0 : found->second.back().second;
+  }
+  bool Recorded(const std::string& series) const {
+    const auto found = points.find(series);
+    return found != points.end() && !found->second.empty();
+  }
+  // How many times the last end recorded `c3d.camera.wrist.<series>`.
+  std::size_t AtEnd(const std::string& series) const {
+    std::size_t count = 0;
+    const auto found = points.find(series);
+    if (found == points.end()) return 0;
+    for (const auto& point : found->second) {
+      if (point.first >= before_end) ++count;
+    }
+    return count;
+  }
+};
+
+// An h264 camera "wrist" on base_link, whose frames are sent for 1.5 s at 30 Hz and the session
+// then ended as `end` says. With `lagging_chain`, base_link moves along x in odom and each of its
+// transforms is stamped 0.4 s before it is sent, as a robot's tf often lags: each frame is held for
+// tf_wait_s 0.2 and then takes tf's newest pose, 0.2 to 0.25 s old, under max_pose_age_s 0.5, so at
+// the end the last 0.2 s of frames are still held, with a newest pose in tf for each. Without it,
+// odom to base_link is a static transform and no frame is ever held.
+void HeldH264Camera(bool lagging_chain, HeldEnd end, const std::string& tag, HeldRun* out) {
+  const auto dir =
+      fs::temp_directory_path() / ("c3d_h264hold_" + tag + "_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const std::string topic = "/probe/h264_held_" + tag;
+  rclcpp::NodeOptions options;
+  auto overrides = OfflineSessionOverrides(dir);
+  overrides.push_back({"auto_start_session", true});
+  overrides.push_back({"remote_variables", false});
+  overrides.push_back({"reference_frame", std::string("odom")});
+  overrides.push_back({"fallback_reference_frame", std::string("")});
+  overrides.push_back({"discovery_period_s", 0.2});
+  overrides.push_back({"cameras", std::vector<std::string>{"wrist"}});
+  overrides.push_back({"camera.wrist.mode", std::string("h264")});
+  overrides.push_back({"camera.wrist.topic", topic});
+  overrides.push_back({"camera.wrist.camera_info_topic", std::string("")});
+  overrides.push_back({"camera.wrist.tf_wait_s", 0.2});
+  overrides.push_back({"camera.wrist.max_pose_age_s", 0.5});
+  options.parameter_overrides(overrides);
+  auto node = std::make_shared<cognitive3d_ros::Cognitive3DNode>(options);
+
+  auto publishers = std::make_shared<rclcpp::Node>("c3d_test_h264_hold_" + tag);
+  auto video = publishers->create_publisher<sensor_msgs::msg::CompressedImage>(
+      topic, rclcpp::QoS(100).reliable());
+  tf2_ros::TransformBroadcaster chain(publishers);
+  tf2_ros::StaticTransformBroadcaster mount(publishers);
+  geometry_msgs::msg::TransformStamped optical;
+  optical.header.frame_id = "base_link";
+  optical.child_frame_id = "camera0_color_optical_frame";
+  optical.transform.rotation.w = 1.0;
+  std::vector<geometry_msgs::msg::TransformStamped> statics{optical};
+  if (!lagging_chain) {
+    geometry_msgs::msg::TransformStamped base;
+    base.header.frame_id = "odom";
+    base.child_frame_id = "base_link";
+    base.transform.rotation.w = 1.0;
+    statics.push_back(base);
+  }
+  mount.sendTransform(statics);
+  const auto start = std::chrono::steady_clock::now();
+  const auto send_chain = [&]() {
+    if (!lagging_chain) return;
+    geometry_msgs::msg::TransformStamped base;
+    base.header.stamp = publishers->now() - rclcpp::Duration::from_seconds(0.4);
+    base.header.frame_id = "odom";
+    base.child_frame_id = "base_link";
+    base.transform.translation.x =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    base.transform.rotation.w = 1.0;
+    chain.sendTransform(base);
+  };
+
+  std::ifstream in(std::string(C3D_H264_FIXTURES) + "/gop5_64x48.h264", std::ios::binary);
+  const std::vector<std::string> units = c3d::SplitH264AccessUnits(
+      std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()));
+  ASSERT_GE(units.size(), 10u);
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node->get_node_base_interface());
+  executor.add_node(publishers);
+  // The chain at 20 Hz throughout and, with `frames`, a frame every 33 ms stamped as it is sent:
+  // GOPs of the fixture's first ten units, each opening on an IDR with its parameter sets. Each
+  // burst of frames starts on an IDR, so a second session's first frame is one.
+  const auto spin_for = [&](std::chrono::milliseconds span, bool frames) {
+    const auto until = std::chrono::steady_clock::now() + span;
+    auto next_chain = std::chrono::steady_clock::now();
+    auto next_frame = next_chain;
+    std::size_t in_burst = 0;
+    while (std::chrono::steady_clock::now() < until) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= next_chain) {
+        send_chain();
+        next_chain += std::chrono::milliseconds(50);
+      }
+      if (frames && now >= next_frame) {
+        sensor_msgs::msg::CompressedImage frame;
+        frame.header.stamp = publishers->now();
+        frame.header.frame_id = "camera0_color_optical_frame";
+        frame.format = "h264";
+        const std::string& unit = units[in_burst++ % 10];
+        frame.data.assign(unit.begin(), unit.end());
+        video->publish(frame);
+        ++out->sent;
+        next_frame += std::chrono::milliseconds(33);
+      }
+      executor.spin_some(std::chrono::milliseconds(5));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  const auto record_frames = [&]() {
+    const auto subscribed_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (video->get_subscription_count() == 0 &&
+           std::chrono::steady_clock::now() < subscribed_by) {
+      spin_for(std::chrono::milliseconds(50), false);
+    }
+    ASSERT_GT(video->get_subscription_count(), 0u) << "the camera was never subscribed";
+    // Past the lag, so tf has the chain and the pose timeline is on odom.
+    spin_for(std::chrono::milliseconds(800), false);
+    spin_for(std::chrono::milliseconds(1500), true);
+    // Long enough for the last frame to arrive, well inside its 0.2 s hold.
+    spin_for(std::chrono::milliseconds(40), false);
+  };
+
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
+      << node->configure_error();
+  ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  ASSERT_NO_FATAL_FAILURE(record_frames());
+  out->before_end = publishers->now().seconds();
+  if (end == HeldEnd::kShutdown) {
+    ASSERT_EQ(node->shutdown().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_FINALIZED);
+  } else {
+    ASSERT_EQ(node->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  }
+  if (end == HeldEnd::kSecondSession) {
+    spin_for(std::chrono::milliseconds(300), false);
+    ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+    ASSERT_NO_FATAL_FAILURE(record_frames());
+    out->before_end = publishers->now().seconds();
+    ASSERT_EQ(node->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  }
+  executor.remove_node(node->get_node_base_interface());
+  executor.remove_node(publishers);
+  node.reset();
+
+  for (const std::string series :
+       {"h264_forwarded", "frames", "h264_lost_after_gate", "h264_pose_newest",
+        "h264_pose_age_ms_max", "h264_frames_lost.no_pose"}) {
+    out->points[series] = SpooledPoints(dir, "c3d.camera.wrist." + series);
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+}  // namespace
+
+// Deactivate tears the tf listener down and clears its buffer; frames held for a lagging tf must be
+// posed before that, not lost as no_pose. And the series the end records are recorded once.
+TEST(NodeMediaHold, H264FramesHeldForALaggingTfAtDeactivateAreRecorded) {
+  HeldRun run;
+  ASSERT_NO_FATAL_FAILURE(
+      HeldH264Camera(/*lagging_chain=*/true, HeldEnd::kDeactivate, "off", &run));
+  const double forwarded = run.Last("h264_forwarded");
+  const double frames = run.Last("frames");
+  const double lost_after_gate = run.Last("h264_lost_after_gate");
+  ASSERT_GE(forwarded, 20.0) << "too few of the " << run.sent << " frames sent passed the gate";
+  EXPECT_EQ(forwarded, frames + lost_after_gate) << "a forwarded frame is not accounted for";
+  // Every frame took the newest pose, so the hold always ran out: the last ones were held at the
+  // end, and before the fix those were lost as no_pose.
+  EXPECT_EQ(run.Last("h264_pose_newest"), forwarded);
+  EXPECT_EQ(lost_after_gate, 0.0) << "frames held at deactivate were lost";
+  EXPECT_FALSE(run.Recorded("h264_frames_lost.no_pose"))
+      << "frames held at deactivate were lost as no_pose, with a pose in tf for each";
+  EXPECT_EQ(frames, forwarded);
+  // Finished before the teardown and again in StopSession: the end's series recorded once. The
+  // session drops a sample equal to the last, so a second recording shows in the one series that
+  // changes: the newest poses' age over the period, which the first recording took, recorded again
+  // as 0 over nothing.
+  EXPECT_GT(run.Last("h264_pose_age_ms_max"), 0.0)
+      << "the end's pose age was recorded again, over a period with no frame in it";
+  for (const std::string series :
+       {"h264_forwarded", "frames", "h264_pose_newest", "h264_pose_age_ms_max"}) {
+    EXPECT_EQ(run.AtEnd(series), 1u) << "c3d.camera.wrist." << series << " recorded "
+                                     << run.AtEnd(series) << " times at the end";
+  }
+}
+
+// Shutdown can come straight from ACTIVE, without a deactivate, and tears tf down as deactivate
+// does: the frames held then are posed first too.
+TEST(NodeMediaHold, H264FramesHeldForALaggingTfAtShutdownAreRecorded) {
+  HeldRun run;
+  ASSERT_NO_FATAL_FAILURE(HeldH264Camera(/*lagging_chain=*/true, HeldEnd::kShutdown, "shut", &run));
+  const double forwarded = run.Last("h264_forwarded");
+  ASSERT_GE(forwarded, 20.0) << "too few of the " << run.sent << " frames sent passed the gate";
+  EXPECT_EQ(run.Last("h264_pose_newest"), forwarded);
+  EXPECT_EQ(run.Last("h264_lost_after_gate"), 0.0) << "frames held at shutdown were lost";
+  EXPECT_FALSE(run.Recorded("h264_frames_lost.no_pose"))
+      << "frames held at shutdown were lost as no_pose, with a pose in tf for each";
+  EXPECT_EQ(run.Last("frames"), forwarded);
+  EXPECT_GT(run.Last("h264_pose_age_ms_max"), 0.0)
+      << "the end's pose age was recorded again, over a period with no frame in it";
+  for (const std::string series :
+       {"h264_forwarded", "frames", "h264_pose_newest", "h264_pose_age_ms_max"}) {
+    EXPECT_EQ(run.AtEnd(series), 1u) << "c3d.camera.wrist." << series << " recorded "
+                                     << run.AtEnd(series) << " times at the end";
+  }
+}
+
+// With nothing held at the end, the end still records an h264 camera's series: the telemetry tick
+// that would record its last frames comes after the session has ended.
+TEST(NodeMediaHold, H264SeriesAreRecordedAtTheEndWithNothingHeld) {
+  HeldRun run;
+  ASSERT_NO_FATAL_FAILURE(
+      HeldH264Camera(/*lagging_chain=*/false, HeldEnd::kDeactivate, "static", &run));
+  const double forwarded = run.Last("h264_forwarded");
+  ASSERT_GE(forwarded, 20.0) << "too few of the " << run.sent << " frames sent passed the gate";
+  EXPECT_EQ(run.Last("frames"), forwarded);
+  for (const std::string series : {"h264_forwarded", "frames"}) {
+    EXPECT_EQ(run.AtEnd(series), 1u) << "c3d.camera.wrist." << series << " recorded "
+                                     << run.AtEnd(series) << " times at the end";
+  }
+}
+
+// The once-per-session guard on the end's recording is reset by each session: a second session in
+// the same process records its series at its own end, with nothing held then.
+TEST(NodeMediaHold, ASecondSessionsEndRecordsItsH264SeriesToo) {
+  HeldRun run;
+  ASSERT_NO_FATAL_FAILURE(
+      HeldH264Camera(/*lagging_chain=*/false, HeldEnd::kSecondSession, "two", &run));
+  const double forwarded = run.Last("h264_forwarded");
+  ASSERT_GE(forwarded, 20.0) << "too few of the " << run.sent << " frames sent passed the gate";
+  EXPECT_EQ(run.Last("frames"), forwarded);
+  for (const std::string series : {"h264_forwarded", "frames"}) {
+    EXPECT_EQ(run.AtEnd(series), 1u) << "c3d.camera.wrist." << series << " recorded "
+                                     << run.AtEnd(series) << " times at the second session's end";
+  }
+}
 
 // A refused key keeps every chunk and sends none, which from outside looks like a slow link. The
 // node says which it is in ~/diagnostics, in its periodic report and in the session's c3d.* series.
@@ -4553,6 +5441,39 @@ TEST_F(LifecycleContractTest, ASensorTopicOfAnotherTypeThanItsKindIsAnErrorAtSub
                       "std_msgs/msg/Float32 on the graph"),
             1u);
   EXPECT_EQ(log.Count("sensor.ultra.kind"), 0u) << "a Float32 topic is a cone rangefinder's";
+  node_->deactivate();
+}
+
+// An h264 camera whose topic's type has no type support on this host is refused at discovery,
+// once, naming the package and the line that installs it. It is never subscribed: a generic
+// subscription would throw for it at every discovery tick.
+TEST_F(LifecycleContractTest, AnH264CameraWhoseTypeSupportIsMissingIsRefusedOnceNamingIt) {
+  LogCapture log;
+  MakeNode(false, {{"cameras", std::vector<std::string>{"pkt"}},
+                   {"camera.pkt.topic", std::string("/packet/ffmpeg")},
+                   {"camera.pkt.mode", std::string("h264")},
+                   {"camera.pkt.camera_info_topic", std::string("")},
+                   {"discovery_period_s", 0.2}});
+  // Made while the type support loads, as on the camera's own host.
+  auto packets = client_->create_generic_publisher(
+      "/packet/ffmpeg", cognitive3d_ros::kFfmpegPacketType, rclcpp::QoS(10).reliable());
+  const HiddenTypeSupport hidden("ffmpeg_image_transport_msgs");
+  ASSERT_NE(cognitive3d_ros::MissingTypeSupport(cognitive3d_ros::kFfmpegPacketType), "")
+      << "the type support was not hidden, so this test would show nothing";
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
+      << node_->configure_error();
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  const std::string refusal =
+      "camera.pkt: the type support for ffmpeg_image_transport_msgs/msg/FFMPEGPacket is not "
+      "installed on this host";
+  ASSERT_TRUE(SpinUntil([&] { return log.Count(refusal) > 0; }, std::chrono::seconds(10)));
+  // Five more discovery ticks.
+  SpinUntil([] { return false; }, std::chrono::milliseconds(1000));
+  EXPECT_EQ(log.Count(refusal), 1u);
+  EXPECT_EQ(log.Count("`sudo apt install ros-$ROS_DISTRO-ffmpeg-image-transport-msgs`"), 1u);
+  EXPECT_EQ(log.Count("Nothing from /packet/ffmpeg is recorded."), 1u);
+  EXPECT_EQ(log.Count("cannot subscribe"), 0u);
+  EXPECT_EQ(packets->get_subscription_count(), 0u);
   node_->deactivate();
 }
 
@@ -5199,6 +6120,400 @@ TEST(NodeCameraStop, EveryEndStopsTheEncoderBeforeTheSessionSoNoUnitOutlivesIt) 
                               : session == after_the_service ? " (after the service's end)"
                                                              : " (after the clock jump's end)");
   }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// ---------------------------------------------------------------------------
+// The multiplayer lobby id. Session Replay aligns the sessions of one lobby on a shared wall-clock
+// timeline, reading `c3d.multiplayer.lobbyId` trimmed and non-empty; Unity writes it with
+// `Cognitive3D_Manager.SetLobbyId`. The node writes it from `lobby_id`.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr const char kLobbyKey[] = "c3d.multiplayer.lobbyId";
+
+// The bodies of one session.
+std::vector<nlohmann::json> BodiesOf(const std::vector<nlohmann::json>& bodies,
+                                     const std::string& session_id) {
+  std::vector<nlohmann::json> of_session;
+  for (const auto& body : bodies) {
+    if (body.value("sessionid", std::string()) == session_id) of_session.push_back(body);
+  }
+  return of_session;
+}
+
+// The properties of a session's LAST properties-carrying part, which is the value the platform
+// keeps: End resends the whole set on the session's last gaze part.
+nlohmann::json LastPropertiesOf(const std::vector<nlohmann::json>& bodies) {
+  nlohmann::json last = nlohmann::json::object();
+  std::int64_t last_part = -1;
+  for (const auto& body : bodies) {
+    if (!body.contains("properties")) continue;
+    const std::int64_t part = body.value("part", std::int64_t{0});
+    if (part > last_part) {
+      last_part = part;
+      last = body["properties"];
+    }
+  }
+  return last;
+}
+
+// Whether any part of `bodies` carries the lobby key at all.
+bool AnyPartNamesTheLobby(const std::vector<nlohmann::json>& bodies) {
+  for (const auto& body : bodies) {
+    if (body.contains("properties") && body["properties"].contains(kLobbyKey)) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST_F(LifecycleContractTest, AnUnsetLobbyIdRecordsNoLobby) {
+  // Nothing at all, so a deployment that never asked for a lobby sends what it sent before.
+  MakeNode(/*auto_start_session=*/true);
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  SpinUntil([] { return false; }, std::chrono::milliseconds(300));
+  ASSERT_EQ(node_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  node_->cleanup();
+  const auto bodies = SpooledBodies(dir_);
+  ASSERT_TRUE(UnionOfProperties(bodies).contains("c3d.app.version")) << "properties were spooled";
+  EXPECT_FALSE(AnyPartNamesTheLobby(bodies));
+}
+
+TEST_F(LifecycleContractTest, ALobbyIdParameterIsRecordedTrimmedOnTheSession) {
+  // With the whitespace a launch file picks up: recorded trimmed, as Session Replay reads it.
+  MakeNode(/*auto_start_session=*/true, {{"lobby_id", std::string("  teleop-42 ")}});
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  SpinUntil([] { return false; }, std::chrono::milliseconds(300));
+  ASSERT_EQ(node_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  node_->cleanup();
+  const auto last = LastPropertiesOf(SpooledBodies(dir_));
+  ASSERT_TRUE(last.contains(kLobbyKey)) << last.dump();
+  EXPECT_TRUE(last[kLobbyKey].is_string());
+  EXPECT_EQ(last[kLobbyKey], "teleop-42");
+}
+
+TEST_F(LifecycleContractTest, ALobbyIdSetAtRuntimeAppliesToTheOpenSessionAndLaterOnes) {
+  MakeNode(/*auto_start_session=*/false);
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  // Known only once the teleop connection begins, after the session opened.
+  auto first = Start("no-lobby-yet");
+  ASSERT_NE(first, nullptr);
+  ASSERT_TRUE(first->ok) << first->message;
+  SpinUntil([] { return false; }, std::chrono::milliseconds(200));
+  EXPECT_TRUE(node_->set_parameter({"lobby_id", std::string("lobby-A")}).successful);
+  SpinUntil([] { return false; }, std::chrono::milliseconds(200));
+  // A second change in the same session: the last one written is what the session keeps.
+  EXPECT_TRUE(node_->set_parameter({"lobby_id", std::string("lobby-B")}).successful);
+  ASSERT_NE(End(), nullptr);
+
+  // Still in force for the next session.
+  auto second = Start("still-in-the-lobby");
+  ASSERT_NE(second, nullptr);
+  ASSERT_TRUE(second->ok) << second->message;
+  ASSERT_NE(End(), nullptr);
+
+  // Cleared mid-session: a sent property cannot be withdrawn, so it is written empty.
+  auto third = Start("cleared-mid-session");
+  ASSERT_NE(third, nullptr);
+  ASSERT_TRUE(third->ok) << third->message;
+  SpinUntil([] { return false; }, std::chrono::milliseconds(200));
+  EXPECT_TRUE(node_->set_parameter({"lobby_id", std::string("")}).successful);
+  ASSERT_NE(End(), nullptr);
+
+  auto fourth = Start("after-the-clear");
+  ASSERT_NE(fourth, nullptr);
+  ASSERT_TRUE(fourth->ok) << fourth->message;
+  ASSERT_NE(End(), nullptr);
+
+  // Set between sessions: the next one records it.
+  EXPECT_TRUE(node_->set_parameter({"lobby_id", std::string("lobby-C")}).successful);
+  auto fifth = Start("set-while-idle");
+  ASSERT_NE(fifth, nullptr);
+  ASSERT_TRUE(fifth->ok) << fifth->message;
+  ASSERT_NE(End(), nullptr);
+  node_->deactivate();
+  node_->cleanup();
+
+  const auto bodies = SpooledBodies(dir_);
+  const auto lobby_at_end = [&bodies](const std::string& session_id) {
+    return LastPropertiesOf(BodiesOf(bodies, session_id));
+  };
+  const auto first_last = lobby_at_end(first->session_id);
+  ASSERT_TRUE(first_last.contains(kLobbyKey)) << first_last.dump();
+  EXPECT_EQ(first_last[kLobbyKey], "lobby-B");
+
+  const auto second_last = lobby_at_end(second->session_id);
+  ASSERT_TRUE(second_last.contains(kLobbyKey)) << second_last.dump();
+  EXPECT_EQ(second_last[kLobbyKey], "lobby-B") << "the lobby stays in force for later sessions";
+
+  const auto third_last = lobby_at_end(third->session_id);
+  ASSERT_TRUE(third_last.contains(kLobbyKey)) << third_last.dump();
+  EXPECT_EQ(third_last[kLobbyKey], "") << "a clear writes it empty, which every reader trims away";
+
+  EXPECT_FALSE(AnyPartNamesTheLobby(BodiesOf(bodies, fourth->session_id)))
+      << "a session opened after the clear records nothing";
+
+  const auto fifth_last = lobby_at_end(fifth->session_id);
+  ASSERT_TRUE(fifth_last.contains(kLobbyKey)) << fifth_last.dump();
+  EXPECT_EQ(fifth_last[kLobbyKey], "lobby-C");
+}
+
+TEST_F(LifecycleContractTest, AnInvalidLobbyIdIsIgnoredWithAWarning) {
+  LogCapture log;
+  // At configure: warned about and ignored, so a bad lobby costs the lobby and not the run.
+  MakeNode(/*auto_start_session=*/false, {{"lobby_id", std::string(" \t ")}});
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
+      << node_->configure_error();
+  EXPECT_EQ(log.Count("lobby_id is only whitespace"), 1u);
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  auto ignored = Start("ignored-at-configure");
+  ASSERT_NE(ignored, nullptr);
+  ASSERT_TRUE(ignored->ok) << ignored->message;
+  // At runtime: refused, so the lobby already in force stays.
+  ASSERT_TRUE(node_->set_parameter({"lobby_id", std::string("lobby-ok")}).successful);
+  const std::string longest(256, 'x');
+  const auto too_long = node_->set_parameter({"lobby_id", longest + "y"});
+  EXPECT_FALSE(too_long.successful);
+  EXPECT_NE(too_long.reason.find("256"), std::string::npos) << too_long.reason;
+  EXPECT_EQ(log.Count("longer than the 256"), 1u);
+  const auto blank = node_->set_parameter({"lobby_id", std::string("   ")});
+  EXPECT_FALSE(blank.successful);
+  EXPECT_EQ(log.Count("lobby_id is only whitespace"), 2u);
+  EXPECT_EQ(node_->get_parameter("lobby_id").as_string(), "lobby-ok")
+      << "a refused set leaves the parameter as it was";
+  ASSERT_NE(End(), nullptr);
+
+  auto boundary = Start("exactly-the-limit");
+  ASSERT_NE(boundary, nullptr);
+  ASSERT_TRUE(boundary->ok) << boundary->message;
+  EXPECT_TRUE(node_->set_parameter({"lobby_id", longest}).successful) << "256 bytes is allowed";
+  ASSERT_NE(End(), nullptr);
+  node_->deactivate();
+  node_->cleanup();
+
+  const auto bodies = SpooledBodies(dir_);
+  const auto ignored_last = LastPropertiesOf(BodiesOf(bodies, ignored->session_id));
+  ASSERT_TRUE(ignored_last.contains(kLobbyKey)) << ignored_last.dump();
+  EXPECT_EQ(ignored_last[kLobbyKey], "lobby-ok");
+  const auto boundary_last = LastPropertiesOf(BodiesOf(bodies, boundary->session_id));
+  ASSERT_TRUE(boundary_last.contains(kLobbyKey)) << boundary_last.dump();
+  EXPECT_EQ(boundary_last[kLobbyKey].get<std::string>(), longest);
+}
+
+TEST_F(LifecycleContractTest, AConsumerStillCannotSupplyTheLobbyAsAC3dProperty) {
+  // The SDK writes the key; a consumer's c3d.* property is refused as before, pointing at lobby_id.
+  MakeNode(/*auto_start_session=*/false, {{"lobby_id", std::string("lobby-sdk")}});
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  const auto refused_set = node_->set_parameter(
+      {"session_properties", std::vector<std::string>{std::string(kLobbyKey) + "=spoof"}});
+  EXPECT_FALSE(refused_set.successful);
+  EXPECT_NE(refused_set.reason.find("lobby_id"), std::string::npos) << refused_set.reason;
+
+  ASSERT_TRUE(start_->wait_for_service(std::chrono::seconds(5)));
+  auto request = std::make_shared<StartSession::Request>();
+  request->session_name = "spoofed";
+  request->properties_json = std::string(R"({")") + kLobbyKey + R"(":"spoof"})";
+  auto future = start_->async_send_request(request);
+  ASSERT_EQ(executor_.spin_until_future_complete(future, std::chrono::seconds(10)),
+            rclcpp::FutureReturnCode::SUCCESS);
+  const auto refused = future.get();
+  EXPECT_FALSE(refused->ok);
+  EXPECT_TRUE(refused->session_id.empty()) << "nothing was opened";
+  EXPECT_NE(refused->message.find(kLobbyKey), std::string::npos) << refused->message;
+  EXPECT_NE(refused->message.find("lobby_id"), std::string::npos) << refused->message;
+
+  auto honest = Start("honest");
+  ASSERT_NE(honest, nullptr);
+  ASSERT_TRUE(honest->ok) << honest->message;
+  ASSERT_NE(End(), nullptr);
+  node_->deactivate();
+  node_->cleanup();
+  const auto bodies = SpooledBodies(dir_);
+  EXPECT_EQ(UnionOfProperties(bodies).value(kLobbyKey, ""), "lobby-sdk");
+  for (const auto& body : bodies) {
+    if (body.contains("properties")) EXPECT_NE(body["properties"].value(kLobbyKey, ""), "spoof");
+  }
+
+  // And at configure, from a params file.
+  const auto dir = fs::temp_directory_path() / ("c3d_lobby_cfg_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  const std::string error = ConfigureError(
+      dir, {{"session_properties", std::vector<std::string>{std::string(kLobbyKey) + "=spoof"}}});
+  EXPECT_NE(error.find(kLobbyKey), std::string::npos) << error;
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// ---------------------------------------------------------------------------
+// Hiding this session's gaze ray in Session Replay. `c3d.replay.gaze.showVector` false tells it not
+// to draw the ray; true or absent has no effect. The node writes it from `replay_gaze_show_vector`.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr const char kShowVectorKey[] = "c3d.replay.gaze.showVector";
+
+// Whether any part of `bodies` carries the key at all.
+bool AnyPartNamesShowVector(const std::vector<nlohmann::json>& bodies) {
+  for (const auto& body : bodies) {
+    if (body.contains("properties") && body["properties"].contains(kShowVectorKey)) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST_F(LifecycleContractTest, TheDefaultReplayGazeShowVectorRecordsNothing) {
+  // True, the default, is what Session Replay does with no property, so nothing is sent.
+  MakeNode(/*auto_start_session=*/true);
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  SpinUntil([] { return false; }, std::chrono::milliseconds(300));
+  ASSERT_EQ(node_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  node_->cleanup();
+  const auto bodies = SpooledBodies(dir_);
+  ASSERT_TRUE(UnionOfProperties(bodies).contains("c3d.app.version")) << "properties were spooled";
+  EXPECT_FALSE(AnyPartNamesShowVector(bodies));
+}
+
+TEST_F(LifecycleContractTest, AFalseReplayGazeShowVectorIsRecordedAsABooleanFalse) {
+  MakeNode(/*auto_start_session=*/true, {{"replay_gaze_show_vector", false}});
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  SpinUntil([] { return false; }, std::chrono::milliseconds(300));
+  ASSERT_EQ(node_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  node_->cleanup();
+  const auto last = LastPropertiesOf(SpooledBodies(dir_));
+  ASSERT_TRUE(last.contains(kShowVectorKey)) << last.dump();
+  EXPECT_TRUE(last[kShowVectorKey].is_boolean()) << "a JSON boolean, not the string \"false\"";
+  EXPECT_EQ(last[kShowVectorKey], false);
+}
+
+TEST_F(LifecycleContractTest, AReplayGazeShowVectorSetAtRuntimeAppliesToTheOpenSessionAndLaterOnes) {
+  MakeNode(/*auto_start_session=*/false);
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  // Hidden mid-session.
+  auto first = Start("hidden-mid-session");
+  ASSERT_NE(first, nullptr);
+  ASSERT_TRUE(first->ok) << first->message;
+  SpinUntil([] { return false; }, std::chrono::milliseconds(200));
+  EXPECT_TRUE(node_->set_parameter({"replay_gaze_show_vector", false}).successful);
+  ASSERT_NE(End(), nullptr);
+
+  // Still hidden in the next session, from its start.
+  auto still = Start("still-hidden");
+  ASSERT_NE(still, nullptr);
+  ASSERT_TRUE(still->ok) << still->message;
+  ASSERT_NE(End(), nullptr);
+
+  // Shown again mid-session, which writes true: the platform keeps the last value written, so
+  // writing nothing would leave false in force.
+  auto second = Start("shown-again-mid-session");
+  ASSERT_NE(second, nullptr);
+  ASSERT_TRUE(second->ok) << second->message;
+  SpinUntil([] { return false; }, std::chrono::milliseconds(200));
+  EXPECT_TRUE(node_->set_parameter({"replay_gaze_show_vector", true}).successful);
+  ASSERT_NE(End(), nullptr);
+
+  // True again at a session start: nothing written.
+  auto third = Start("after-showing-again");
+  ASSERT_NE(third, nullptr);
+  ASSERT_TRUE(third->ok) << third->message;
+  ASSERT_NE(End(), nullptr);
+
+  // Set between sessions: the next one records it.
+  EXPECT_TRUE(node_->set_parameter({"replay_gaze_show_vector", false}).successful);
+  auto fourth = Start("set-while-idle");
+  ASSERT_NE(fourth, nullptr);
+  ASSERT_TRUE(fourth->ok) << fourth->message;
+  ASSERT_NE(End(), nullptr);
+  node_->deactivate();
+  node_->cleanup();
+
+  const auto bodies = SpooledBodies(dir_);
+  const auto at_end = [&bodies](const std::string& session_id) {
+    return LastPropertiesOf(BodiesOf(bodies, session_id));
+  };
+  const auto first_last = at_end(first->session_id);
+  ASSERT_TRUE(first_last.contains(kShowVectorKey)) << first_last.dump();
+  EXPECT_TRUE(first_last[kShowVectorKey].is_boolean());
+  EXPECT_EQ(first_last[kShowVectorKey], false) << "applied to the session already open";
+
+  const auto still_last = at_end(still->session_id);
+  ASSERT_TRUE(still_last.contains(kShowVectorKey)) << still_last.dump();
+  EXPECT_EQ(still_last[kShowVectorKey], false) << "false stays in force for later sessions";
+
+  const auto second_last = at_end(second->session_id);
+  ASSERT_TRUE(second_last.contains(kShowVectorKey)) << second_last.dump();
+  EXPECT_TRUE(second_last[kShowVectorKey].is_boolean());
+  EXPECT_EQ(second_last[kShowVectorKey], true) << "set back to true, true is written";
+
+  EXPECT_FALSE(AnyPartNamesShowVector(BodiesOf(bodies, third->session_id)))
+      << "a session started with it true records nothing";
+
+  const auto fourth_last = at_end(fourth->session_id);
+  ASSERT_TRUE(fourth_last.contains(kShowVectorKey)) << fourth_last.dump();
+  EXPECT_EQ(fourth_last[kShowVectorKey], false);
+}
+
+TEST_F(LifecycleContractTest, AConsumerCannotSupplyShowVectorAsAC3dProperty) {
+  // The SDK writes the key; a consumer's c3d.* property is refused, pointing at the parameter.
+  MakeNode(/*auto_start_session=*/false, {{"replay_gaze_show_vector", false}});
+  ASSERT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+
+  const auto refused_set = node_->set_parameter(
+      {"session_properties", std::vector<std::string>{std::string(kShowVectorKey) + "=true"}});
+  EXPECT_FALSE(refused_set.successful);
+  EXPECT_NE(refused_set.reason.find("replay_gaze_show_vector"), std::string::npos)
+      << refused_set.reason;
+
+  ASSERT_TRUE(start_->wait_for_service(std::chrono::seconds(5)));
+  auto request = std::make_shared<StartSession::Request>();
+  request->session_name = "spoofed";
+  request->properties_json = std::string(R"({")") + kShowVectorKey + R"(":true})";
+  auto future = start_->async_send_request(request);
+  ASSERT_EQ(executor_.spin_until_future_complete(future, std::chrono::seconds(10)),
+            rclcpp::FutureReturnCode::SUCCESS);
+  const auto refused = future.get();
+  EXPECT_FALSE(refused->ok);
+  EXPECT_TRUE(refused->session_id.empty()) << "nothing was opened";
+  EXPECT_NE(refused->message.find(kShowVectorKey), std::string::npos) << refused->message;
+  EXPECT_NE(refused->message.find("replay_gaze_show_vector"), std::string::npos)
+      << refused->message;
+
+  auto honest = Start("honest");
+  ASSERT_NE(honest, nullptr);
+  ASSERT_TRUE(honest->ok) << honest->message;
+  ASSERT_NE(End(), nullptr);
+  node_->deactivate();
+  node_->cleanup();
+  for (const auto& body : SpooledBodies(dir_)) {
+    if (body.contains("properties") && body["properties"].contains(kShowVectorKey)) {
+      EXPECT_EQ(body["properties"][kShowVectorKey], false) << "never the consumer's true";
+    }
+  }
+
+  // And at configure, from a params file.
+  const auto dir = fs::temp_directory_path() / ("c3d_showvec_cfg_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  const std::string error = ConfigureError(
+      dir,
+      {{"session_properties", std::vector<std::string>{std::string(kShowVectorKey) + "=false"}}});
+  EXPECT_NE(error.find(kShowVectorKey), std::string::npos) << error;
+  EXPECT_NE(error.find("replay_gaze_show_vector"), std::string::npos) << error;
   std::error_code ec;
   fs::remove_all(dir, ec);
 }

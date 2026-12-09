@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -10,7 +12,13 @@
 #include "cognitive3d_ros/run_node.hpp"
 #include "cognitive3d_ros/topic_plan.hpp"
 
+namespace tf2_ros {
+class Buffer;
+}  // namespace tf2_ros
+
 namespace cognitive3d_ros {
+
+class Cognitive3DNode;
 
 // The body of every shipped `doctor` executable: it builds the node `make` builds, in dry_run, and
 // reports on it. `package` is the package whose node that is, named in the report's `build` line
@@ -38,6 +46,20 @@ doctor::SceneProjectFacts ProbeSceneProject(doctor::SceneProjectFacts facts,
                                             const std::string& api_base,
                                             const std::string& org_key, int timeout_s,
                                             std::string* body);
+
+// camera/<name> and lidar/<name>'s facts: one window in which `node`'s configured cameras and
+// lidars are subscribed as the node subscribes them (each h264 camera with its own QoS, after its
+// type support is checked) and sampled, `executor` spinning `node`. Each camera's CameraInfo goes
+// into `fov_facts`. `reference_frame` is what a sample's frame must resolve to in `buffer`. An
+// h264 camera is sampled for up to `h264_sample_s`; `spool_max_bytes` sizes its spool line. The
+// window ends early, with `*abandoned` set, once `duplicate_present` answers yes.
+std::vector<doctor::MediaSensorFacts> ProbeMediaSensors(
+    const std::shared_ptr<Cognitive3DNode>& node,
+    rclcpp::executors::SingleThreadedExecutor& executor,
+    const std::shared_ptr<tf2_ros::Buffer>& buffer, const std::string& reference_frame,
+    std::vector<doctor::CameraFovFacts>* fov_facts, double h264_sample_s,
+    std::uint64_t spool_max_bytes, const std::function<bool()>& duplicate_present,
+    bool* abandoned);
 
 // topics/qos's facts for one allowlisted topic: every publisher the graph reports, and the profile
 // ResolveQos chooses from all of them under `rule`, the rule the node resolves for the topic.

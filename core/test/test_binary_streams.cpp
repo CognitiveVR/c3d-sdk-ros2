@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "c3d/h264_stream_sampler.hpp"
 #include "c3d/media.hpp"
 #include "c3d/scan_block.hpp"
 #include "c3d/sensor_blocks.hpp"
@@ -379,6 +380,48 @@ TEST(CapnpWriters, ACameraChunkRoundTripsEveryField) {
     // Each access unit is found again from its own offset and length, and from nothing else.
     EXPECT_EQ(data.substr(frames[i].getByteOffset(), frames[i].getByteLength()), units[i]);
   }
+}
+
+// What a camera chunk takes in the spool, which the stream sampler's spool minutes count on
+// (kH264SpoolBytesPerByte): H.264 is not valid UTF-8, so the packed chunk goes into the spool's
+// JSON envelope as base64. Random bytes stand for H.264, which is as incompressible.
+TEST(CapnpWriters, ACameraChunkTakesFourThirdsOfItsBytesInTheSpool) {
+  CameraChunkRecord chunk;
+  chunk.camera_id = "scene";
+  chunk.context.width = 1920;
+  chunk.context.height = 1080;
+  chunk.context.codec = "h264";
+  chunk.context.codec_params = std::string("\x01\x64\x00\x33\xff\xe1\x00\x00", 8);
+  std::mt19937 random(7);
+  for (int i = 0; i < 30; ++i) {
+    std::string unit(i == 0 ? 400000 : 55000, '\0');
+    for (char& byte : unit) byte = static_cast<char>(random() & 0xFF);
+    FrameMeta meta;
+    meta.time_ms = 1000 + 150 * static_cast<std::uint64_t>(i);
+    meta.seq = static_cast<std::uint32_t>(i);
+    meta.byte_offset = static_cast<std::uint32_t>(chunk.data.size());
+    meta.byte_length = static_cast<std::uint32_t>(unit.size());
+    meta.keyframe = i == 0;
+    chunk.frames.push_back(meta);
+    chunk.data += unit;
+  }
+  const fs::path dir =
+      fs::temp_directory_path() / ("c3d_spool_cost_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  {
+    DiskSpool spool(dir.string(), 64ull * 1024 * 1024, std::make_shared<NullLogger>());
+    Chunk spooled;
+    spooled.stream = Stream::kCamera;
+    spooled.session_id = "s";
+    spooled.body = SerializeCameraChunk(SomeEnvelope(), chunk);
+    ASSERT_TRUE(spool.Write(spooled));
+    const double per_byte =
+        static_cast<double>(spool.TotalBytes()) / static_cast<double>(chunk.data.size());
+    EXPECT_GE(per_byte, kH264SpoolBytesPerByte);
+    // The envelope and the 30 frame records: a few KB on 2 MB.
+    EXPECT_LT(per_byte, kH264SpoolBytesPerByte * 1.005);
+  }
+  fs::remove_all(dir);
 }
 
 TEST(CapnpWriters, AScanBlockCarriesTheGeometryOnceAndTheEntriesPerScan) {

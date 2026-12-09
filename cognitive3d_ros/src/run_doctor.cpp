@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -247,16 +248,32 @@ std::vector<Check> ProbeRobotObjects(const c3d::Config& config, const std::strin
   return cognitive3d_ros::doctor::RobotObjectChecks(true, mesh_facts, id_facts, files_facts);
 }
 
+double SteadyNowSeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+}  // namespace
+
 // One observation window for every configured camera and lidar at once, rather
 // than one per sensor: a preflight that waited two seconds per sensor would take
 // ten on a robot with five, and the window is the same window for all of them.
 //
 // Each camera's CameraInfo is watched in the same window, for its field of view check.
+//
+// An h264 camera is SAMPLED: every message of its topic goes through the parser the run uses
+// into a stream sampler, and the window stays open for it until it has kH264MinCompleteGops
+// complete GOPs or `h264_sample_s` has passed. One message cannot show a stream's keyframe
+// interval or chunk size, and a bare IDR is legal when its parameter sets came earlier. The
+// window ends early, with `*abandoned` set, if `duplicate_present` answers yes: a real node
+// arriving while doctor serves ~/start_session.
 std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
     const std::shared_ptr<cognitive3d_ros::Cognitive3DNode>& node,
     rclcpp::executors::SingleThreadedExecutor& executor,
     const std::shared_ptr<tf2_ros::Buffer>& buffer, const std::string& reference_frame,
-    std::vector<cognitive3d_ros::doctor::CameraFovFacts>* fov_facts) {
+    std::vector<cognitive3d_ros::doctor::CameraFovFacts>* fov_facts, double h264_sample_s,
+    std::uint64_t spool_max_bytes, const std::function<bool()>& duplicate_present,
+    bool* abandoned) {
   using cognitive3d_ros::doctor::MediaSensorFacts;
   std::vector<MediaSensorFacts> facts;
 
@@ -265,6 +282,9 @@ std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
     rclcpp::GenericSubscription::SharedPtr subscription;
     std::shared_ptr<const rclcpp::SerializedMessage> sample;
     std::size_t index = 0;
+    // h264 cameras: the capture whose parser reads each message, and the sampler it feeds.
+    std::unique_ptr<cognitive3d_ros::CameraCapture> capture;
+    std::unique_ptr<c3d::H264StreamSampler> sampler;
   };
   std::vector<std::shared_ptr<Probe>> probes;
 
@@ -281,7 +301,7 @@ std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
   };
 
   auto add = [&](const std::string& kind, const std::string& name, const std::string& topic,
-                 double rate_hz, bool handled_type_check(const std::string&),
+                 double rate_hz, const std::function<bool(const std::string&)>& handled_type_check,
                  const cognitive3d_ros::QosOverride& qos_override, std::size_t index) {
     auto probe = std::make_shared<Probe>();
     probe->index = index;
@@ -293,7 +313,12 @@ std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
     probe->facts.topic_present = !probe->facts.type.empty();
     probe->facts.type_handled =
         probe->facts.topic_present && handled_type_check(probe->facts.type);
-    if (probe->facts.type_handled) {
+    // As the node checks an h264 camera's type at discovery, before it subscribes, and refuses
+    // the camera naming what to install.
+    if (probe->facts.type_handled && kind == "camera" && cameras[index].h264()) {
+      probe->facts.subscribe_problem = cognitive3d_ros::MissingTypeSupport(probe->facts.type);
+    }
+    if (probe->facts.type_handled && probe->facts.subscribe_problem.empty()) {
       const auto resolution = cognitive3d_ros::ResolveQos(node.get(), topic, qos_override);
       probe->facts.qos = cognitive3d_ros::DescribeQos(resolution.qos);
       try {
@@ -301,18 +326,41 @@ std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
             topic, probe->facts.type, resolution.qos,
             [probe](std::shared_ptr<const rclcpp::SerializedMessage> message) {
               if (!probe->sample) probe->sample = message;
+              if (probe->sampler) {
+                std::string why;
+                if (!probe->capture->SampleH264(probe->facts.type, *message, SteadyNowSeconds(),
+                                                probe->sampler.get(), &why)) {
+                  if (probe->facts.h264_unreadable++ == 0) probe->facts.encode_error = why;
+                }
+              }
             });
-      } catch (const std::exception&) {
-        // A missing typesupport package is already reported by the node's own
-        // subscribe path; here it simply means no sample.
+      } catch (const std::exception& e) {
+        // The node's subscription would throw the same, and it logs the error and records
+        // nothing: no sample here would say "published nothing", which is not why.
+        probe->facts.subscribe_problem = e.what();
       }
     }
     probes.push_back(probe);
   };
 
   for (std::size_t i = 0; i < cameras.size(); ++i) {
-    add("camera", cameras[i].name, cameras[i].topic, cameras[i].gate_rate_hz(),
-        cognitive3d_ros::IsCameraType, cameras[i].qos, i);
+    const cognitive3d_ros::CameraConfig& camera = cameras[i];
+    // The QoS the node subscribes the camera with: an h264 camera's defaults are its own.
+    add("camera", camera.name, camera.topic, camera.gate_rate_hz(),
+        [&camera](const std::string& type) {
+          return cognitive3d_ros::CameraTakesType(camera, type);
+        },
+        cognitive3d_ros::CameraQos(camera), i);
+    if (camera.h264()) {
+      Probe& probe = *probes.back();
+      probe.facts.h264 = true;
+      probe.facts.h264_sample_cap_s = h264_sample_s;
+      probe.capture =
+          std::make_unique<cognitive3d_ros::CameraCapture>(camera, node->resolved_ffmpeg_path());
+      c3d::H264SamplerOptions options;
+      options.spool_max_bytes = spool_max_bytes;
+      probe.sampler = std::make_unique<c3d::H264StreamSampler>(options);
+    }
   }
   for (std::size_t i = 0; i < lidars.size(); ++i) {
     add("lidar", lidars[i].name, lidars[i].topic, lidars[i].rate_hz,
@@ -352,16 +400,38 @@ std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
     info_probes.push_back(probe);
   }
 
-  const auto deadline = std::chrono::steady_clock::now() + kMediaWatch;
-  while (std::chrono::steady_clock::now() < deadline) {
-    bool all_seen = true;
+  // A sensor that has sent nothing by the end of kMediaWatch is not waited for, an h264 camera
+  // included; one that has is sampled to the end of its own window.
+  const auto start = std::chrono::steady_clock::now();
+  const auto deadline = start + kMediaWatch;
+  const auto h264_deadline =
+      start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::duration<double>(h264_sample_s));
+  auto next_duplicate_scan = start + kDuplicateScan;
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    bool waiting = false;
     for (const auto& probe : probes) {
-      if (probe->subscription && !probe->sample) all_seen = false;
+      if (!probe->subscription) continue;
+      if (!probe->sample && now < deadline) waiting = true;
+      if (probe->sample && probe->sampler && now < h264_deadline &&
+          probe->sampler->complete_gops() < c3d::kH264MinCompleteGops) {
+        waiting = true;
+      }
     }
     for (const auto& probe : info_probes) {
-      if (probe->subscription && !probe->sample) all_seen = false;
+      if (probe->subscription && !probe->sample && now < deadline) waiting = true;
     }
-    if (all_seen) break;
+    if (!waiting) break;
+    // The window can last seconds while ~/start_session is up, so the graph is read again, as the
+    // frame wait does.
+    if (now >= next_duplicate_scan) {
+      if (duplicate_present()) {
+        *abandoned = true;
+        return facts;
+      }
+      next_duplicate_scan = now + kDuplicateScan;
+    }
     executor.spin_some(std::chrono::milliseconds(20));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
@@ -391,7 +461,11 @@ std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
         const cognitive3d_ros::CameraCapture capture(cameras[probe->index],
                                                      node->resolved_ffmpeg_path());
         cognitive3d_ros::PreparedFrame frame;
-        if (cameras[probe->index].stills()) {
+        if (probe->sampler) {
+          // Sampled message by message as the window ran; the report is what it came to.
+          sensor.h264_report = probe->sampler->Report();
+          why = sensor.encode_error;
+        } else if (cameras[probe->index].stills()) {
           // Measured, as a lidar's sample is: a still's size is a fact about one message.
           std::uint32_t width = 0;
           std::uint32_t height = 0;
@@ -447,6 +521,8 @@ std::vector<cognitive3d_ros::doctor::MediaSensorFacts> ProbeMediaSensors(
   }
   return facts;
 }
+
+namespace {
 
 // Does this project's key list contain the configured application key?
 //
@@ -844,6 +920,25 @@ int RunDoctor(int argc, char** argv, const NodeFactory& make, const std::string&
     return cognitive3d_ros::doctor::ExitCode(checks);
   }
   checks.push_back(cognitive3d_ros::doctor::CheckPoseChannel(channel));
+  {
+    // The node's own rule over the buffer doctor has been filling, not a second copy of it.
+    const cognitive3d_ros::TfRigSamplerConfig& rig = node->resolved_rig_config();
+    cognitive3d_ros::doctor::PoseStreamFacts pose_stream;
+    pose_stream.enabled = node->resolved_pose_enabled();
+    pose_stream.rate_hz = node->resolved_pose_rate_hz();
+    pose_stream.robot_frame = rig.robot_frame;
+    pose_stream.manifest_id = rig.manifest.manifest_id;
+    pose_stream.excluded = rig.excluded.size();
+    if (pose_stream.enabled) {
+      const cognitive3d_ros::Tf2RigTransforms source(buffer);
+      for (const auto& frame :
+           cognitive3d_ros::RigFramesUnder(source.Frames(), rig.robot_frame, rig.excluded)) {
+        pose_stream.frames.push_back(frame.name);
+      }
+      pose_stream.robot_frame_known = !pose_stream.frames.empty();
+    }
+    checks.push_back(cognitive3d_ros::doctor::CheckPoseStream(pose_stream));
+  }
   checks.push_back(cognitive3d_ros::doctor::CheckSimTime(
       node->get_parameter("use_sim_time").as_bool(),
       node->count_publishers("/clock") > 0, node->get_parameter("sim_time_on_wire").as_bool()));
@@ -962,6 +1057,8 @@ int RunDoctor(int argc, char** argv, const NodeFactory& make, const std::string&
     for (const auto& camera : node->resolved_cameras()) {
       if (camera.stills()) {
         ++encoder.stills_cameras;
+      } else if (camera.h264()) {
+        ++encoder.h264_cameras;
       } else {
         ++encoder.cameras;
       }
@@ -976,8 +1073,23 @@ int RunDoctor(int argc, char** argv, const NodeFactory& make, const std::string&
 
   // Last, because it is the only check that opens subscriptions of its own and
   // the frame question it asks depends on the reference frame settled above.
+  std::string sample_time_problem;
+  const double h264_sample_s = doctor::DoctorH264SampleSeconds(
+      std::getenv("C3D_DOCTOR_H264_SAMPLE_S"), &sample_time_problem);
+  if (!sample_time_problem.empty()) {
+    checks.push_back({"h264 sample time", Severity::kAdvisory, sample_time_problem,
+                      "set C3D_DOCTOR_H264_SAMPLE_S to a number of seconds, or unset it."});
+  }
   std::vector<cognitive3d_ros::doctor::CameraFovFacts> fovs;
-  const auto media = ProbeMediaSensors(node, executor, buffer, channel.frame_in_force, &fovs);
+  const auto media =
+      ProbeMediaSensors(node, executor, buffer, channel.frame_in_force, &fovs, h264_sample_s,
+                        config.spool_max_bytes, duplicate_present, &abandoned_to_duplicate);
+  if (abandoned_to_duplicate) {
+    checks.push_back(duplicate_check());
+    std::cout << cognitive3d_ros::doctor::Render(checks, cognitive3d_ros::RuntimeDescription());
+    rclcpp::shutdown();
+    return cognitive3d_ros::doctor::ExitCode(checks);
+  }
   for (const auto& sensor : media) {
     checks.push_back(cognitive3d_ros::doctor::CheckMediaSensor(sensor));
     // Only where there are points to read. A camera, a LaserScan or a topic that
@@ -990,6 +1102,8 @@ int RunDoctor(int argc, char** argv, const NodeFactory& make, const std::string&
   }
   for (const auto& fov : fovs) checks.push_back(cognitive3d_ros::doctor::CheckCameraFov(fov));
   checks.push_back(cognitive3d_ros::doctor::CheckMediaBandwidth(media));
+  const Check spool = cognitive3d_ros::doctor::CheckH264Spool(media, config.spool_max_bytes);
+  if (!spool.name.empty()) checks.push_back(spool);
 
   std::cout << cognitive3d_ros::doctor::Render(checks, cognitive3d_ros::RuntimeDescription());
   node->cleanup();

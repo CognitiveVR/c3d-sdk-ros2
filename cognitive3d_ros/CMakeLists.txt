@@ -30,6 +30,10 @@ find_package(cognitive3d_ros_msgs REQUIRED)
 # doctor.cpp parses JSON itself, and core keeps its own use of the library private. Found before
 # core is added, so core's own lookup resolves to this same imported target.
 find_package(nlohmann_json 3.9 REQUIRED)
+# The robot description parser reads URDF XML with tinyxml2, which every ROS 2 install already has
+# (Fast DDS and urdfdom link it). The vendor package supplies the find module for both distros.
+find_package(tinyxml2_vendor REQUIRED)
+find_package(TinyXML2 REQUIRED)
 
 # The ingest core. Built from source as a plain CMake subproject; it has no ROS
 # dependency and must never acquire one.
@@ -49,6 +53,7 @@ add_library(cognitive3d_ros_component SHARED
   src/image_codec.cpp
   src/pointcloud_fields.cpp
   src/rate_gate.cpp
+  src/encoded_video_cdr.cpp
   src/media_capture.cpp
   src/identity.cpp
   src/destination.cpp
@@ -57,6 +62,9 @@ add_library(cognitive3d_ros_component SHARED
   src/doctor.cpp
   src/run_doctor.cpp
   src/pose_sampler.cpp
+  src/pose_rig.cpp
+  src/tf_rig_sampler.cpp
+  src/urdf_description.cpp
   src/translators/registry.cpp
   src/translators/battery_translator.cpp
   src/translators/joint_state_translator.cpp
@@ -76,7 +84,8 @@ target_include_directories(cognitive3d_ros_component PUBLIC
 # Plain signature throughout: ament_target_dependencies uses the plain form,
 # and CMake refuses to mix keyword and plain on one target.
 target_link_libraries(cognitive3d_ros_component c3d_core ${OpenCV_LIBS}
-  nlohmann_json::nlohmann_json)
+  nlohmann_json::nlohmann_json ${TinyXML2_LIBRARIES})
+target_include_directories(cognitive3d_ros_component PRIVATE ${TinyXML2_INCLUDE_DIRS})
 ament_target_dependencies(cognitive3d_ros_component
   rclcpp rclcpp_lifecycle rclcpp_components ament_index_cpp lifecycle_msgs diagnostic_msgs
   rosgraph_msgs tf2 tf2_ros std_msgs geometry_msgs sensor_msgs nav_msgs tf2_msgs action_msgs
@@ -153,7 +162,8 @@ if(BUILD_TESTING)
   ament_add_gtest(test_doctor_graph test/test_doctor_graph.cpp
     ENV ROS_DOMAIN_ID=97 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
   target_link_libraries(test_doctor_graph cognitive3d_ros_component)
-  ament_target_dependencies(test_doctor_graph rclcpp std_msgs)
+  ament_target_dependencies(test_doctor_graph rclcpp rclcpp_lifecycle lifecycle_msgs std_msgs
+    tf2_ros)
 
   ament_add_gtest(test_upload_health test/test_upload_health.cpp)
   target_link_libraries(test_upload_health cognitive3d_ros_component)
@@ -199,6 +209,23 @@ if(BUILD_TESTING)
   target_link_libraries(test_pose_sampler cognitive3d_ros_component)
   ament_target_dependencies(test_pose_sampler rclcpp tf2_ros geometry_msgs)
 
+  ament_add_gtest(test_urdf_description test/test_urdf_description.cpp
+    ENV C3D_URDF_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures)
+  target_link_libraries(test_urdf_description cognitive3d_ros_component)
+
+  ament_add_gtest(test_pose_rig test/test_pose_rig.cpp
+    ENV C3D_URDF_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures)
+  target_link_libraries(test_pose_rig cognitive3d_ros_component)
+  ament_target_dependencies(test_pose_rig rclcpp tf2_ros geometry_msgs)
+
+  # A real graph: a robot publishing tf, a listener, and the pose stream into a session. Its own
+  # ROS domain, so another suite's tf in the same workspace cannot reach its buffer.
+  ament_add_gtest(test_pose_stream test/test_pose_stream.cpp
+    TIMEOUT 120
+    ENV ROS_DOMAIN_ID=86 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
+  target_link_libraries(test_pose_stream cognitive3d_ros_component)
+  ament_target_dependencies(test_pose_stream rclcpp tf2_ros geometry_msgs)
+
   # A node-level test: it builds a real Cognitive3DNode, drives its lifecycle and
   # calls its services over a real executor, because session control IS the
   # service interface and testing it any other way tests something else.
@@ -215,10 +242,12 @@ if(BUILD_TESTING)
     ENV ROS_DOMAIN_ID=87 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
   target_link_libraries(test_session_control cognitive3d_ros_component)
   # The shipped parameter files, loaded by path from the source tree, and the distro from the
-  # build environment rather than from the code under test.
+  # build environment rather than from the code under test, and core's H.264 fixtures for an h264
+  # camera's frames.
   target_compile_definitions(test_session_control
     PRIVATE C3D_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config"
-            C3D_TEST_ROS_DISTRO="$ENV{ROS_DISTRO}")
+            C3D_TEST_ROS_DISTRO="$ENV{ROS_DISTRO}"
+            C3D_H264_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../core/test/fixtures/h264")
   # A loopback gateway for the upload tests, shared with core's own suite.
   target_include_directories(test_session_control PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../core/test)
@@ -291,6 +320,39 @@ if(BUILD_TESTING)
     ENV ROS_DOMAIN_ID=91 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
   target_link_libraries(test_configure_refusals cognitive3d_ros_component)
   ament_target_dependencies(test_configure_refusals rclcpp rclcpp_lifecycle lifecycle_msgs)
+
+  # The h264 camera, on core's H.264 fixtures, its messages written as CDR bytes by hand: the
+  # component reads them without foxglove_msgs, and so does this test.
+  ament_add_gtest(test_h264_camera test/test_h264_camera.cpp)
+  target_link_libraries(test_h264_camera cognitive3d_ros_component)
+  ament_target_dependencies(test_h264_camera rclcpp std_msgs sensor_msgs)
+  target_compile_definitions(test_h264_camera
+    PRIVATE C3D_H264_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../core/test/fixtures/h264")
+
+  # doctor on an h264 camera: its topic sampled through the capture's parser, then judged.
+  ament_add_gtest(test_h264_doctor test/test_h264_doctor.cpp)
+  target_link_libraries(test_h264_doctor cognitive3d_ros_component)
+  ament_target_dependencies(test_h264_doctor rclcpp)
+  target_compile_definitions(test_h264_doctor
+    PRIVATE C3D_H264_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../core/test/fixtures/h264")
+
+  # The encoded-video CDR parsers, built into the test itself rather than linked from the
+  # component, so that AddressSanitizer guards every read they make. foxglove_msgs is a test
+  # dependency only, and looked up here as optional: the round trip it enables is a check on top
+  # of the hand-built bytes, which run either way.
+  ament_add_gtest(test_encoded_video_cdr test/test_encoded_video_cdr.cpp src/encoded_video_cdr.cpp
+    ENV ASAN_OPTIONS=detect_leaks=0)
+  target_include_directories(test_encoded_video_cdr PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(test_encoded_video_cdr PRIVATE
+    -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined
+    -fno-omit-frame-pointer)
+  target_link_options(test_encoded_video_cdr PRIVATE -fsanitize=address,undefined)
+  ament_target_dependencies(test_encoded_video_cdr rclcpp sensor_msgs)
+  find_package(foxglove_msgs QUIET)
+  if(foxglove_msgs_FOUND)
+    ament_target_dependencies(test_encoded_video_cdr foxglove_msgs)
+    target_compile_definitions(test_encoded_video_cdr PRIVATE C3D_HAVE_FOXGLOVE_MSGS=1)
+  endif()
 
   ament_add_gtest(test_media test/test_media.cpp)
   target_link_libraries(test_media cognitive3d_ros_component ${OpenCV_LIBS})

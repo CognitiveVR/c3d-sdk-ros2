@@ -19,7 +19,7 @@ Cognitive3D uses three kinds of key, and they are not interchangeable:
 | key | what it is for | where the SDK reads it |
 | -- | -- | -- |
 | application key | Uploading sessions. The node runs on it. | `C3D_APPLICATION_API_KEY`, read by the node and `doctor` |
-| developer key | Uploading scenes and robot meshes, in the Upload Web App | not read by the SDK |
+| developer key | Uploading scenes and robot meshes in the Upload Web App, and the robot's `body` ego | not read by the SDK |
 | organization key | Reading your project back from the platform | `C3D_ORG_API_KEY`, read by `doctor`, the verifiers and `fetch_application_key.py` |
 
 ## Step 1: Get your application key
