@@ -4,6 +4,7 @@
 #include <rclcpp/serialization.hpp>
 #include <rclcpp/serialized_message.hpp>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -15,6 +16,16 @@
 #include "cognitive3d_ros/topic_plan.hpp"
 
 namespace cognitive3d_ros {
+
+// Where an event named `event_name` is when it is placed at the origin of tf frame `frame`, in the
+// reference frame in force and in ROS axes, or false when it cannot be placed there and goes where
+// the robot is instead. The node's answer is the one an Event.msg `frame_id` gets: tf's latest
+// transform, the `event_frame_stale_after_s` rule, and every false counted in
+// `c3d.event_position_fallbacks` with a warning. Translators have no tf of their own; this is all
+// of it they see.
+using EventFramePlacer =
+    std::function<bool(const std::string& event_name, const std::string& frame,
+                       c3d::Vec3* position)>;
 
 // Everything a translator needs that is not the message itself.
 struct TranslationContext {
@@ -55,6 +66,10 @@ struct TranslationContext {
   // and keyed on `topic`, so one action server in a loop spends its own budget
   // and not the session's.
   EventRateLimiter* event_limiter = nullptr;
+
+  // Places an event at a tf frame instead of at the robot, or empty when nothing can. Asked only
+  // through RecordTranslatorEventAtFrame, and only for an event the cap let through.
+  EventFramePlacer place_at_frame;
 };
 
 // Every event a translator produces goes through here: `RecordCappedEvent` with the
@@ -64,6 +79,14 @@ struct TranslationContext {
 // state machine has to READ it. See RecordCappedEvent in session_runner.hpp.
 bool RecordTranslatorEvent(SessionRunner& runner, const TranslationContext& ctx,
                            const std::string& name, c3d::Properties properties);
+
+// The same, placed at the origin of tf frame `frame` through `ctx.place_at_frame`. The cap is
+// spent first, so a discarded event asks tf nothing and is counted in no fallback. When the frame
+// cannot be placed, or `frame` is empty, or the context has no placer, the event goes where
+// RecordTranslatorEvent puts it: where the robot is, or the origin with `c3d.position_unknown`.
+bool RecordTranslatorEventAtFrame(SessionRunner& runner, const TranslationContext& ctx,
+                                  const std::string& name, const std::string& frame,
+                                  c3d::Properties properties);
 
 // The sensor-series name to record under.
 //

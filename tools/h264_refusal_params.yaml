@@ -1,0 +1,94 @@
+# The h264 refusals pass of the synthetic tier: one camera in mode h264 for each way a stream can
+# break the contract once it is running, published by tools/fake_h264_refusal_publisher.py, whose
+# header says what each one breaks. Every camera is its own optical frame, static under map, so a
+# frame is lost only to its stream (or, for no_pose, to the frame it names).
+#
+# `fallback_reference_frame` is empty for the reason scan_plane_params.yaml gives. rate_hz is the
+# publisher's --rate, which sizes each camera's tf hold. QoS is the mode's default: reliable,
+# keep_last, at least 60 deep.
+/**:
+  ros__parameters:
+    scene_id: "a1b2c3d4-0000-4000-8000-000000000016"
+    scene_version: "3"
+    device_id: "sim-robot-01"
+    protocol: "http"
+    gateway: "127.0.0.1:8934"
+    spool_dir: "/tmp/c3d_h264_refusal_spool"
+    pose_convention: "rep103"
+    sample_rate_hz: 10.0
+    reference_frame: "map"
+    fallback_reference_frame: ""
+    robot_frame: "base_link"
+    robot_display_name: "H264 Refusals Robot"
+    discovery_period_s: 2.0
+    report_period_s: 6.0
+    topics:
+      - "/tf"
+      - "/tf_static"
+    cameras:
+      - "bad_format"
+      - "bad_framing"
+      - "bad_access_unit"
+      - "bad_profile"
+      - "bad_parameter_sets"
+      - "no_parameter_sets"
+      - "parameter_set_change"
+      - "frame_num_gap"
+      - "backward_stamp"
+      - "big_gop"
+      - "b_frames"
+      - "no_pose"
+      - "bad_packet"
+    camera:
+      bad_format:
+        topic: "/refusal/bad_format/video"
+        mode: "h264"
+        rate_hz: 20.0
+      bad_framing:
+        topic: "/refusal/bad_framing/video"
+        mode: "h264"
+        rate_hz: 20.0
+      bad_access_unit:
+        topic: "/refusal/bad_access_unit/video"
+        mode: "h264"
+        rate_hz: 20.0
+      bad_profile:
+        topic: "/refusal/bad_profile/video"
+        mode: "h264"
+        rate_hz: 20.0
+      bad_parameter_sets:
+        topic: "/refusal/bad_parameter_sets/video"
+        mode: "h264"
+        rate_hz: 20.0
+      no_parameter_sets:
+        topic: "/refusal/no_parameter_sets/video"
+        mode: "h264"
+        rate_hz: 20.0
+      parameter_set_change:
+        topic: "/refusal/parameter_set_change/video"
+        mode: "h264"
+        rate_hz: 20.0
+      frame_num_gap:
+        topic: "/refusal/frame_num_gap/video"
+        mode: "h264"
+        rate_hz: 20.0
+      backward_stamp:
+        topic: "/refusal/backward_stamp/video"
+        mode: "h264"
+        rate_hz: 20.0
+      big_gop:
+        topic: "/refusal/big_gop/video"
+        mode: "h264"
+        rate_hz: 20.0
+      b_frames:
+        topic: "/refusal/b_frames/video"
+        mode: "h264"
+        rate_hz: 20.0
+      no_pose:
+        topic: "/refusal/no_pose/video"
+        mode: "h264"
+        rate_hz: 20.0
+      bad_packet:
+        topic: "/refusal/bad_packet/video"
+        mode: "h264"
+        rate_hz: 20.0

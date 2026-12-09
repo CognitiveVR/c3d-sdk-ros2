@@ -1220,6 +1220,275 @@ TEST_F(TranslatorTest, DiagnosticsBoundTheKeyValuePairsTaken) {
 }
 
 // ---------------------------------------------------------------------------
+// Diagnostics placed at a frame (`diagnostics_frames`)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+DiagnosticFrameRules Rules(const std::vector<std::string>& entries) {
+  DiagnosticFrameRules rules;
+  std::string error;
+  EXPECT_TRUE(DiagnosticFrameRules::Parse(entries, &rules, &error)) << error;
+  return rules;
+}
+
+std::string RefusalOf(const std::vector<std::string>& entries) {
+  DiagnosticFrameRules rules;
+  std::string error;
+  if (DiagnosticFrameRules::Parse(entries, &rules, &error)) return "";
+  return error.empty() ? "(refused with no reason)" : error;
+}
+
+std::string FrameOf(const DiagnosticFrameRules& rules, const std::string& hardware_id,
+                    const std::string& name) {
+  const std::string* frame = rules.FrameFor(hardware_id, name);
+  return frame == nullptr ? "(robot)" : *frame;
+}
+
+diagnostic_msgs::msg::DiagnosticArray OneStatusOf(const std::string& name,
+                                                  const std::string& hardware_id,
+                                                  unsigned char level) {
+  diagnostic_msgs::msg::DiagnosticArray array = OneStatus(name, level);
+  array.status[0].hardware_id = hardware_id;
+  return array;
+}
+
+// A stand-in for the node's tf: each frame it knows is at a fixed point, and every question is
+// written down, so a test can say what was asked as well as where the event landed.
+struct FakePlacer {
+  std::map<std::string, c3d::Vec3> frames;
+  std::vector<std::pair<std::string, std::string>> asked;  // (event name, frame)
+  EventFramePlacer Hook() {
+    return [this](const std::string& event_name, const std::string& frame, c3d::Vec3* position) {
+      asked.emplace_back(event_name, frame);
+      const auto it = frames.find(frame);
+      if (it == frames.end()) return false;
+      *position = it->second;
+      return true;
+    };
+  }
+};
+
+// The diagnostics events alone, in the order recorded: a session records events of its own too.
+std::vector<WireEvent> DiagnosticEventsIn(const CapturingTransport& transport) {
+  std::vector<WireEvent> out;
+  for (auto& event : EventsIn(transport)) {
+    if (event.name.rfind("robot.diagnostic.", 0) == 0) out.push_back(std::move(event));
+  }
+  return out;
+}
+
+const WireEvent* EventFor(const std::vector<WireEvent>& events, const std::string& component) {
+  for (const auto& event : events) {
+    if (event.properties.value("component", std::string()) == component) return &event;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+TEST(DiagnosticFrameRules, AHardwareIdBeatsANamePrefixAndTheLongestPrefixWins) {
+  // Listed shortest prefix first and the hardware_id last, so the order listed cannot be what
+  // decides.
+  const auto rules = Rules({"name:arm=arm_base", "name:arm/gripper=gripper_mount",
+                            "name:arm/gripper/finger=finger_tip",
+                            "hardware_id:gripper_driver=gripper_mount_by_id"});
+  EXPECT_EQ(FrameOf(rules, "gripper_driver", "arm/gripper/finger: force"),
+            "gripper_mount_by_id");
+  EXPECT_EQ(FrameOf(rules, "", "arm/gripper/finger: force"), "finger_tip");
+  EXPECT_EQ(FrameOf(rules, "", "arm/gripper: motor"), "gripper_mount");
+  EXPECT_EQ(FrameOf(rules, "other_driver", "arm/elbow"), "arm_base");
+  EXPECT_EQ(FrameOf(rules, "other_driver", "battery"), "(robot)");
+  // A hardware_id is matched exactly, never as a prefix, and a name prefix is not a substring.
+  EXPECT_EQ(FrameOf(rules, "gripper_driver_2", "battery"), "(robot)");
+  EXPECT_EQ(FrameOf(rules, "", "left_arm"), "(robot)");
+  // A status with no hardware_id matches no hardware_id entry.
+  EXPECT_EQ(FrameOf(Rules({"hardware_id:gripper_driver=gripper_mount"}), "", "x"), "(robot)");
+  EXPECT_EQ(rules.frames(), (std::vector<std::string>{"arm_base", "gripper_mount", "finger_tip",
+                                                      "gripper_mount_by_id"}));
+  EXPECT_TRUE(Rules({}).empty());
+}
+
+TEST(DiagnosticFrameRules, TheFrameIsEverythingAfterTheLastEquals) {
+  const auto rules = Rules({"name:mode=auto=gripper_mount", "hardware_id:bus:3=wrist"});
+  EXPECT_EQ(FrameOf(rules, "", "mode=auto: ok"), "gripper_mount");
+  EXPECT_EQ(FrameOf(rules, "bus:3", "x"), "wrist");
+}
+
+TEST(DiagnosticFrameRules, AMalformedEntryIsRefusedNamingItAndWhy) {
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"gripper_driver=gripper_mount", "neither 'hardware_id:' nor 'name:'"},
+      {"hw:gripper_driver=gripper_mount", "neither 'hardware_id:' nor 'name:'"},
+      {"hardware_id:gripper_driver", "no '='"},
+      {"hardware_id:=gripper_mount", "hardware_id is empty"},
+      {"name:=gripper_mount", "prefix is empty"},
+      {"name:gripper=", "frame is empty"},
+      {"name:gripper=/gripper_mount", "do not start with '/'"},
+      {"name:gripper=gripper mount", "whitespace"},
+  };
+  for (const auto& [entry, why] : cases) {
+    const std::string refusal = RefusalOf({"name:ok=fine", entry});
+    EXPECT_NE(refusal.find("diagnostics_frames entry '" + entry + "'"), std::string::npos)
+        << entry << ": " << refusal;
+    EXPECT_NE(refusal.find(why), std::string::npos) << entry << ": " << refusal;
+  }
+  // Given twice is a tie nothing could break, so it is refused even to the same frame.
+  EXPECT_NE(RefusalOf({"hardware_id:a=f1", "hardware_id:a=f2"}).find("more than once"),
+            std::string::npos);
+  EXPECT_NE(RefusalOf({"name:arm=f1", "name:arm=f1"}).find("more than once"), std::string::npos);
+  // The same frame for different matches, and a hardware_id equal to a prefix, are fine.
+  EXPECT_EQ(RefusalOf({"hardware_id:arm=f1", "name:arm=f1", "name:arm/=f1"}), "");
+}
+
+TEST_F(TranslatorTest, ADiagnosticWithAFrameIsPlacedThereAndOneWithoutIsAtTheRobot) {
+  DiagnosticsTranslator t;
+  t.set_frame_rules(Rules({"hardware_id:gripper_driver=gripper_mount", "name:arm/=arm_base"}));
+  FakePlacer placer;
+  placer.frames = {{"gripper_mount", c3d::Vec3{1.0, 2.0, 0.75}},
+                   {"arm_base", c3d::Vec3{0.5, -0.5, 0.25}}};
+  auto at = [&](double when) {
+    TranslationContext ctx = CtxAt("/diagnostics", when, c3d::Vec3{3.0, -4.0, 0.0});
+    ctx.place_at_frame = placer.Hook();
+    return ctx;
+  };
+  using D = diagnostic_msgs::msg::DiagnosticStatus;
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::ERROR)), at(1000.0),
+              *runner_);
+  t.Translate(Serialize(OneStatusOf("arm/elbow", "", D::WARN)), at(1001.0), *runner_);
+  t.Translate(Serialize(OneStatusOf("battery", "bms", D::WARN)), at(1002.0), *runner_);
+  // Steady state: no event, so tf is not asked.
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::ERROR)), at(1003.0),
+              *runner_);
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::OK)), at(1004.0),
+              *runner_);
+  Flush();
+
+  const auto events = DiagnosticEventsIn(*transport_);
+  ASSERT_EQ(events.size(), 4u);
+  // rep103, so the ROS position is the wire's.
+  const WireEvent& degraded = events[0];
+  EXPECT_EQ(degraded.name, "robot.diagnostic.degraded");
+  EXPECT_DOUBLE_EQ(degraded.x, 1.0);
+  EXPECT_DOUBLE_EQ(degraded.y, 2.0);
+  EXPECT_DOUBLE_EQ(degraded.z, 0.75);
+  EXPECT_FALSE(degraded.properties.contains("c3d.position_unknown"));
+  const WireEvent* elbow = EventFor(events, "arm/elbow");
+  ASSERT_NE(elbow, nullptr);
+  EXPECT_DOUBLE_EQ(elbow->x, 0.5);
+  EXPECT_DOUBLE_EQ(elbow->y, -0.5);
+  EXPECT_DOUBLE_EQ(elbow->z, 0.25);
+  const WireEvent* battery = EventFor(events, "battery");
+  ASSERT_NE(battery, nullptr);
+  EXPECT_DOUBLE_EQ(battery->x, 3.0);
+  EXPECT_DOUBLE_EQ(battery->y, -4.0);
+  const WireEvent* recovered = FindEvent(events, "robot.diagnostic.recovered");
+  ASSERT_NE(recovered, nullptr);
+  EXPECT_DOUBLE_EQ(recovered->x, 1.0);
+  EXPECT_DOUBLE_EQ(recovered->y, 2.0);
+  // The properties are what they were without a frame.
+  EXPECT_EQ(degraded.properties.value("hardware_id", std::string()), "gripper_driver");
+  EXPECT_EQ(degraded.properties.value("topic", std::string()), "/diagnostics");
+
+  const std::vector<std::pair<std::string, std::string>> expected = {
+      {"robot.diagnostic.degraded", "gripper_mount"},
+      {"robot.diagnostic.degraded", "arm_base"},
+      {"robot.diagnostic.recovered", "gripper_mount"}};
+  EXPECT_EQ(placer.asked, expected) << "only events with a frame, each once";
+}
+
+TEST_F(TranslatorTest, WithNoRulesADiagnosticNeverAsksForAFrame) {
+  DiagnosticsTranslator t;
+  FakePlacer placer;
+  placer.frames = {{"gripper_mount", c3d::Vec3{1.0, 2.0, 0.75}}};
+  TranslationContext ctx = CtxAt("/diagnostics", 1000.0, c3d::Vec3{3.0, -4.0, 0.5});
+  ctx.place_at_frame = placer.Hook();
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver",
+                                    diagnostic_msgs::msg::DiagnosticStatus::ERROR)),
+              ctx, *runner_);
+  Flush();
+  const auto events = DiagnosticEventsIn(*transport_);
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_DOUBLE_EQ(events[0].x, 3.0);
+  EXPECT_DOUBLE_EQ(events[0].y, -4.0);
+  EXPECT_DOUBLE_EQ(events[0].z, 0.5);
+  EXPECT_TRUE(placer.asked.empty());
+}
+
+TEST_F(TranslatorTest, ADiagnosticWhoseFrameCannotBePlacedGoesToTheRobotAndIsKept) {
+  DiagnosticsTranslator t;
+  t.set_frame_rules(Rules({"hardware_id:gripper_driver=gripper_mount"}));
+  FakePlacer placer;  // knows no frame: every placement fails, as a stale or missing frame does
+  using D = diagnostic_msgs::msg::DiagnosticStatus;
+  TranslationContext known = CtxAt("/diagnostics", 1000.0, c3d::Vec3{3.0, -4.0, 0.5});
+  known.place_at_frame = placer.Hook();
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::ERROR)), known,
+              *runner_);
+  // Before the first pose: the origin, saying so, as any event at the robot would.
+  TranslationContext unknown = Ctx("/robot1/diagnostics", 1001.0);
+  unknown.place_at_frame = placer.Hook();
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::ERROR)), unknown,
+              *runner_);
+  // No placer at all: at the robot.
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::ERROR)),
+              CtxAt("/robot2/diagnostics", 1002.0, c3d::Vec3{7.0, 0.0, 0.0}), *runner_);
+  // The degradation was remembered: its recovery is an event, at the robot again.
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::OK)), known,
+              *runner_);
+  Flush();
+
+  const auto events = DiagnosticEventsIn(*transport_);
+  ASSERT_EQ(events.size(), 4u);
+  EXPECT_DOUBLE_EQ(events[0].x, 3.0);
+  EXPECT_DOUBLE_EQ(events[0].y, -4.0);
+  EXPECT_FALSE(events[0].properties.contains("c3d.position_unknown"));
+  EXPECT_DOUBLE_EQ(events[1].x, 0.0);
+  ASSERT_TRUE(events[1].properties.contains("c3d.position_unknown"));
+  EXPECT_DOUBLE_EQ(events[2].x, 7.0);
+  EXPECT_EQ(events[3].name, "robot.diagnostic.recovered");
+  EXPECT_DOUBLE_EQ(events[3].x, 3.0);
+  EXPECT_EQ(placer.asked.size(), 3u);
+}
+
+TEST_F(TranslatorTest, ADiagnosticAtAFrameTheCapDiscardedIsNotPlacedAndIsOfferedAgain) {
+  // The cap is spent before tf is asked, so a discarded event is placed nowhere and counted in no
+  // fallback; and the level is remembered only for an event that was recorded, as at the robot.
+  using D = diagnostic_msgs::msg::DiagnosticStatus;
+  EventRateLimiter limiter;
+  limiter.set_limit_hz(1.0);
+  DiagnosticsTranslator t;
+  t.set_frame_rules(Rules({"hardware_id:gripper_driver=gripper_mount"}));
+  FakePlacer placer;
+  placer.frames = {{"gripper_mount", c3d::Vec3{1.0, 2.0, 0.75}}};
+  auto at = [&](double when) {
+    TranslationContext ctx = CtxAt("/diagnostics", when, c3d::Vec3{3.0, -4.0, 0.0});
+    ctx.event_limiter = &limiter;
+    ctx.place_at_frame = placer.Hook();
+    return ctx;
+  };
+  // Spends the one token, at the same instant so nothing refills.
+  t.Translate(Serialize(OneStatus("lidar", D::ERROR, "not responding")), at(1000.0), *runner_);
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::ERROR)), at(1000.0),
+              *runner_);
+  EXPECT_TRUE(placer.asked.empty()) << "a discarded event was placed";
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::ERROR)), at(1002.0),
+              *runner_);
+  t.Translate(Serialize(OneStatusOf("gripper: motor", "gripper_driver", D::OK)), at(1004.0),
+              *runner_);
+  Flush();
+
+  ASSERT_EQ(limiter.suppressed_for("/diagnostics"), 1u)
+      << "the case under test did not happen: nothing was suppressed";
+  const auto events = EventsIn(*transport_);
+  EXPECT_EQ(CountFor(events, "robot.diagnostic.degraded", "gripper: motor"), 1)
+      << "the suppressed fault was never re-offered";
+  EXPECT_EQ(CountFor(events, "robot.diagnostic.recovered", "gripper: motor"), 1);
+  EXPECT_EQ(placer.asked.size(), 2u);
+  const WireEvent* degraded = EventFor(events, "gripper: motor");
+  ASSERT_NE(degraded, nullptr);
+  EXPECT_DOUBLE_EQ(degraded->x, 1.0);
+}
+
+// ---------------------------------------------------------------------------
 // Objectives. This is where the interesting bugs live.
 // ---------------------------------------------------------------------------
 

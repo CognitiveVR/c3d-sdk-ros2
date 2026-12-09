@@ -64,14 +64,16 @@ struct EnvelopeContext {
 };
 
 // The `part` counter base of a JSON stream, as the Unity SDK's own source sends it: gaze 0,
-// dynamics 0, events 1, sensors 1. The binary streams carry no part: each of their payloads is
-// numbered by its own sensor's seq, so this answers nothing for them.
+// dynamics 0, events 1, sensors 1. The camera and lidar payloads carry no part: each is
+// numbered by its own sensor's seq, so this answers nothing for them. The pose payload does
+// carry one, numbered from 1 by the pose upload queue.
 std::uint64_t PartBase(Stream stream);
 
 // Sensors are the odd one out on two counts: the device id key is "name" rather
 // than "userid", and formatversion is "2.0" where every other JSON stream sends
 // "1.0". Both verified in Unity SharedCore.cs. The camera and lidar payloads are
-// "2.0" as well, the version their schemas' header names.
+// "2.0" as well, the version their schemas' header names. The pose envelope is "1.0":
+// its version is the envelope's, and each pose block carries its own.
 const char* FormatVersion(Stream stream);
 
 std::string SerializeGaze(const EnvelopeContext& ctx,

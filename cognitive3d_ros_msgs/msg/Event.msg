@@ -5,8 +5,9 @@
 # The node derives events from the robot's own topics: diagnostics transitions,
 # battery changes, action outcomes, Nav2 behavior tree recoveries. Publish this
 # for the facts no topic carries: a task's own state, a mission outcome, an
-# operator decision. The node places the event where the robot is and, unless
-# `stamp` says otherwise, when it arrives; the publisher supplies the meaning.
+# operator decision. The node places the event where the robot is, or at
+# `frame_id` when that is set, and, unless `stamp` says otherwise, when it
+# arrives; the publisher supplies the meaning.
 #
 # The subscription is reliable, so publish with reliable QoS: a best-effort
 # publisher does not connect. An event published while no session is open is
@@ -41,6 +42,26 @@ string dynamic_object_id
 # and a simulation's stamp near zero lands in the right year. A stamp more than
 # an hour old, or more than a second ahead, is taken as now, and one from before
 # the session began is placed at the session's start, with a warning once per
-# session. The position is always where the robot is when the node receives the
-# event, not where it was at the stamp.
+# session. The position is taken when the node receives the event, not at the
+# stamp: where the robot is then, or where `frame_id` is.
 builtin_interfaces/Time stamp
+
+# Optional. A tf frame to place the event at instead of the robot, such as a
+# gripper's palm frame, with `point` given in it. Empty, the default, places the
+# event where the robot is, exactly as when these two fields did not exist.
+# Looked up in the session's reference frame (the one the pose timeline uses,
+# `map` or `odom`) at the latest transform tf has when the node receives the
+# event, without waiting, and converted to the scene's axes like every other
+# position. A frame that does not resolve then, including before the pose
+# timeline has settled on a reference frame, places the event where the robot is
+# instead: the event is never dropped, and every such fallback is counted in the
+# session's `c3d.event_position_fallbacks` and warned about.
+string frame_id
+
+# Optional. A point in `frame_id`, in meters, to place the event at. Zero, the
+# default, is the frame's origin, so a frame alone places the event at that
+# frame; a frame and a point place it at x, y, z in that frame, e.g. 0.4 m ahead
+# of `base_link`. Without a `frame_id` there is nothing to read the point in: it
+# is ignored, the event is placed where the robot is, and that is counted and
+# warned about as a fallback too.
+geometry_msgs/Point point

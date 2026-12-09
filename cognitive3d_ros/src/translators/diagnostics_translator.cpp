@@ -1,6 +1,84 @@
 #include "cognitive3d_ros/translators/diagnostics_translator.hpp"
 
+#include <algorithm>
+#include <cctype>
+
 namespace cognitive3d_ros {
+
+namespace {
+
+constexpr const char kHardwareIdKind[] = "hardware_id:";
+constexpr const char kNameKind[] = "name:";
+
+bool StartsWith(const std::string& text, const std::string& prefix) {
+  return text.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool HasWhitespace(const std::string& text) {
+  return std::any_of(text.begin(), text.end(),
+                     [](unsigned char c) { return std::isspace(c) != 0; });
+}
+
+}  // namespace
+
+bool DiagnosticFrameRules::Parse(const std::vector<std::string>& entries,
+                                 DiagnosticFrameRules* out, std::string* error) {
+  DiagnosticFrameRules rules;
+  for (const std::string& entry : entries) {
+    auto refuse = [&entry, error](const std::string& why) {
+      if (error != nullptr) {
+        *error = "diagnostics_frames entry '" + entry + "': " + why +
+                 ". Each entry is 'hardware_id:<id>=<frame>' or 'name:<prefix>=<frame>'";
+      }
+      return false;
+    };
+    const bool by_id = StartsWith(entry, kHardwareIdKind);
+    const bool by_name = !by_id && StartsWith(entry, kNameKind);
+    if (!by_id && !by_name) return refuse("it starts with neither 'hardware_id:' nor 'name:'");
+    const std::string rest =
+        entry.substr(by_id ? sizeof(kHardwareIdKind) - 1 : sizeof(kNameKind) - 1);
+    const std::size_t equals = rest.rfind('=');
+    if (equals == std::string::npos) return refuse("it has no '=' before the frame");
+    const std::string match = rest.substr(0, equals);
+    const std::string frame = rest.substr(equals + 1);
+    if (match.empty()) {
+      return refuse(by_id ? std::string("the hardware_id is empty")
+                          : "the name prefix is empty, which would match every status");
+    }
+    if (frame.empty()) return refuse("the frame is empty");
+    if (frame.front() == '/') return refuse("tf frame names do not start with '/'");
+    if (HasWhitespace(frame)) return refuse("the frame contains whitespace");
+    if (by_id) {
+      if (!rules.by_hardware_id_.emplace(match, frame).second) {
+        return refuse("hardware_id '" + match + "' is given more than once");
+      }
+    } else {
+      for (const auto& rule : rules.by_name_prefix_) {
+        if (rule.first == match) return refuse("prefix '" + match + "' is given more than once");
+      }
+      rules.by_name_prefix_.emplace_back(match, frame);
+    }
+    if (std::find(rules.frames_.begin(), rules.frames_.end(), frame) == rules.frames_.end()) {
+      rules.frames_.push_back(frame);
+    }
+  }
+  std::stable_sort(rules.by_name_prefix_.begin(), rules.by_name_prefix_.end(),
+                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+  *out = std::move(rules);
+  return true;
+}
+
+const std::string* DiagnosticFrameRules::FrameFor(const std::string& hardware_id,
+                                                  const std::string& name) const {
+  const auto by_id = by_hardware_id_.find(hardware_id);
+  if (by_id != by_hardware_id_.end()) return &by_id->second;
+  for (const auto& rule : by_name_prefix_) {
+    if (StartsWith(name, rule.first)) return &rule.second;
+  }
+  return nullptr;
+}
+
+std::vector<std::string> DiagnosticFrameRules::frames() const { return frames_; }
 
 const char* DiagnosticsTranslator::LevelName(unsigned char level) {
   using D = diagnostic_msgs::msg::DiagnosticStatus;
@@ -61,9 +139,11 @@ void DiagnosticsTranslator::Translate(const rclcpp::SerializedMessage& message,
       }
 
       const bool recovering = status.level == diagnostic_msgs::msg::DiagnosticStatus::OK;
-      remember = RecordTranslatorEvent(
-          runner, ctx, recovering ? "robot.diagnostic.recovered" : "robot.diagnostic.degraded",
-          std::move(props));
+      const char* name = recovering ? "robot.diagnostic.recovered" : "robot.diagnostic.degraded";
+      const std::string* frame = frame_rules_.FrameFor(status.hardware_id, status.name);
+      remember = frame == nullptr
+                     ? RecordTranslatorEvent(runner, ctx, name, std::move(props))
+                     : RecordTranslatorEventAtFrame(runner, ctx, name, *frame, std::move(props));
     }
 
     if (remember) levels[status.name] = status.level;

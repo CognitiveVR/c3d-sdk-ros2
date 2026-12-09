@@ -53,7 +53,7 @@ Every parameter takes its default while the run looks configured.
 | likely cause | check | fix |
 | -- | -- | -- |
 | The file is keyed by a node name, and the node runs under another | The file's top-level key is not `/**`; doctor's `configuration` line names the scene and device in force | Key the file `/**`: [How parameters are loaded](configuration.md#how-parameters-are-loaded) |
-| A value was changed with `ros2 param set` while the node was configured | The set was rejected: `<name> is read at configure, so a set now would apply only at the next one` | Clean up, set the value and configure again; only `session_name`, `session_properties` and `uploads_paused` can be set on a configured node: [How parameters are loaded](configuration.md#how-parameters-are-loaded) |
+| A value was changed with `ros2 param set` while the node was configured | The set was rejected: `<name> is read at configure, so a set now would apply only at the next one` | Clean up, set the value and configure again; only `session_name`, `session_properties`, `lobby_id`, `replay_gaze_show_vector` and `uploads_paused` can be set on a configured node: [How parameters are loaded](configuration.md#how-parameters-are-loaded) |
 
 ## No session starts
 
@@ -155,6 +155,7 @@ though it has sensors.
 | Events were published with no session open, or while the node was inactive | `DROPPED=` on the report line counts the first; the second is not counted | [Publishing your own events](recording.md#publishing-your-own-events) |
 | One source exceeded the event rate cap | `c3d.events_suppressed` | [The event rate cap](recording.md#the-event-rate-cap) |
 | An event arrives without some of its properties, because their keys were in `c3d.` | `c3d.event_properties_dropped`; a warning naming each key | Rename them: [Publishing your own events](recording.md#publishing-your-own-events) |
+| An event that names a `frame_id`, or a diagnostics event `diagnostics_frames` gives a frame, is drawn where the robot is, not at the frame | `c3d.event_position_fallbacks`; a warning naming the frame and the reference frame it did not resolve in, or how long it has had no new transform | Fix the frame name, or connect the frame to the reference frame in tf. For a transform that stopped advancing, check that whatever broadcasts the frame, and every link on its way to the reference frame, is still running (`ros2 run tf2_ros tf2_echo map <frame>` shows the stamp), or raise `event_frame_stale_after_s` past a link that publishes less often: [Placing an event at a frame](recording.md#placing-an-event-at-a-frame) |
 | Nav2 behavior tree events need `cognitive3d_ros_nav2`, `/behavior_tree_log` in `topics`, and in a component container `cognitive3d_ros_nav2::Cognitive3DNode` rather than the base component | Started by the launch file: doctor's `build` line names `nav2_msgs/msg/BehaviorTreeLog`. In a component container: the loaded node's own configure log line `translating N message type(s)` names it. doctor reports the launch file's build, not the component a container loads | [Nav2](recording.md#nav2) |
 
 ## No camera frames or lidar scans

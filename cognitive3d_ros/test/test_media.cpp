@@ -603,7 +603,7 @@ TEST(MediaConfig, EveryRefusalNamesTheParameter) {
     mode.mode = refused;
     const std::string refusal = ValidateCameraConfig(mode);
     EXPECT_NE(refusal.find("camera.front.mode"), std::string::npos) << refused << ": " << refusal;
-    EXPECT_NE(refusal.find("'video' or 'stills'"), std::string::npos) << refusal;
+    EXPECT_NE(refusal.find("'video', 'stills' or 'h264'"), std::string::npos) << refusal;
   }
   mode.mode = "stills";
   EXPECT_EQ(ValidateCameraConfig(mode), "");
@@ -3783,7 +3783,7 @@ TEST(DoctorMedia, AMeasuredSampleIsReportedAsASizeAndARate) {
   EXPECT_EQ(camera.severity, doctor::Severity::kOk);
   EXPECT_NE(camera.detail.find("one frame prepares to 640x480"), std::string::npos)
       << camera.detail;
-  EXPECT_NE(camera.detail.find("about 150.0 KB/s estimated"), std::string::npos) << camera.detail;
+  EXPECT_NE(camera.detail.find("about 153.6 KB/s estimated"), std::string::npos) << camera.detail;
   EXPECT_NE(camera.detail.find("not measured on this camera"), std::string::npos)
       << camera.detail;
 
@@ -3807,9 +3807,9 @@ TEST(DoctorMedia, AMeasuredSampleIsReportedAsASizeAndARate) {
   lidar.encoded_bytes = 20 * 1024;
   const doctor::Check measured = doctor::CheckMediaSensor(lidar);
   EXPECT_EQ(measured.severity, doctor::Severity::kOk);
-  EXPECT_NE(measured.detail.find("one sample encodes to 20.0 KB"), std::string::npos)
+  EXPECT_NE(measured.detail.find("one sample encodes to 20.5 KB"), std::string::npos)
       << measured.detail;
-  EXPECT_NE(measured.detail.find("40.0 KB/s at 2 Hz"), std::string::npos) << measured.detail;
+  EXPECT_NE(measured.detail.find("41.0 KB/s at 2 Hz"), std::string::npos) << measured.detail;
   EXPECT_EQ(measured.detail.find("estimated"), std::string::npos) << measured.detail;
 }
 

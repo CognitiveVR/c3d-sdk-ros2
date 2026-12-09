@@ -16,6 +16,47 @@ No ROS graph, no simulator, no network. This is where the coordinate conversion,
 conformance, the spool recovery and every translator edge case live. In a sourced ROS workspace,
 `colcon test && colcon test-result --verbose` runs the ament half directly.
 
+### The pose encoder and upload queue against conformance vectors. By hand
+
+The pose block encoder (`core/include/c3d/pose.hpp`) and the pose upload queue implement formats
+and rules the platform owns. They can be checked against externally supplied conformance vectors,
+which are not in this repository, so CI skips the core tests that read them. Set `POSE_VECTORS`
+to a directory of them:
+
+```bash
+POSE_VECTORS=/path/to/pose-vectors tools/build_and_test.sh core
+```
+
+`PoseVectors.*` then encode every stored vector and compare each uncompressed body with the
+expected one byte for byte, cut the six `generated/` recipes, and check the tests' own decoder
+against `bad/` and `codec_variants/`. `PoseQueueVectors.EveryQueueCasePasses` drives the queue
+class alone, on a fake clock, through every `queue/` case. The `PoseBlock*`, `PoseQueue.*` and
+`PoseSessionTest.*` tests need no vectors and run everywhere.
+
+An external checker can also drive this encoder through `c3d_pose_encode_vector` (`core/tools/`,
+built with the core tests, never installed): one vector's `input.json` on stdin, every block on
+stdout as a 4-byte little-endian length and its bytes, exit status 1 with the reason on stderr
+when the input is malformed or the encoder refuses it. To build it into a host directory with the
+test image:
+
+```bash
+IMAGE=$(docker images c3d-sdk-ros2-test --format '{{.Repository}}:{{.Tag}}' | head -n1)
+mkdir -p /tmp/c3d-pose
+docker run --rm -v "$PWD":/src:ro -v /tmp/c3d-pose:/b "$IMAGE" bash -c \
+  'cmake -S /src/core -B /b >/dev/null && cmake --build /b -j"$(nproc)" --target c3d_pose_encode_vector >/dev/null'
+```
+
+`POSE_CAPTURE=<dir>` makes `PoseSessionTest.PoseEndToEnd`, which drives two objects through
+manifests, re-sends, timer sends, cap sends and `End`, write every body it posted, as
+`part_<n>.bin`, and its send log, as `send_log.json`, for an external upload check:
+
+```bash
+POSE_CAPTURE=/tmp/c3d-pose-uploads tools/build_and_test.sh core
+```
+
+The session writes its send log (`Config::pose_send_log_path`) one JSON line per block part; the
+test wraps the lines in a JSON list. The test session's `pose_block_interval_s` is 1 s.
+
 ## The Python suites. Every push, in CI
 
 ```bash
@@ -67,8 +108,37 @@ session, and then asserts on what would actually have been transmitted:
   scan carrying infinities and NaNs, and a cloud whose drawn positions repeat
   inside one voxel leaf, because a downsample pass that merges nothing cannot be
   shown to have run at all.
+- `fake_compressed_video_publisher.py` publishes H.264, one access unit a message, for the four
+  `h264` cameras: as `foxglove_msgs/msg/CompressedVideo` for wrist and scene, as
+  `ffmpeg_image_transport_msgs/msg/FFMPEGPacket` (3.x's encoding, keyframe flag and pts) for
+  packet, and as `sensor_msgs/msg/CompressedImage` with format `h264` for isaac (`--message`).
+  `ffmpeg_image_transport_msgs` is a test dependency for this alone. Each stream is High profile,
+  a GOP of 30, no B-frames, SPS and PPS before every IDR and no access unit delimiter. It encodes
+  a `testsrc` clip with the container's ffmpeg at start-up, so a chunk shows a running frame
+  counter, and loops it with wall-clock stamps. Each publishes its camera's optical frame as a
+  static transform; the wrist's hangs under a mount that moves in `map`, published 50 ms late and
+  silent for 1.2 s in every 6. The tier asserts that each camera's chunks are whole GOPs at the
+  published size with no frame missing inside them, that the scene, packet and isaac cameras lose
+  nothing, fault nothing and carry their static transforms as their poses, that packet and isaac
+  needed no parameter set put back, that the wrist's frames show all three pose rules in its
+  `h264_*` series (posed after a wait, posed with the newest pose, dropped as `stale_pose`), that
+  every unit the checks passed was recorded or counted lost, and that the node logs the wrist's
+  start-up line.
+- `fake_h264_refusal_publisher.py` publishes one short stream for each way an h264 camera refuses
+  part of a running stream, for the h264 refusals pass below. It cuts them from the libx264
+  fixtures in `core/test/fixtures/h264` and logs every message with what the contract says becomes
+  of it.
 - `synthetic_params.yaml` and `scan_plane_params.yaml` configure the node for the
-  session and for the scan-plane passes.
+  session and for the scan-plane passes, and `event_frame_params.yaml` for the event-frame
+  pass: events published with a `frame_id` and a `point` at a static frame under `map`, under
+  `unity`, whose stored points the tier checks against the transform it published; three
+  events that fall back to the robot (a frame that does not resolve, one whose broadcaster stopped
+  more than `event_frame_stale_after_s` earlier, and a NaN point) counted in
+  `c3d.event_position_fallbacks`; events at a frame broadcast with every stamp 30 seconds
+  behind the clock, which still advances and so is placed; and two diagnostics statuses
+  `diagnostics_frames` places, one at the static frame and one at a frame that does not resolve,
+  which falls back counted.
+  `h264_refusal_params.yaml` configures the h264 refusals pass, one camera per refusal.
 - `verify_scan_plane.py` is the scan-plane passes' verdict; the section below is
   what it checks.
 - `capnp_dump.py` decodes the `.bin` captures into one JSON document on stdout,
@@ -206,6 +276,44 @@ ament suite and fails here.
 rules apart would be green for a reason that has nothing to do with the rules.
 
 With `CAPTURE` set, each pass keeps its own `scan_plane_<convention>/` subdirectory of it.
+
+### The h264 refusals pass
+
+A camera in mode `h264` takes a stream it did not encode, so the node has to refuse, with the
+reason, whatever part of it breaks the stream contract
+([docs](../docs/camera-and-lidar.md#when-a-stream-breaks-the-contract)). The unit tests drive the
+gate and the capture without a ROS graph. This pass is the one check that a refusal is visible
+where a user looks for it, end to end: in the node's log, in the session's series, and as chunks
+that hold none of the broken frames and all of the good ones after them.
+
+`fake_h264_refusal_publisher.py` publishes thirteen cameras side by side, all static under `map`,
+one for each way the stream can break once it runs: a `format` other than h264, avcC framing, two
+pictures in a message and a delimiter past a message's start, High 10, 4:2:2 and level 5.2, an SPS
+that cannot be read, an IDR before any parameter sets, an SPS changed inside a GOP, a missing
+frame, a stamp that goes back, a GOP past 8 MiB and an IDR past 9 MiB (padded with filler NAL
+units), B-frames, a frame with no frame id and one in a frame tf never has, and an FFMPEGPacket
+whose keyframe flag, `pts` or `encoding` disagrees with its bytes. Each is good GOPs, the broken
+stretch, then good GOPs again. They start once the node has subscribed to every topic, and take
+about 6 seconds at 20 messages a second. The publisher logs each message's stamp and whether the
+contract says it is `sent` or `lost`, and with what reason; the assertions then check, camera by
+camera, against that log:
+
+- no frame it says is lost is in any chunk, every chunk frame is one it says is sent, and every
+  frame it says is sent after the first loss was recorded: the camera starts again at the next
+  good IDR, every time. The B-frame camera records nothing after its first B slice;
+- `h264_frames_lost.<reason>` and `h264_gops_broken.<reason>` are exactly the frames and the runs
+  of frames it says are lost, under those reasons and no others;
+- the node warned once of each reason, naming the camera, the series and what it found, and the
+  B-frame camera that it records nothing more this session;
+- `h264_forwarded` = `frames` + `h264_lost_after_gate`, and `frames` is what reached chunks;
+- the IDRs that came without parameter sets were sent with them put back, the GOP past 8 MiB went
+  out as a chunk of its first seven frames, and every chunk decodes on its own with ffmpeg.
+
+`stale_pose` is the main pass's, from the wrist camera's lagging mount. `lost_before_session` has
+no fixture: it names a loss the node could not attribute, and no stream causes one.
+
+The pass adds about 30 seconds to the tier. With `CAPTURE` set, it keeps its `h264_refusals/`
+subdirectory.
 
 ## Onboarding tools
 

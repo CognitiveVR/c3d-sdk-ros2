@@ -50,6 +50,18 @@
     # resolve falls back to the robot pose with no error; doctor fails on it.
     gaze_frame: ""
     gaze_frame_convention: "auto"       # auto, body_forward_x or optical_forward_z
+    # An event published with a frame_id is placed at that frame only while its
+    # transform's stamp has advanced within this long (on this node's clock; how
+    # far behind it the stamps are does not matter). One that stopped places it at
+    # the robot, counted in c3d.event_position_fallbacks. Static chains and the
+    # reference frame always pass. 0 turns it off.
+    event_frame_stale_after_s: 5.0      # seconds
+    # Diagnostics events (robot.diagnostic.*) placed at a tf frame instead of at
+    # the robot: "hardware_id:<id>=<frame>" for a status whose hardware_id is <id>,
+    # "name:<prefix>=<frame>" for one whose name starts with <prefix>. A hardware_id
+    # entry wins over a name entry, then the longest prefix. Placed, and falling
+    # back to the robot, as a published event's frame_id is. Empty by default.
+    # diagnostics_frames: ["hardware_id:gripper_driver=gripper_mount", "name:gripper/=gripper_mount"]
 
     # ---- The allowlist and per-topic rules ---------------------------------------
     # Nothing else from your robot is recorded unless its topic is listed. Check the
@@ -101,6 +113,14 @@
     session_name: ""                    # empty names the session by its id
     # Extra session properties as key=value strings, typed: "4" is a number.
     # session_properties: ["site=warehouse-3", "fleet=pilot"]
+    # Multiplayer lobby, recorded as c3d.multiplayer.lobbyId (Unity's SetLobbyId). Session
+    # Replay aligns sessions sharing one in time. Empty records none. A ros2 param set applies
+    # to the open session at once.
+    lobby_id: ""
+    # false records c3d.replay.gaze.showVector = false: Session Replay does not draw this
+    # session's gaze ray (a viewer can still turn it on). true records nothing. A ros2 param set
+    # applies to the open session at once.
+    # replay_gaze_show_vector: false
     use_sim_time: false
     # Advance session timestamps with ROS time from each session's wall-clock start.
     # Requires use_sim_time to be true.
@@ -130,8 +150,9 @@
     # cameras: ["front"]
     # camera:
     #   front:
-    #     topic: ""                     # Image or CompressedImage; required
-    #     mode: "video"                 # or stills: JPEG stills, stored apart from video
+    #     topic: ""                     # Image or CompressedImage (CompressedVideo in h264); required
+    #     mode: "video"                 # or stills: JPEG stills, stored apart from video;
+    #                                   #   or h264: the publisher's H.264, sent as published
     #     rate_hz: 30.0                 # frames accepted per second; a chunk is 3 s of real time
     #     still_rate_hz: 1.0            # stills mode: stills accepted per second, at most 10
     #     still_jpeg_quality: 80        # stills mode: 1 to 100
@@ -140,16 +161,22 @@
     #     max_bitrate_kbps: 0           # 0 is no cap
     #     replay_max_mb: 192            # MiB of frames kept to encode again at a chunk's 8 MiB cap
     #     max_width_px: 640             # 0 never resizes
-    #     frame: ""                     # empty uses header.frame_id
+    #     frame: ""                     # empty uses header.frame_id; in h264, the camera's
+    #                                   #   own optical frame in tf
     #     hfov_degrees: 0.0             # full angles in degrees, sent with every chunk;
     #     vfov_degrees: 0.0             #   both or neither, 0 < angle < 180; 0 is unset
     #     camera_info_topic: "auto"     # field of view from CameraInfo while those are unset;
     #                                   #   auto is the image topic's sibling, "" none
-    #     qos:
-    #       reliability: ""
+    #     qos:                          # unset follows the publishers; in h264, unset is
+    #       reliability: ""             #   reliable, keep_last and 2 s deep (at least 60)
     #       durability: ""
     #       history: ""
     #       depth: -1
+    #     # Mode h264 only (docs/camera-and-lidar.md, "H.264 from the camera"):
+    #     keep: "all"                   # or keyframes: the IDRs alone
+    #     gop_stride: 1                 # send one GOP in this many
+    #     tf_wait_s: 0.2                # hold a frame this long for tf at its stamp; at most 1
+    #     max_pose_age_s: 0.5           # then take tf's newest pose if at most this old, or drop
     #
     # lidars: ["scan"]
     # lidar:
@@ -192,6 +219,20 @@
     #     element_count: 4              # 1 to 32; required
     #     meaning_0: ""                 # recorded verbatim
     #     meaning_1: ""
+
+    # ---- The pose stream (provisional) -------------------------------------------
+    # The tf tree under robot_frame as a rig, one stream per robot. Off by default.
+    # Needs a Cognitive3D platform that accepts the pose stream: on a gateway without
+    # the pose route, pose uploads stay in the spool and are retried and deferred, not
+    # dropped. Session Replay still draws the robot from the pose timeline. docs/pose.md.
+    pose:
+      enabled: false
+      rate_hz: 10.0                     # samples per second; at least one per 30 s less block_interval_s
+      block_interval_s: 5.0             # seconds per encoded block, 0.1 to 10
+      # exclude_frames: ["wheel_left_link", "wheel_right_link"]   # each with its subtree
+      manifest_id: ""                   # empty: ros2- and a hash of device_id
+      read_robot_description: true      # joint names, types, limits from it; never sent itself
+      send_log_path: ""                 # development only: the upload decisions, one JSON line each
 
     # ---- Remote variables --------------------------------------------------------
     # Fetch remote variables and A/B arms once per session. docs/remote-variables.md.

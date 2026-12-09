@@ -227,12 +227,22 @@ scene authored in Unity, use `unity`. The two differ by a 90 degree turn, and th
 session recorded under the wrong one and draws its path off the floor plan.
 [Coordinates](coordinates.md) explains how to choose and how to check.
 
+## The robot's model
+
+Session Replay draws the robot from the pose timeline by default, so a scene needs no model of the
+robot. To have it draw your robot's own model, with each part moving as its tf frame did, turn on
+the [pose stream](pose.md) and upload a glTF of the robot, whose nodes are named after the tf frames
+of the rig, as the scene version's `body` ego. The `body` ego belongs to one scene version, and a
+new version of the scene starts with none: upload it again after every new version.
+[The robot's model](pose.md#the-robots-model) describes the file and the upload.
+
 ## The robot as a Dynamic Object
 
 The robot's Dynamic Object is off by default (`robot_dynamic_object: false`). Session Replay draws
 the robot from the pose timeline, so a default session registers no object and needs no robot
-mesh. Turn it on when you want Session Replay to draw your robot's own model, or when a tool reads
-the Dynamic Object stream.
+mesh. Turn it on when a tool reads the Dynamic Object stream, or to have Session Replay draw the
+robot as one rigid mesh. For a model whose parts move as the robot's frames do, use the `body` ego
+[above](#the-robots-model) instead.
 
 With `robot_dynamic_object: true`, a robot mesh must be uploaded to the scene version the session
 records against, and four more parameters apply:

@@ -127,6 +127,11 @@ bool LookupAtBodyTime(const tf2_ros::Buffer& buffer, const std::string& robot_fr
   return true;
 }
 
+// A stamp in nanoseconds, zero for a static transform.
+std::int64_t StampNs(const builtin_interfaces::msg::Time& stamp) {
+  return static_cast<std::int64_t>(stamp.sec) * 1000000000 + stamp.nanosec;
+}
+
 }  // namespace
 
 bool ParseFrameConvention(const std::string& text, FrameConvention* out) {
@@ -231,10 +236,16 @@ void PoseSampler::Reset() {
   gaze_frame_lookup_failures_ = 0;
   gaze_frame_failures_noticed_ = 0;
   holding_for_preferred_frame_ = false;
+  holding_for_gaze_frame_ = false;
+  gaze_wait_started_ = false;
+  gaze_wait_since_ = 0.0;
+  gaze_frame_settled_ = false;
   fallback_seen_ = false;
   fallback_first_seen_ = 0.0;
   topology_emitted_ = false;
   active_reference_frame_.clear();
+  event_frames_.clear();
+  event_frames_named_ = 0;
 }
 
 bool PoseSampler::last_body_position(c3d::Vec3* out) const {
@@ -251,8 +262,7 @@ bool PoseSampler::ConsumeGazeFrameFailureNotice() {
 
 void PoseSampler::EmitTopology(double wire_time, SessionRunner& runner) {
   if (topology_emitted_ || runner.session() == nullptr || !buffer_) return;
-  std::vector<std::string> frames;
-  buffer_->_getFrameStrings(frames);
+  const std::vector<std::string> frames = buffer_->getAllFrameNames();
 
   c3d::Properties props;
   props.emplace_back("frame_count", static_cast<std::int64_t>(frames.size()));
@@ -295,6 +305,36 @@ bool PoseSampler::RecordEvent(double wire_time, SessionRunner& runner, const std
                            position, position_known, std::move(properties));
 }
 
+bool PoseSampler::GazeFramePending() const {
+  return !config_.gaze_frame.empty() && gaze_wait_started_ && !gaze_frame_settled_;
+}
+
+bool PoseSampler::gaze_frame_pending(double wire_time) const {
+  if (config_.gaze_frame.empty() || gaze_frame_settled_) return false;
+  // Before the session's first body pose the gaze path has not started, and its wait with it.
+  // Sample() starts the wait at that pose; until then the rig would have no body either, as it
+  // looks the body up in the same frame.
+  if (!gaze_wait_started_) return true;
+  return wire_time - gaze_wait_since_ < config_.reference_frame_grace_s;
+}
+
+std::string PoseSampler::rig_reference_frame(double wire_time) const {
+  // Held with the gaze path, unlike the cameras: a rig whose first manifest went out while the
+  // arm `gaze_frame` hangs off was still joining tf would be a stub of the robot, re-sent once the
+  // arm is in. The gaze frame resolving is the sign the arm's chain is in tf.
+  if (gaze_frame_pending(wire_time)) return "";
+  return reference_frame_in_force();
+}
+
+std::string PoseSampler::reference_frame_in_force() const {
+  // Not held while the gaze channel waits for `gaze_frame`: the reference frame is decided by then
+  // (Sample() adopts it before that wait), and a camera, a lidar or an event at a frame of its own
+  // needs only it. Holding them too would drop the first seconds of every camera on the robot.
+  if (!active_reference_frame_.empty()) return active_reference_frame_;
+  if (!config_.preferred_reference_frame.empty()) return "";
+  return config_.fallback_reference_frame;
+}
+
 bool PoseSampler::LookupSensorPose(const std::string& frame, const rclcpp::Time& stamp,
                                    c3d::Vec3* position, c3d::Quat* rotation) const {
   if (!buffer_ || frame.empty()) return false;
@@ -307,11 +347,7 @@ bool PoseSampler::LookupSensorPose(const std::string& frame, const rclcpp::Time&
   // timeline in `map`, and the row carries nothing that says which one it is.
   // An empty preferred frame is the deliberate fallback-only run, which has
   // nothing to wait for.
-  std::string reference = active_reference_frame_;
-  if (reference.empty()) {
-    if (!config_.preferred_reference_frame.empty()) return false;
-    reference = config_.fallback_reference_frame;
-  }
+  const std::string reference = reference_frame_in_force();
   if (reference.empty()) return false;
 
   try {
@@ -319,6 +355,142 @@ bool PoseSampler::LookupSensorPose(const std::string& frame, const rclcpp::Time&
         reference, frame, tf2::TimePoint(std::chrono::nanoseconds(stamp.nanoseconds())));
     if (position != nullptr) *position = ToVec3(transform.transform.translation);
     if (rotation != nullptr) *rotation = ToQuat(transform.transform.rotation);
+    return true;
+  } catch (const tf2::TransformException&) {
+    return false;
+  }
+}
+
+double PoseSampler::ObserveStamp(WatchedEventFrame* watch, const std::string& reference,
+                                 std::int64_t stamp_ns, std::int64_t now_ns) {
+  // A new stamp, or the same frame through another reference frame, starts the count again. So
+  // does a clock that went back, which a session restart would normally have cleared already.
+  if (stamp_ns != watch->stamp_ns || reference != watch->reference || now_ns < watch->since_ns) {
+    watch->reference = reference;
+    watch->stamp_ns = stamp_ns;
+    watch->since_ns = now_ns;
+    return 0.0;
+  }
+  return static_cast<double>(now_ns - watch->since_ns) * 1e-9;
+}
+
+bool PoseSampler::LookupEventPoint(const std::string& frame, const c3d::Vec3& point,
+                                   const rclcpp::Time& now, c3d::Vec3* position,
+                                   double* stale_for_s) {
+  if (stale_for_s != nullptr) *stale_for_s = 0.0;
+  if (!buffer_ || frame.empty()) return false;
+  // A NaN in the point would make the whole position NaN, which the wire cannot carry.
+  if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) return false;
+  const std::string reference = reference_frame_in_force();
+  if (reference.empty()) return false;
+  // Already in the reference frame. Not looked up, because tf2 answers a frame's lookup of itself
+  // with the stamp of its own link to its parent, which would let a link above the reference frame
+  // that nothing here uses refuse the event.
+  if (frame == reference) {
+    if (position != nullptr) *position = point;
+    return true;
+  }
+  try {
+    const auto transform = buffer_->lookupTransform(reference, frame, tf2::TimePointZero);
+    // The newest instant the whole chain has. Zero is a chain of static transforms, which never
+    // moves, is never stale and is not watched.
+    const std::int64_t stamp_ns = StampNs(transform.header.stamp);
+    if (config_.event_frame_stale_after_s > 0.0 && stamp_ns != 0) {
+      const std::int64_t now_ns = now.nanoseconds();
+      auto watch = std::find_if(event_frames_.begin(), event_frames_.end(),
+                                [&frame](const WatchedEventFrame& w) { return w.frame == frame; });
+      if (watch == event_frames_.end()) {
+        // First seen: nothing to compare the stamp with yet, so it passes and is watched from here.
+        AddEventFrameWatch(frame, reference, stamp_ns, now_ns);
+        watch = event_frames_.end() - 1;
+      }
+      watch->last_named = ++event_frames_named_;
+      const double still_for_s = ObserveStamp(&*watch, reference, stamp_ns, now_ns);
+      if (still_for_s > config_.event_frame_stale_after_s) {
+        if (stale_for_s != nullptr) *stale_for_s = still_for_s;
+        return false;
+      }
+    }
+    const c3d::Vec3 origin = ToVec3(transform.transform.translation);
+    const c3d::Vec3 offset = Rotate(ToQuat(transform.transform.rotation), point);
+    if (position != nullptr) {
+      *position = c3d::Vec3{origin.x + offset.x, origin.y + offset.y, origin.z + offset.z};
+    }
+    return true;
+  } catch (const tf2::TransformException&) {
+    return false;
+  }
+}
+
+PoseSampler::WatchedEventFrame& PoseSampler::AddEventFrameWatch(const std::string& frame,
+                                                                const std::string& reference,
+                                                                std::int64_t stamp_ns,
+                                                                std::int64_t now_ns) {
+  if (event_frames_.size() >= kMaxWatchedEventFrames) {
+    event_frames_.erase(std::min_element(
+        event_frames_.begin(), event_frames_.end(),
+        [](const WatchedEventFrame& a, const WatchedEventFrame& b) {
+          return a.last_named < b.last_named;
+        }));
+  }
+  WatchedEventFrame added;
+  added.frame = frame;
+  added.reference = reference;
+  added.stamp_ns = stamp_ns;
+  added.since_ns = now_ns;
+  event_frames_.push_back(std::move(added));
+  return event_frames_.back();
+}
+
+void PoseSampler::ObserveEventFrames(const rclcpp::Time& now) {
+  if (!buffer_ || config_.event_frame_stale_after_s <= 0.0) return;
+  if (event_frames_.empty() && config_.watched_event_frames.empty()) return;
+  const std::string reference = reference_frame_in_force();
+  if (reference.empty()) return;
+  const std::int64_t now_ns = now.nanoseconds();
+  for (auto& watch : event_frames_) {
+    try {
+      const auto transform = buffer_->lookupTransform(reference, watch.frame, tf2::TimePointZero);
+      ObserveStamp(&watch, reference, StampNs(transform.header.stamp), now_ns);
+    } catch (const tf2::TransformException&) {
+      // Left as it was: a frame that stops resolving has not advanced either.
+    }
+  }
+  // The configured frames, watched before an event names them. Not the reference frame, which is
+  // placed without a lookup, and not a static chain, which never stands still: both are looked up
+  // again next tick, as is a frame that does not resolve yet.
+  for (const std::string& frame : config_.watched_event_frames) {
+    if (frame == reference) continue;
+    if (std::any_of(event_frames_.begin(), event_frames_.end(),
+                    [&frame](const WatchedEventFrame& w) { return w.frame == frame; })) {
+      continue;
+    }
+    // Asked first, so a frame that is not in tf yet costs no exception on every tick.
+    if (!buffer_->canTransform(reference, frame, tf2::TimePointZero)) continue;
+    try {
+      const auto transform = buffer_->lookupTransform(reference, frame, tf2::TimePointZero);
+      const std::int64_t stamp_ns = StampNs(transform.header.stamp);
+      if (stamp_ns == 0) continue;
+      AddEventFrameWatch(frame, reference, stamp_ns, now_ns).last_named = ++event_frames_named_;
+    } catch (const tf2::TransformException&) {
+      continue;
+    }
+  }
+}
+
+bool PoseSampler::LookupLatestSensorPose(const std::string& frame, c3d::Vec3* position,
+                                         c3d::Quat* rotation, double* transform_stamp_s) const {
+  if (!buffer_ || frame.empty()) return false;
+  const std::string reference = reference_frame_in_force();
+  if (reference.empty()) return false;
+  try {
+    const auto transform = buffer_->lookupTransform(reference, frame, tf2::TimePointZero);
+    if (position != nullptr) *position = ToVec3(transform.transform.translation);
+    if (rotation != nullptr) *rotation = ToQuat(transform.transform.rotation);
+    if (transform_stamp_s != nullptr) {
+      *transform_stamp_s = static_cast<double>(transform.header.stamp.sec) +
+                           static_cast<double>(transform.header.stamp.nanosec) * 1e-9;
+    }
     return true;
   } catch (const tf2::TransformException&) {
     return false;
@@ -354,12 +526,19 @@ bool PoseSampler::Sample(double wire_time, SessionRunner& runner, std::string* s
   };
 
   holding_for_preferred_frame_ = false;
+  holding_for_gaze_frame_ = false;
   last_sample_stale_ = false;
   const bool on_preferred = try_lookup(config_.preferred_reference_frame);
   if (!on_preferred && !try_lookup(config_.fallback_reference_frame)) {
     ++lookup_failures_;
     if (status_out) *status_out = error.empty() ? "no transform available" : error;
     return false;
+  }
+  // The wait for `gaze_frame` runs from the first body pose, in either frame, alongside the
+  // preferred frame's grace rather than after it: both are the start of one timeline.
+  if (!gaze_wait_started_) {
+    gaze_wait_started_ = true;
+    gaze_wait_since_ = wire_time;
   }
 
   // Only the fallback answers, and nothing has been adopted yet: give the
@@ -449,6 +628,42 @@ bool PoseSampler::Sample(double wire_time, SessionRunner& runner, std::string* s
     active_reference_frame_ = used_frame;
   }
 
+  // `gaze_frame` at the body's instant, so the viewpoint and the dynamic object drawn under it are
+  // one moment of the robot and not two. Looked up here, before the body's path is recorded,
+  // because until it first resolves the path is not: the body in its place is a path and a
+  // viewpoint at the wrong place that then jump, on every robot whose gaze frame is on a chain that
+  // starts later than the body's -- a palm at the end of an arm, waiting for the arm's first joint
+  // states. The wait is bounded by the same grace as the preferred frame's. After it, and once the
+  // frame has resolved, a failed lookup falls back to the body below rather than hold: a typo, or a
+  // frame that comes and goes, must not cost the session.
+  //
+  // After the reference frame is adopted, and only the gaze path waits: the gaze and Dynamic
+  // Object samples, the body position events are placed at, the localisation check and the
+  // topology. Cameras, lidar and events at a frame of their own are posed in the reference frame
+  // and need nothing from `gaze_frame`, so they record from here.
+  c3d::Vec3 gaze_frame_origin;
+  c3d::Quat gaze_frame_rotation;
+  const bool gaze_frame_resolved =
+      !config_.gaze_frame.empty() &&
+      LookupAtBodyTime(*buffer_, config_.robot_frame, transform, config_.gaze_frame,
+                       &gaze_frame_origin, &gaze_frame_rotation);
+  if (gaze_frame_resolved) gaze_frame_settled_ = true;
+  if (GazeFramePending()) {
+    if (wire_time - gaze_wait_since_ < config_.reference_frame_grace_s) {
+      holding_for_gaze_frame_ = true;
+      if (status_out) {
+        std::ostringstream waiting;
+        waiting << config_.robot_frame << " -> " << config_.gaze_frame
+                << " has not resolved yet; holding the gaze channel up to "
+                << config_.reference_frame_grace_s << "s for it before it falls back to "
+                << config_.robot_frame;
+        *status_out = waiting.str();
+      }
+      return false;
+    }
+    gaze_frame_settled_ = true;
+  }
+
   // A map-frame pose jumps discretely on every localisation update, in POSITION
   // or in ORIENTATION and not necessarily in both. Annotating the jump lets a
   // spatial aggregate exclude it instead of counting it as several metres of
@@ -515,14 +730,10 @@ bool PoseSampler::Sample(double wire_time, SessionRunner& runner, std::string* s
   c3d::Quat gaze_rotation = rotation;
   c3d::Vec3 gaze_origin = position;
   if (!config_.gaze_frame.empty()) {
-    // At the body's instant, so the viewpoint and the dynamic object drawn under
-    // it are one moment of the robot and not two.
-    c3d::Vec3 frame_origin;
-    c3d::Quat frame_rotation;
-    if (LookupAtBodyTime(*buffer_, config_.robot_frame, transform, config_.gaze_frame,
-                         &frame_origin, &frame_rotation)) {
-      gaze_origin = frame_origin;
-      gaze_rotation = frame_rotation;
+    // Looked up above, at the body's instant.
+    if (gaze_frame_resolved) {
+      gaze_origin = gaze_frame_origin;
+      gaze_rotation = gaze_frame_rotation;
       if (resolved_gaze_frame_convention_ == FrameConvention::kOpticalForwardZ) {
         gaze_rotation = QuatMul(gaze_rotation, kOpticalToBody);
       }

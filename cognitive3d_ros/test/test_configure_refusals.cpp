@@ -12,8 +12,11 @@
 
 #include <algorithm>
 #include <fstream>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <utility>
@@ -141,7 +144,9 @@ TEST_F(ConfigureRefusals, ThresholdsAndIntervalsOutsideTheirRangeAreRefusedByNam
       {"relocalisation_jump_m", -1.0},       {"relocalisation_jump_m", 0.0},
       {"relocalisation_jump_m", kNaN},       {"relocalisation_jump_deg", -45.0},
       {"relocalisation_jump_deg", kNaN},     {"reference_frame_grace_s", -1.0},
-      {"reference_frame_grace_s", kNaN},
+      {"reference_frame_grace_s", kNaN},     {"event_frame_stale_after_s", -1.0},
+      {"event_frame_stale_after_s", kNaN},
+      {"event_frame_stale_after_s", std::numeric_limits<double>::infinity()},
   };
   for (const auto& bad : refused) {
     const std::string refusal = RefusalWith(bad);
@@ -150,6 +155,8 @@ TEST_F(ConfigureRefusals, ThresholdsAndIntervalsOutsideTheirRangeAreRefusedByNam
   }
   EXPECT_EQ(RefusalWith({"reference_frame_grace_s", 0.0}), "")
       << "no grace is a choice: the fallback is adopted as soon as it resolves";
+  EXPECT_EQ(RefusalWith({"event_frame_stale_after_s", 0.0}), "")
+      << "0 turns the event frame age check off";
 }
 
 // A camera is encoded by the binary `ffmpeg_path` names, asked at configure: one that cannot run
@@ -192,6 +199,79 @@ TEST_F(ConfigureRefusals, AnFfmpegThatCannotEncodeWithTheCamerasSettingsRefusesC
             std::string::npos)
       << refusal;
   EXPECT_NE(refusal.find("Unrecognized option 'vsync'"), std::string::npos) << refusal;
+}
+
+// An h264 camera runs no ffmpeg, so a binary that does not exist is not asked for. Its own
+// settings are refused by name, and so is the mode's old name.
+TEST(H264Camera, ConfiguresWithoutFfmpegAndRefusesItsSettingsByName) {
+  auto node = MakeNode(DryRun({
+      {"ffmpeg_path", std::string("/nonexistent/ffmpeg")},
+      {"cameras", std::vector<std::string>{"wrist"}},
+      {"camera.wrist.topic", std::string("/capture/camera0/color/video")},
+      {"camera.wrist.mode", std::string("h264")},
+  }));
+  EXPECT_EQ(Configure(*node), "");
+  EXPECT_EQ(node->get_parameter("camera.wrist.keep").as_string(), "all");
+  EXPECT_EQ(node->get_parameter("camera.wrist.gop_stride").as_int(), 1);
+  EXPECT_DOUBLE_EQ(node->get_parameter("camera.wrist.tf_wait_s").as_double(), 0.2);
+  EXPECT_DOUBLE_EQ(node->get_parameter("camera.wrist.max_pose_age_s").as_double(), 0.5);
+  const auto refusal_with = [&node](const rclcpp::Parameter& value) {
+    const rclcpp::Parameter before = node->get_parameter(value.get_name());
+    EXPECT_TRUE(node->set_parameter(value).successful) << value.get_name();
+    const std::string refusal = Configure(*node);
+    EXPECT_TRUE(node->set_parameter(before).successful);
+    return refusal;
+  };
+  const std::vector<std::pair<rclcpp::Parameter, std::string>> refused = {
+      {{"camera.wrist.keep", std::string("idr")}, "camera.wrist.keep must be 'all' or"},
+      {{"camera.wrist.gop_stride", 0}, "camera.wrist.gop_stride"},
+      {{"camera.wrist.tf_wait_s", 1.5}, "camera.wrist.tf_wait_s must be from 0 (not held) to 1"},
+      {{"camera.wrist.tf_wait_s", -0.1}, "camera.wrist.tf_wait_s must be"},
+      {{"camera.wrist.max_pose_age_s", -1.0}, "camera.wrist.max_pose_age_s must be from 0"},
+      {{"camera.wrist.max_pose_age_s", std::numeric_limits<double>::quiet_NaN()},
+       "camera.wrist.max_pose_age_s must be"},
+      {{"camera.wrist.mode", std::string("experimental_h264_passthrough")},
+       "mode 'experimental_h264_passthrough' was renamed 'h264'"},
+      {{"camera.wrist.mode", std::string("passthrough")},
+       "mode must be 'video', 'stills' or 'h264'"},
+  };
+  for (const auto& [value, said] : refused) {
+    const std::string refusal = refusal_with(value);
+    EXPECT_NE(refusal.find(said), std::string::npos) << value.get_name() << ": " << refusal;
+  }
+  // The bounds themselves are taken.
+  EXPECT_EQ(refusal_with({"camera.wrist.tf_wait_s", 1.0}), "");
+  EXPECT_EQ(refusal_with({"camera.wrist.tf_wait_s", 0.0}), "");
+  EXPECT_EQ(refusal_with({"camera.wrist.max_pose_age_s", 0.0}), "");
+  // gop_stride beside keep "keyframes", which would ignore it, is refused naming both keys.
+  ASSERT_TRUE(node->set_parameter({"camera.wrist.keep", std::string("keyframes")}).successful);
+  EXPECT_EQ(Configure(*node), "") << "keep keyframes with the default gop_stride 1 is taken";
+  const std::string strided = refusal_with({"camera.wrist.gop_stride", 3});
+  EXPECT_NE(strided.find("camera.wrist.gop_stride is 3 and camera.wrist.keep is 'keyframes': "
+                         "gop_stride applies only to keep 'all'"),
+            std::string::npos)
+      << strided;
+  ASSERT_TRUE(node->set_parameter({"camera.wrist.keep", std::string("all")}).successful);
+  EXPECT_EQ(refusal_with({"camera.wrist.gop_stride", 3}), "");
+  EXPECT_EQ(Configure(*node), "");
+}
+
+// A params file written for the station-only build before mode h264 is refused, naming each key and
+// what replaced it.
+TEST(H264Camera, TheOldBuildsKeysAreRefusedWithWhatReplacedThem) {
+  auto node = MakeNode(DryRun({
+      {"ffmpeg_path", std::string("/nonexistent/ffmpeg")},
+      {"cameras", std::vector<std::string>{"wrist"}},
+      {"camera.wrist.topic", std::string("/capture/camera0/color/video")},
+      {"camera.wrist.mode", std::string("h264")},
+      {"camera.wrist.experimental_offset", std::vector<double>{0, 0, 0, 0, 0, 0, 1}},
+  }));
+  const std::string refusal = Configure(*node);
+  EXPECT_EQ(refusal.rfind("camera.wrist.experimental_offset was removed: an h264 camera is posed "
+                          "by its own optical frame in tf",
+                          0),
+            0u)
+      << refusal;
 }
 
 // A camera's or a lidar's name is its id on the wire, and the platform refuses every object of an
@@ -669,6 +749,150 @@ TEST_F(ConfigureRefusals, ASessionPropertySetIsJudgedAgainstTheRemoteVariablesSe
   EXPECT_NE(on_with_arms.reason.find("c3d.remote_variable.speed"), std::string::npos)
       << on_with_arms.reason;
   ASSERT_TRUE(node_->set_parameter({"remote_variables", true}).successful);
+}
+
+// The pose stream's values are checked whether or not it is on, each refusal naming the
+// parameter: a rate outside what a replay can seek in, a block interval outside the format's, an
+// exclude list that would remove the rig's root.
+TEST_F(ConfigureRefusals, ThePoseStreamsValuesAreRefusedByNameWhetherOrNotItIsOn) {
+  const std::vector<rclcpp::Parameter> refused = {
+      {"pose.rate_hz", 0.0},           {"pose.rate_hz", -10.0},
+      {"pose.rate_hz", kNaN},          {"pose.rate_hz", 100.5},
+      // One sample every 26 s: slower than 30 s less the 5 s block interval.
+      {"pose.rate_hz", 1.0 / 26.0},
+      {"pose.block_interval_s", 0.05}, {"pose.block_interval_s", 10.5},
+      {"pose.block_interval_s", kNaN},
+      {"pose.exclude_frames", std::vector<std::string>{"wheel_left_link", "base_link"}},
+      {"pose.exclude_frames", std::vector<std::string>{""}},
+  };
+  for (bool enabled : {false, true}) {
+    ASSERT_TRUE(node_->set_parameter({"pose.enabled", enabled}).successful);
+    for (const auto& bad : refused) {
+      const std::string refusal = RefusalWith(bad);
+      EXPECT_NE(refusal.find(bad.get_name()), std::string::npos)
+          << "pose.enabled " << enabled << ", " << bad.get_name() << " = "
+          << bad.value_to_string() << ": " << refusal;
+    }
+    EXPECT_EQ(RefusalWith({"pose.rate_hz", 1.0 / 25.0}), "")
+        << "one sample every 25 s is the slowest a 5 s block interval allows";
+    EXPECT_EQ(RefusalWith({"pose.rate_hz", 100.0}), "");
+  }
+  ASSERT_TRUE(node_->set_parameter({"pose.enabled", false}).successful);
+}
+
+TEST_F(ConfigureRefusals, ThePoseStreamResolvesItsRigFromTheOtherSensorsAndDeviceId) {
+  auto parameters = SharedNodeParameters();
+  parameters.push_back({"device_id", std::string("raspbot-01")});
+  parameters.push_back({"camera.front.frame", std::string("camera_link")});
+  parameters.push_back({"sensor.sonar.frame", std::string("sonar_link")});
+  parameters.push_back({"pose.enabled", true});
+  parameters.push_back({"pose.rate_hz", 20});
+  parameters.push_back({"pose.block_interval_s", 2});
+  parameters.push_back({"pose.exclude_frames", std::vector<std::string>{"wheel_left_link"}});
+  parameters.push_back({"pose.send_log_path", std::string("/tmp/send_log.jsonl")});
+  const auto node = MakeNode(parameters);
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
+      << node->configure_error();
+  EXPECT_TRUE(node->resolved_pose_enabled());
+  EXPECT_DOUBLE_EQ(node->resolved_pose_rate_hz(), 20.0);
+  EXPECT_DOUBLE_EQ(node->resolved_config().pose_block_interval_s, 2.0);
+  EXPECT_EQ(node->resolved_config().pose_send_log_path, "/tmp/send_log.jsonl");
+  const auto& rig = node->resolved_rig_config();
+  EXPECT_EQ(rig.robot_frame, "base_link");
+  EXPECT_EQ(rig.excluded, (std::set<std::string>{"wheel_left_link"}));
+  EXPECT_EQ(rig.manifest.manifest_id, "ros2-64a722d4f3a20f48") << "hashed from device_id";
+  EXPECT_EQ(rig.manifest.robot_name, "raspbot-01");
+  EXPECT_EQ(rig.manifest.kinds, (std::map<std::string, std::string>{
+                                    {"camera_link", "camera"},
+                                    {"sonar_link", "cone_rangefinder"}}));
+  // The tf cache window, read from the buffer at configure.
+  EXPECT_DOUBLE_EQ(rig.frame_lost_after_s, 10.0);
+  node->cleanup();
+
+  parameters.push_back({"pose.manifest_id", std::string("raspbot-chassis-7")});
+  const auto named = MakeNode(parameters);
+  ASSERT_EQ(Configure(*named), "");
+  EXPECT_EQ(named->resolved_rig_config().manifest.manifest_id, "raspbot-chassis-7");
+
+  const auto off = MakeNode(SharedNodeParameters());
+  ASSERT_EQ(Configure(*off), "");
+  EXPECT_FALSE(off->resolved_pose_enabled()) << "off unless asked for";
+}
+
+// Pre-release builds of the pose stream read a model from pose.mesh and pose.mesh_file_type. The
+// model is the scene version's body ego, so a file that sets either, even empty, is refused naming
+// the key and saying where the model goes rather than as a misspelling, and both in one refusal.
+TEST_F(ConfigureRefusals, ThePoseStreamsModelKeysAreRefusedPointingAtTheBodyEgo) {
+  for (const rclcpp::Parameter& gone : {rclcpp::Parameter("pose.mesh", std::string("raspbot")),
+                                        rclcpp::Parameter("pose.mesh", std::string("")),
+                                        rclcpp::Parameter("pose.mesh_file_type",
+                                                          std::string("gltf"))}) {
+    auto parameters = SharedNodeParameters();
+    parameters.push_back(gone);
+    const auto node = MakeNode(parameters);
+    const std::string refusal = Configure(*node);
+    EXPECT_EQ(refusal.rfind(gone.get_name() + " is not a parameter: the robot's model is the "
+                                              "scene version's body ego",
+                            0),
+              0u)
+        << refusal;
+    EXPECT_NE(refusal.find("docs/pose.md"), std::string::npos) << refusal;
+    EXPECT_EQ(refusal.find("removed"), std::string::npos) << refusal;
+    EXPECT_NE(refusal.find("body ego"), std::string::npos) << refusal;
+    EXPECT_EQ(refusal.find("spelling"), std::string::npos) << refusal;
+  }
+  auto parameters = SharedNodeParameters();
+  parameters.push_back(rclcpp::Parameter("pose.mesh", std::string("raspbot")));
+  parameters.push_back(rclcpp::Parameter("pose.mesh_file_type", std::string("gltf")));
+  parameters.push_back(rclcpp::Parameter("camera_flush_s", 3.0));
+  const auto node = MakeNode(parameters);
+  const std::string refusal = Configure(*node);
+  EXPECT_EQ(refusal.rfind("camera_flush_s was removed", 0), 0u) << refusal;
+  EXPECT_NE(refusal.find("Delete the key. pose.mesh, pose.mesh_file_type are not parameters: "),
+            std::string::npos)
+      << refusal;
+}
+
+TEST_F(ConfigureRefusals, APoseKeyNothingReadsIsRefusedByName) {
+  auto parameters = SharedNodeParameters();
+  parameters.push_back({"pose.rate_hertz", 20.0});
+  const auto node = MakeNode(parameters);
+  const std::string refusal = Configure(*node);
+  EXPECT_EQ(refusal.rfind("pose.rate_hertz is not a parameter", 0), 0u) << refusal;
+  EXPECT_NE(refusal.find("rate_hz"), std::string::npos) << refusal;
+}
+
+// One bad `diagnostics_frames` entry refuses configure, naming it: a rule silently dropped would put
+// a gripper's faults back at the base with nothing to say so. A good list configures, and its frames
+// are the ones the pose sampler watches from the session's start.
+TEST_F(ConfigureRefusals, AMalformedDiagnosticsFramesEntryIsRefusedNamingIt) {
+  using Entries = std::vector<std::string>;
+  const std::string unknown_kind = RefusalWith(
+      {"diagnostics_frames",
+       Entries{"hardware_id:gripper_driver=gripper_mount", "gripper_driver=gripper_mount"}});
+  EXPECT_NE(unknown_kind.find("diagnostics_frames entry 'gripper_driver=gripper_mount'"),
+            std::string::npos)
+      << unknown_kind;
+  EXPECT_NE(RefusalWith({"diagnostics_frames", Entries{"name:arm/=/arm_base"}})
+                .find("do not start with '/'"),
+            std::string::npos);
+  EXPECT_NE(RefusalWith({"diagnostics_frames", Entries{"hardware_id:gripper_driver=a",
+                                                       "hardware_id:gripper_driver=b"}})
+                .find("more than once"),
+            std::string::npos);
+  EXPECT_NE(RefusalWith({"diagnostics_frames", Entries{"name:=gripper_mount"}}).find("empty"),
+            std::string::npos);
+
+  EXPECT_TRUE(node_->get_parameter("diagnostics_frames").as_string_array().empty())
+      << "the default is no rule";
+  EXPECT_TRUE(node_->resolved_sampler_config().watched_event_frames.empty());
+  const Entries good{"hardware_id:gripper_driver=gripper_mount", "name:arm/=arm_base",
+                     "name:arm/gripper=gripper_mount"};
+  ASSERT_TRUE(node_->set_parameter({"diagnostics_frames", good}).successful);
+  EXPECT_EQ(Configure(*node_), "");
+  EXPECT_EQ(node_->resolved_sampler_config().watched_event_frames,
+            (Entries{"gripper_mount", "arm_base"}));
+  ASSERT_TRUE(node_->set_parameter({"diagnostics_frames", Entries{}}).successful);
 }
 
 TEST(DefaultDeviceId, IsTheNamespaceWithoutItsSlashes) {
