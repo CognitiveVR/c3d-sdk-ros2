@@ -22,6 +22,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <string>
 #include <filesystem>
@@ -45,6 +46,9 @@
 #include <lifecycle_msgs/msg/state.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/serialization.hpp>
+#include <rclcpp/version.h>
+#include <rosidl_typesupport_cpp/message_type_support.hpp>
 #include <rcutils/logging.h>
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -861,6 +865,150 @@ TEST_F(EventPositionTest, AStoppedFrameAndANonFinitePointFallBackCountedAndALagg
   ExpectPoint(points, "test.inf_point", 2.0, 0.0, 0.0);
   EXPECT_EQ(LastSensorValue("c3d.event_position_fallbacks"), 3.0);
   EXPECT_EQ(SpoolOccurrences("c3d.position_unknown"), 0);
+}
+
+// A publisher on `~/events` built against another cognitive3d_ros_msgs. From Iron on the node
+// finds it by the type hash it carries on the graph; on Humble, whose graph carries none, by a
+// message whose bytes do not read as this node's Event. Either way it is counted once per session
+// in `c3d.event_publishers_mismatched`, and a session whose publishers all match records no such
+// series.
+class EventTypeMismatchTest : public EventPositionTest {
+ protected:
+  // As a publisher built against 2.0.0 sends an Event: name, properties_json, dynamic_object_id
+  // and stamp, in little-endian CDR, and none of the fields 3.0.0 added after them.
+  static rclcpp::SerializedMessage EventBytesFrom2_0_0(const std::string& name) {
+    std::vector<std::uint8_t> out = {0x00, 0x01, 0x00, 0x00};  // the encapsulation: CDR, LE
+    auto align4 = [&out]() {
+      while ((out.size() - 4) % 4 != 0) out.push_back(0);
+    };
+    auto u32 = [&](std::uint32_t value) {
+      align4();
+      for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+    };
+    auto text = [&](const std::string& value) {
+      u32(static_cast<std::uint32_t>(value.size() + 1));
+      out.insert(out.end(), value.begin(), value.end());
+      out.push_back(0);
+    };
+    text(name);
+    text("");
+    text("");
+    u32(0);  // stamp.sec
+    u32(0);  // stamp.nanosec
+    rclcpp::SerializedMessage bytes(out.size());
+    std::memcpy(bytes.get_rcl_serialized_message().buffer, out.data(), out.size());
+    bytes.get_rcl_serialized_message().buffer_length = out.size();
+    return bytes;
+  }
+
+#if RCLCPP_VERSION_GTE(21, 0, 0)
+  // A publisher of cognitive3d_ros_msgs/msg/Event whose type support reports another type hash on
+  // the graph, as one built against another cognitive3d_ros_msgs does. It sends this definition's
+  // bytes, so only the graph tells it apart.
+  class OtherHashPublisher {
+   public:
+    OtherHashPublisher(rclcpp::Node::SharedPtr node, const std::string& topic)
+        : node_(std::move(node)) {
+      type_support_ = *rosidl_typesupport_cpp::get_message_type_support_handle<Event>();
+      type_support_.get_type_hash_func = &OtherHash;
+      rcl_publisher_options_t options = rcl_publisher_get_default_options();
+      options.qos = rclcpp::QoS(100).reliable().get_rmw_qos_profile();
+      ok_ = rcl_publisher_init(&publisher_, node_->get_node_base_interface()->get_rcl_node_handle(),
+                               &type_support_, topic.c_str(), &options) == RCL_RET_OK;
+      if (!ok_) rcl_reset_error();
+    }
+    ~OtherHashPublisher() {
+      if (ok_ && rcl_publisher_fini(&publisher_,
+                                    node_->get_node_base_interface()->get_rcl_node_handle()) !=
+                     RCL_RET_OK) {
+        rcl_reset_error();
+      }
+    }
+    bool ok() const { return ok_; }
+    void Publish(const Event& event) {
+      rclcpp::SerializedMessage bytes;
+      rclcpp::Serialization<Event>().serialize_message(&event, &bytes);
+      EXPECT_EQ(rcl_publish_serialized_message(&publisher_, &bytes.get_rcl_serialized_message(),
+                                               nullptr),
+                RCL_RET_OK);
+    }
+
+   private:
+    static const rosidl_type_hash_t* OtherHash(const rosidl_message_type_support_t*) {
+      static const rosidl_type_hash_t hash = [] {
+        rosidl_type_hash_t h;
+        h.version = 1;
+        std::memset(h.value, 0xaf, ROSIDL_TYPE_HASH_SIZE);
+        return h;
+      }();
+      return &hash;
+    }
+    rclcpp::Node::SharedPtr node_;
+    rosidl_message_type_support_t type_support_;
+    rcl_publisher_t publisher_ = rcl_get_zero_initialized_publisher();
+    bool ok_ = false;
+  };
+#endif
+};
+
+// The bytes the Humble test sends are what the check looks for, so it cannot pass without them.
+TEST_F(EventTypeMismatchTest, TheOlderBytesDoNotReadAsThisEvent) {
+  rclcpp::SerializedMessage bytes = EventBytesFrom2_0_0("test.from_2_0_0");
+  Event event;
+  EXPECT_ANY_THROW(rclcpp::Serialization<Event>().deserialize_message(&bytes, &event));
+}
+
+TEST_F(EventTypeMismatchTest, AnOlderPublisherIsCountedOnceAndAMatchingOneIsNot) {
+#if RCLCPP_VERSION_GTE(21, 0, 0)
+  OtherHashPublisher older(client_node_, "/cognitive3d/events");
+  ASSERT_TRUE(older.ok());
+  auto publish_older = [&older](const std::string& name) {
+    Event event;
+    event.name = name;
+    older.Publish(event);
+  };
+#else
+  auto older = client_node_->create_generic_publisher(
+      "/cognitive3d/events", "cognitive3d_ros_msgs/msg/Event", rclcpp::QoS(100).reliable());
+  auto publish_older = [&older](const std::string& name) {
+    older->publish(EventBytesFrom2_0_0(name));
+  };
+#endif
+  SpinFor(1.0);  // discovery
+  auto started = Start("event_type_mismatch");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);
+  for (int i = 0; i < 3; ++i) {
+    publish_older("test.from_older");
+    Publish("test.from_matching", "");
+    SpinFor(0.5);
+  }
+  // Past two health periods and two discovery ticks, so a publisher counted per tick or per
+  // message would show as more than one.
+  SpinFor(11.0);
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  EXPECT_EQ(LastSensorValue("c3d.event_publishers_mismatched"), 1.0);
+  EXPECT_EQ(EventPoints()["test.from_matching"].size(), 3u);
+}
+
+TEST_F(EventTypeMismatchTest, MatchingPublishersRecordNoMismatchSeries) {
+  SpinFor(1.0);
+  auto started = Start("event_type_match");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);
+  Publish("test.from_matching", "");
+  SpinFor(6.0);
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  EXPECT_EQ(EventPoints()["test.from_matching"].size(), 1u);
+  EXPECT_EQ(SpoolOccurrences("c3d.event_publishers_mismatched"), 0);
 }
 
 // A `gaze_frame` that is not in tf when the session starts -- a wrist at the end of an arm whose

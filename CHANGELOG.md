@@ -8,6 +8,22 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
+### Fixed
+
+- A publisher on `~/events` built against another version of `cognitive3d_ros_msgs` is no longer
+  silent. The node warns once per session for each one it finds, naming its node, and counts them in
+  the new `c3d.event_publishers_mismatched` series and as `EVENT_PUBLISHERS_MISMATCHED=` on the
+  report line. On Jazzy it reads the type hash each publisher carries on the ROS graph, so it finds
+  one before it publishes, on Fast DDS, Cyclone DDS and Zenoh. On Humble, whose graph carries no
+  type hash, it finds one by the first message whose bytes do not read as the node's `Event`, under
+  any RMW that delivers them. No interface changed: every type hash is 3.0.0's. See
+  [A publisher built against another version](docs/recording.md#a-publisher-built-against-another-version).
+- What becomes of an older publisher's events depends on the RMW, which the 3.0.0 entry did not
+  say. Fast DDS drops them, as it said. Cyclone DDS records them without `frame_id` and `point`.
+  Under Zenoh an older publisher and a newer node never connect, in either direction, so a 3.0.0
+  publisher does not reach a 2.0.0 node either. Measured on Humble and Jazzy with 2.0.0 and 3.0.0
+  publishers in C++ and Python; Zenoh on Jazzy only.
+
 ## [3.0.0] - 2026-12-09
 
 A major release: `cognitive3d_ros_msgs/msg/Event` has a new definition and type hash, so every

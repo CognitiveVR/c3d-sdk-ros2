@@ -472,6 +472,7 @@ actions. `, refusing <n>` follows when it refuses some. The session line:
 | `events=` | Events published on `~/events` that the node recorded since it started. Only these: objectives, and the events the node records from diagnostics, batteries, Nav2 and the pose timeline, are not counted. Shown once anything is counted. |
 | `DROPPED=` | Events on `~/events` that were dropped, because no session was open or the name was empty. |
 | `suppressed=` | Events from every source discarded by the [event rate cap](recording.md#the-event-rate-cap) this session, as `c3d.events_suppressed`. |
+| `EVENT_PUBLISHERS_MISMATCHED=` | Publishers on `~/events` found this session built against another version of `cognitive3d_ros_msgs`, as `c3d.event_publishers_mismatched`. Shown only when there is one. See [A publisher built against another version](recording.md#a-publisher-built-against-another-version). |
 
 Then one line per topic: the messages received since configure (`msg`), the messages handed to the
 topic's translator while a session was open (`xlat`, or `no-xlat` for a type with no translator,
