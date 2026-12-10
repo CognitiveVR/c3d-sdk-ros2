@@ -118,6 +118,15 @@ std::string ConfigureError(const fs::path& dir, const std::vector<rclcpp::Parame
   return configured ? std::string() : node->configure_error();
 }
 
+// The node's subscriptions on `~/events` while active: the events themselves, and on Humble a
+// second one that takes them as bytes to find a publisher built against another
+// cognitive3d_ros_msgs (from Iron on, the graph's type hashes do that).
+#if RCLCPP_VERSION_GTE(21, 0, 0)
+constexpr std::size_t kEventsSubscriptions = 1;
+#else
+constexpr std::size_t kEventsSubscriptions = 2;
+#endif
+
 class SessionControlTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -1777,7 +1786,8 @@ TEST_F(LifecycleContractTest, DeactivateDestroysEverySubscriptionAndActivateRest
       << "a configured but inactive node subscribes to nothing";
 
   ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
-  EXPECT_TRUE(SpinUntil([&] { return subscribers() == 3; })) << subscribers();
+  EXPECT_TRUE(SpinUntil([&] { return subscribers() == 2 + kEventsSubscriptions; }))
+      << subscribers();
   EXPECT_TRUE(SpinUntil([&] {
     publish_pose();
     return resolves();
@@ -1792,7 +1802,8 @@ TEST_F(LifecycleContractTest, DeactivateDestroysEverySubscriptionAndActivateRest
       << "an inactive node holds no pose from before, and receives none while inactive";
 
   ASSERT_EQ(node_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
-  EXPECT_TRUE(SpinUntil([&] { return subscribers() == 3; })) << subscribers();
+  EXPECT_TRUE(SpinUntil([&] { return subscribers() == 2 + kEventsSubscriptions; }))
+      << subscribers();
   EXPECT_TRUE(SpinUntil([&] {
     publish_pose();
     return resolves();
@@ -5794,7 +5805,8 @@ TEST_F(LifecycleContractTest, AnActivationThatThrowsIsUndoneWhole) {
 
   node->refuse = false;
   ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
-  EXPECT_TRUE(SpinUntil([&] { return subscribers() == 4; })) << subscribers();
+  EXPECT_TRUE(SpinUntil([&] { return subscribers() == 3 + kEventsSubscriptions; }))
+      << subscribers();
   auto second = End();
   ASSERT_NE(second, nullptr);
   EXPECT_TRUE(second->ok) << "the second activation opened no session";

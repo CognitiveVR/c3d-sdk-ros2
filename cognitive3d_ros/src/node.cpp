@@ -15,6 +15,7 @@
 
 #include <lifecycle_msgs/msg/state.hpp>
 #include <rclcpp/serialization.hpp>
+#include <rcutils/error_handling.h>
 #include <rclcpp/version.h>
 #include <rclcpp_components/register_node_macro.hpp>
 #include <rosidl_typesupport_cpp/message_type_support.hpp>
@@ -3832,17 +3833,21 @@ void Cognitive3DNode::CheckEventPublisherTypes() {
 
 void Cognitive3DNode::OnEventBytes(const rclcpp::SerializedMessage& bytes,
                                    const rclcpp::MessageInfo& info) {
+  const rmw_gid_t& gid = info.get_rmw_message_info().publisher_gid;
+  const std::string key = PublisherKey(gid.data, sizeof gid.data);
+  // A publisher already counted is not read again: a failed read leaves the rmw printing an
+  // "error state is being overwritten" block to stderr, once per message otherwise.
+  if (mismatched_event_publishers_.count(key) != 0) return;
   static const rclcpp::Serialization<cognitive3d_ros_msgs::msg::Event> serialization;
   cognitive3d_ros_msgs::msg::Event event;
   try {
     serialization.deserialize_message(&bytes, &event);
     return;
   } catch (const std::exception&) {
-    // Read on: the bytes are another definition of the type, which is what this looks for.
+    // Read on: the bytes are another definition of the type, which is what this looks for. The rmw
+    // can leave its error state set past the exception; cleared so the next call does not print it.
+    rcutils_reset_error();
   }
-  const rmw_gid_t& gid = info.get_rmw_message_info().publisher_gid;
-  const std::string key = PublisherKey(gid.data, sizeof gid.data);
-  if (mismatched_event_publishers_.count(key) != 0) return;
   // Looked up only for a publisher not yet counted, so one that floods the topic costs a graph
   // query once a session.
   std::string node_label = PublisherNodeLabel("", "");
