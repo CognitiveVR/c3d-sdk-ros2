@@ -995,6 +995,34 @@ TEST_F(EventTypeMismatchTest, AnOlderPublisherIsCountedOnceAndAMatchingOneIsNot)
   EXPECT_EQ(EventPoints()["test.from_matching"].size(), 3u);
 }
 
+#if RCLCPP_VERSION_GTE(21, 0, 0)
+// With no discovery tick due for a minute, only the check a session's start makes can find a
+// publisher that was already there, before it publishes anything.
+class EventTypeMismatchAtStartTest : public EventTypeMismatchTest {
+ protected:
+  std::vector<rclcpp::Parameter> ExtraOverrides() override {
+    auto overrides = EventTypeMismatchTest::ExtraOverrides();
+    overrides.emplace_back("discovery_period_s", 60.0);
+    return overrides;
+  }
+};
+
+TEST_F(EventTypeMismatchAtStartTest, APublisherAlreadyThereIsFoundWhenTheSessionStarts) {
+  OtherHashPublisher older(client_node_, "/cognitive3d/events");
+  ASSERT_TRUE(older.ok());
+  SpinFor(1.0);  // discovery
+  auto started = Start("event_type_mismatch_at_start");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(6.0);  // one health period
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  EXPECT_EQ(LastSensorValue("c3d.event_publishers_mismatched"), 1.0);
+}
+#endif
+
 TEST_F(EventTypeMismatchTest, MatchingPublishersRecordNoMismatchSeries) {
   SpinFor(1.0);
   auto started = Start("event_type_match");

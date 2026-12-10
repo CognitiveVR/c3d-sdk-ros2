@@ -310,15 +310,15 @@ The node looks for such a publisher itself, warns once per session for each one 
 its node, and counts them in the session's `c3d.event_publishers_mismatched` and as
 `EVENT_PUBLISHERS_MISMATCHED=` on the report line. Rebuild the publisher against the
 `cognitive3d_ros_msgs` installed with the node, or for a Python publisher install that package where
-it runs.
+it runs. A publisher newer than the node needs the node upgraded instead.
 
 - On Jazzy the node reads the type hash every publisher carries on the ROS graph, on each discovery
   tick (`discovery_period_s`) and when a session starts. It finds an older or a newer publisher
   before it publishes anything, on any RMW that fills the hash in. Fast DDS, Cyclone DDS and Zenoh
   do.
 - On Humble the graph carries no type hash. The node takes the topic's messages a second time as
-  bytes and finds a publisher by its first message that does not read as the node's `Event`. A
-  publisher that has published nothing yet is not found, nor is one whose messages never reach the
+  bytes and finds a publisher by its first message that does not read as the node's `Event`. It
+  finds an older publisher, whose message is too short to read; a newer one is not looked for. A publisher that has published nothing yet is not found, nor is one whose messages never reach the
   node, as Zenoh's do not on Jazzy. On Cyclone DDS the graph may not name the node, and the warning says so.
 - `StartSession` and `EndSession` are not checked: no ROS 2 API lists a service's callers with their
   type hashes. Neither has changed since 1.0.0.

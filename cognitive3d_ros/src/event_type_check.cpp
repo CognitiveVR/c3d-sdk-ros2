@@ -32,10 +32,12 @@ std::string MismatchedPublisherWarning(const std::string& topic, const std::stri
   return "a publisher on " + topic + " (" + node_label +
          ") was built against a different version of cognitive3d_ros_msgs than this node, which "
          "has the one from " + std::string(c3d::kSdkVersion) +
-         ": depending on the RMW its events are lost or arrive without the fields it lacks" +
+         ": depending on the RMW its events are lost, or recorded without the fields the two "
+         "versions do not share" +
          (detail.empty() ? std::string() : " (" + detail + ")") +
          ". Rebuild it against the cognitive3d_ros_msgs installed with this node, or for a Python "
-         "publisher install that package where it runs. Counted in "
+         "publisher install that package where it runs; a publisher newer than this node needs "
+         "the node upgraded instead. Counted in "
          "c3d.event_publishers_mismatched; not warned about again this session.";
 }
 
