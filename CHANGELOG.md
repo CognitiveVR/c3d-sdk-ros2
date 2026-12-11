@@ -45,6 +45,12 @@ marks as provisional may change in a minor release, and its entry here says how 
   the launch and to `exec` the launch from a shell entrypoint. SIGTERM sent to the node's own
   process was already orderly. See
   [Running in a container or under systemd](docs/sessions.md#running-in-a-container-or-under-systemd).
+- The docs now say that a session's last seconds, typically its last camera chunks, reach the
+  platform only at the next start when the node is stopped with data still spooled: uploads get up
+  to 2 more seconds as the process exits, sized to fit `ros2 launch`'s 5 seconds between SIGINT and
+  SIGTERM, and a longer stop grace does not extend that. Before a planned stop, such as a robot
+  about to be reimaged or shipped, deactivate or call `~/end_session` and wait for `spooled=0` or
+  the `spool drained` log line. See [Shutdown and crashes](docs/sessions.md#shutdown-and-crashes).
 
 ## [3.0.0] - 2026-12-09
 

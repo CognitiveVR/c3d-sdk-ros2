@@ -422,6 +422,13 @@ exits, uploads get up to
 a session's end is among them, and they upload at the next start. Uploads start at configure,
 before activation, so a node that is configured and never activated still uploads its spool.
 
+The drain is sized to fit the 5 seconds `ros2 launch` allows between SIGINT and SIGTERM, and a
+longer stop grace does not extend it. So a session's last seconds, typically its last camera
+chunks, reach the platform only at the next start. To have everything uploaded before a planned
+stop, such as a robot about to be reimaged or shipped, deactivate the node or call `~/end_session`,
+and wait for the spool to empty before you stop it: `spooled=0` on the
+[report line](#the-report-line), or the `spool drained` log line.
+
 A session whose end is still in the spool stays open on the platform until something uploads it.
 On a robot that is about to be retired or reimaged, configure the node once more, with its network
 up, and let the spool empty.
