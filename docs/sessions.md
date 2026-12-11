@@ -425,9 +425,12 @@ before activation, so a node that is configured and never activated still upload
 The drain is sized to fit the 5 seconds `ros2 launch` allows between SIGINT and SIGTERM, and a
 longer stop grace does not extend it. So a session's last seconds, typically its last camera
 chunks, reach the platform only at the next start. To have everything uploaded before a planned
-stop, such as a robot about to be reimaged or shipped, deactivate the node or call `~/end_session`,
-and wait for the spool to empty before you stop it: `spooled=0` on the
-[report line](#the-report-line), or the `spool drained` log line.
+stop, such as a robot about to be reimaged or shipped, call `~/end_session` while the node is
+active and the platform is reachable, wait until the [report line](#the-report-line) shows
+`spooled=0`, and only then deactivate or stop the node. The node stays active after
+`~/end_session`, so its report line keeps counting the spool down; a deactivated node prints no
+report line. The `spool drained` log line usually says the same, but it is missing when the spool
+empties while the session's end is still being written, so go by `spooled=0`.
 
 A session whose end is still in the spool stays open on the platform until something uploads it.
 On a robot that is about to be retired or reimaged, configure the node once more, with its network
@@ -535,11 +538,15 @@ frame.
 - Let the stop signal reach the node, and make it SIGINT when the node runs under `ros2 launch`.
   SIGINT or SIGTERM sent to the node's own process ends the session in order within a few seconds.
   `ros2 launch` treats them differently: on SIGINT it stops the node it started, and on SIGTERM it
-  only logs that processes can be orphaned and signals none of them, so the node is left to die
-  with the container or the unit, and its session is closed as `abnormalEnd` at the next start. So
-  stop a launch with SIGINT: `docker run --stop-signal SIGINT` (or `STOPSIGNAL SIGINT` in the
-  image), since `docker stop` sends SIGTERM by default, and `KillSignal=SIGINT` in a systemd unit
-  that runs `ros2 launch`. A unit that runs the node's executable directly needs no change.
+  only logs that processes can be orphaned and signals none of them. A node whose launch alone gets
+  SIGTERM is left to die with the container or the unit, and its session is closed as `abnormalEnd`
+  at the next start. In a container, stop a launch with SIGINT: `docker run --stop-signal SIGINT`
+  (or `STOPSIGNAL SIGINT` in the image), since `docker stop` sends SIGTERM by default. Under
+  systemd, the default `KillMode=control-group` sends the stop signal to every process in the unit,
+  the node included, so SIGTERM still ends the session in order; `KillMode=mixed`, recommended
+  below, and `KillMode=process` send it to the unit's main process alone. So in a unit that runs
+  `ros2 launch`, set `KillSignal=SIGINT`: it is the safe choice with any `KillMode`, and needed with
+  `mixed` or `process`. A unit that runs the node's executable directly needs no change.
   Run the node in the container's main process tree and forward the signal to it: from an
   entrypoint script, `exec` it, because a shell that does not `exec` and runs other commands as
   well ignores SIGTERM as the container's main process, and `docker run --init` hands the signal to
@@ -551,8 +558,9 @@ frame.
 - Under systemd, set `KillMode=mixed` in the unit. The default, `control-group`, sends the stop
   signal to every process in the unit at once, each camera's `ffmpeg` included, so the encoders
   exit before the node can finish them: every stop loses each camera's last frames, counted in
-  `dropped_at_stop`, and logs an encoder failure. `mixed` signals the node alone, which stops its
-  encoders before it ends the session, and kills whatever is left when `TimeoutStopSec` runs out:
+  `dropped_at_stop`, and logs an encoder failure. `mixed` signals the unit's main process alone:
+  the node, or a `ros2 launch` with `KillSignal=SIGINT`, which passes it on. The node then stops its
+  encoders before it ends the session, and whatever is left is killed when `TimeoutStopSec` runs out:
 
   ```ini
   [Service]

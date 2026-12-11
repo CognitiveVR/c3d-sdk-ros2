@@ -38,19 +38,22 @@ marks as provisional may change in a minor release, and its entry here says how 
   operator's later cleanup and configure is still not followed by an activate. See
   [Lifecycle](docs/sessions.md#lifecycle).
 - Stopping a container that runs `ros2 launch` with `docker stop`, as the install guide's recipe
-  did, lost the session's orderly end every time. `docker stop` and systemd send SIGTERM, which the
-  launch does not pass on to the node: the node is orphaned and killed, and its session is closed as
+  did, lost the session's orderly end every time. `docker stop` sends SIGTERM, which the launch does
+  not pass on to the node: the node is killed with the container, and its session is closed as
   `abnormalEnd` at the next start. SIGINT ends the session in order, so the recipe now has
-  `--stop-signal SIGINT`, and the docs say to set `KillSignal=SIGINT` in a systemd unit that runs
-  the launch and to `exec` the launch from a shell entrypoint. SIGTERM sent to the node's own
-  process was already orderly. See
+  `--stop-signal SIGINT`, and the docs say to `exec` the launch from a shell entrypoint. Under
+  systemd, the default `KillMode=control-group` signals the node itself, which ends its session in
+  order; `KillMode=mixed`, which the docs recommend, and `process` signal the launch alone. The
+  docs now say to set `KillSignal=SIGINT` in a unit that runs the launch, which those two need.
+  SIGTERM sent to the node's own process was already orderly. See
   [Running in a container or under systemd](docs/sessions.md#running-in-a-container-or-under-systemd).
 - The docs now say that a session's last seconds, typically its last camera chunks, reach the
   platform only at the next start when the node is stopped with data still spooled: uploads get up
   to 2 more seconds as the process exits, sized to fit `ros2 launch`'s 5 seconds between SIGINT and
   SIGTERM, and a longer stop grace does not extend that. Before a planned stop, such as a robot
-  about to be reimaged or shipped, deactivate or call `~/end_session` and wait for `spooled=0` or
-  the `spool drained` log line. See [Shutdown and crashes](docs/sessions.md#shutdown-and-crashes).
+  about to be reimaged or shipped, call `~/end_session` with the node active, and wait for
+  `spooled=0` on the report line before deactivating or stopping it. See
+  [Shutdown and crashes](docs/sessions.md#shutdown-and-crashes).
 
 ## [3.0.0] - 2026-12-09
 
