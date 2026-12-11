@@ -23,6 +23,10 @@ marks as provisional may change in a minor release, and its entry here says how 
   Under Zenoh an older publisher and a newer node never connect, in either direction, so a 3.0.0
   publisher does not reach a 2.0.0 node either. Measured on Humble and Jazzy with 2.0.0 and 3.0.0
   publishers in C++ and Python; Zenoh on Jazzy only.
+- An H.264 input whose SPS codes a picture wider or taller than 4294967295 samples is now refused
+  with a reason, where its displayed size used to be truncated to 32 bits. A frame crop that
+  removes the whole picture was already refused, including offsets so large their sum would wrap a
+  32-bit integer; a test now pins that.
 
 ## [3.0.0] - 2026-12-09
 

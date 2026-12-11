@@ -1,5 +1,6 @@
 #include "c3d/h264_inspect.hpp"
 
+#include <limits>
 #include <utility>
 
 namespace c3d {
@@ -200,6 +201,10 @@ bool ParseH264Sps(const std::string& nal, H264Sps* out, std::string* why) {
   }
   const std::uint64_t full_w = (static_cast<std::uint64_t>(width_mbs) + 1) * 16;
   const std::uint64_t full_h = (static_cast<std::uint64_t>(height_units) + 1) * 16 * field_factor;
+  // The displayed size is a uint32 in H264Sps, so a coded picture wider or taller than that is
+  // refused rather than truncated.
+  constexpr std::uint64_t kMaxSamples = std::numeric_limits<std::uint32_t>::max();
+  if (full_w > kMaxSamples || full_h > kMaxSamples) return fail("pic_width/height (over 32 bits)");
   std::uint64_t crop_w = 0, crop_h = 0;
   if (cropping) {
     crop_w = static_cast<std::uint64_t>(crop_x) * (static_cast<std::uint64_t>(left) + right);
