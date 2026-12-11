@@ -306,9 +306,10 @@ definition. What then happens to its events depends on the RMW, and none of them
 | Cyclone DDS | recorded, without the fields the publisher's version lacks (`frame_id` and `point` from 2.0.0) | recorded |
 | Zenoh (measured on Jazzy) | lost: the two never connect | lost |
 
-The node looks for such a publisher itself, warns once per session for each one it finds, naming
-its node, and counts them in the session's `c3d.event_publishers_mismatched` and as
-`EVENT_PUBLISHERS_MISMATCHED=` on the report line. Rebuild the publisher against the
+The node looks for such a publisher itself and warns for each one it finds, naming its node: once
+per session, and once when the node activates if the publisher is already there. It counts them in
+the session's `c3d.event_publishers_mismatched` and as `EVENT_PUBLISHERS_MISMATCHED=` on the report
+line. Rebuild the publisher against the
 `cognitive3d_ros_msgs` installed with the node, or for a Python publisher install that package where
 it runs. A publisher newer than the node needs the node upgraded instead.
 
@@ -318,8 +319,9 @@ it runs. A publisher newer than the node needs the node upgraded instead.
   do.
 - On Humble the graph carries no type hash. The node takes the topic's messages a second time as
   bytes and finds a publisher by its first message that does not read as the node's `Event`. It
-  finds an older publisher, whose message is too short to read; a newer one is not looked for. A publisher that has published nothing yet is not found, nor is one whose messages never reach the
-  node, as Zenoh's do not on Jazzy. On Cyclone DDS the graph may not name the node, and the warning says so.
+  finds an older publisher, whose message is too short to read; a newer one is not looked for. A
+  publisher that has published nothing yet is not found, nor is one whose messages never reach the
+  node. On Cyclone DDS the graph may not name the node, and the warning says so.
 - `StartSession` and `EndSession` are not checked: no ROS 2 API lists a service's callers with their
   type hashes. Neither has changed since 1.0.0.
 

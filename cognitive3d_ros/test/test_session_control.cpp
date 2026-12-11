@@ -730,10 +730,12 @@ class EventPositionTest : public SessionControlTest {
     return points;
   }
 
-  // The last value of a sensor series, or -1 when it was never recorded.
-  double LastSensorValue(const std::string& name) {
+  // The last value of a sensor series, or -1 when it was never recorded. With a session id, only
+  // that session's bodies are read.
+  double LastSensorValue(const std::string& name, const std::string& session_id = "") {
     double last_t = -1.0, value = -1.0;
     for (const auto& body : Bodies("sensors")) {
+      if (!session_id.empty() && body.value("sessionid", std::string()) != session_id) continue;
       for (const auto& series : body["data"]) {
         if (series["name"] != name) continue;
         for (const auto& sample : series["data"]) {
@@ -1029,6 +1031,38 @@ TEST_F(EventTypeMismatchAtStartTest, APublisherAlreadyThereIsFoundWhenTheSession
   ASSERT_TRUE(ended->ok) << ended->message;
 
   EXPECT_EQ(LastSensorValue("c3d.event_publishers_mismatched"), 1.0);
+}
+
+// The flagged publishers are the session's own: a publisher that is gone when the next session
+// starts is not carried into it.
+TEST_F(EventTypeMismatchTest, AFlaggedPublisherThatIsGoneIsNotCountedInTheNextSession) {
+  auto older = std::make_unique<OtherHashPublisher>(client_node_, "/cognitive3d/events");
+  ASSERT_TRUE(older->ok());
+  SpinFor(1.0);  // discovery
+  auto first = Start("event_type_mismatch_first");
+  ASSERT_NE(first, nullptr);
+  ASSERT_TRUE(first->ok) << first->message;
+  SpinFor(7.0);  // past one health period
+  older.reset();
+  SpinFor(2.0);  // the graph drops it
+  auto first_ended = End("done");
+  ASSERT_NE(first_ended, nullptr);
+  ASSERT_TRUE(first_ended->ok) << first_ended->message;
+
+  auto second = Start("event_type_mismatch_second");
+  ASSERT_NE(second, nullptr);
+  ASSERT_TRUE(second->ok) << second->message;
+  ASSERT_NE(second->session_id, first->session_id);
+  SpinFor(7.0);  // past one health period
+  auto second_ended = End("done");
+  ASSERT_NE(second_ended, nullptr);
+  ASSERT_TRUE(second_ended->ok) << second_ended->message;
+
+  EXPECT_EQ(LastSensorValue("c3d.event_publishers_mismatched", first->session_id), 1.0);
+  EXPECT_EQ(LastSensorValue("c3d.event_publishers_mismatched", second->session_id), -1.0)
+      << "recorded though no publisher of another type was there";
+  // The second session did record its health series, so the absence above is not an empty read.
+  EXPECT_GE(LastSensorValue("c3d.pose_failures", second->session_id), 0.0);
 }
 #endif
 

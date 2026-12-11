@@ -11,9 +11,10 @@ marks as provisional may change in a minor release, and its entry here says how 
 ### Fixed
 
 - A publisher on `~/events` built against another version of `cognitive3d_ros_msgs` is no longer
-  silent. The node warns once per session for each one it finds, naming its node, and counts them in
-  the new `c3d.event_publishers_mismatched` series and as `EVENT_PUBLISHERS_MISMATCHED=` on the
-  report line. On Jazzy it reads the type hash each publisher carries on the ROS graph, so it finds
+  silent. The node warns for each one it finds, naming its node: once per session, and once when
+  the node activates if the publisher is already there. It counts them in the new
+  `c3d.event_publishers_mismatched` series and as `EVENT_PUBLISHERS_MISMATCHED=` on the report
+  line. On Jazzy it reads the type hash each publisher carries on the ROS graph, so it finds
   one before it publishes, on Fast DDS, Cyclone DDS and Zenoh. On Humble, whose graph carries no
   type hash, it finds one by the first message whose bytes do not read as the node's `Event`, under
   any RMW that delivers them. No interface changed: every type hash is 3.0.0's. See
