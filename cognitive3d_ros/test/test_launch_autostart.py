@@ -3,8 +3,9 @@
 Run with the built `cognitive3d_node` as the only argument. Each `Autostart` case runs the shipped
 launch description with that executable and reads the node's state from its own `get_state`
 service, so what is checked is the state the node reports, not the actions the launch file builds;
-one case runs it with a process that exits before it is active instead. `AutostartDriver` runs the launch file's driver against a fake node, for the replies a live graph
-cannot be made to lose on cue.
+one case runs it with a process that exits before it is active instead. `AutostartDriver` runs the
+launch file's driver against a fake node, for the replies a live graph cannot be made to lose on
+cue.
 """
 
 import importlib.util
