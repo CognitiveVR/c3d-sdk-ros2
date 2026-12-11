@@ -34,9 +34,22 @@ and activates it once configure succeeds:
 ros2 launch cognitive3d_ros cognitive3d.launch.py params_file:=<path/to/params.yaml> autostart:=true
 ```
 
-Only the launch's own configure is followed by an activate. After that the lifecycle is yours: a
-later cleanup and configure leaves the node inactive. A configure that fails leaves the node
-unconfigured, with the reason in its log.
+Autostart reads the node's state from its `get_state` service and asks for the next transition
+until the node is active, so a reply or a transition event lost on a busy graph does not leave the
+node inactive. A request that has no reply in 10 seconds is logged by the launch, as
+`[cognitive3d.autostart]: no reply from /cognitive3d/change_state to configure in 10 s; reading its
+state again`, and autostart reads the state and carries on from there. After six requests without
+a reply it gives up and says where it left the node:
+
+```text
+[ERROR] [cognitive3d.autostart]: gave up: /cognitive3d is still inactive. ...
+```
+
+Only the launch's own configure is followed by an activate. Autostart ends once the node is
+active, and after that the lifecycle is yours: a later cleanup and configure leaves the node
+inactive. A configure that fails leaves the node unconfigured, with the reason in its log, and an
+activation that fails leaves it inactive; autostart does not ask again for a transition the node
+refused.
 
 A node that is never activated records nothing and reports no error. Check its state with
 `ros2 lifecycle get /cognitive3d`. The configure refusals are listed in
@@ -254,8 +267,9 @@ The node refuses to begin a session while the wall clock reads earlier than 2026
 which means the clock has not been set, as on a board without a real-time clock that boots at 1970
 until NTP synchronizes it. `~/start_session` returns `ok: false`, an empty id and a message
 beginning `no session was started: the wall clock reads`. With `auto_start_session: true`,
-activation fails and the node stays inactive. The launch file's `autostart:=true` activates once
-and does not retry, so a node started this way records nothing until something activates it again.
+activation fails and the node stays inactive. The launch file's `autostart:=true` does not ask
+again for an activation the node refused, so a node started this way records nothing until
+something activates it again.
 doctor's `wall clock` check fails for the same reading.
 
 The floor catches only a clock before 2026-01-01. A board that restores the time it last saved,

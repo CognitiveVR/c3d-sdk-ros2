@@ -27,6 +27,15 @@ marks as provisional may change in a minor release, and its entry here says how 
   with a reason, where its displayed size used to be truncated to 32 bits. A frame crop that
   removes the whole picture was already refused, including offsets so large their sum would wrap a
   32-bit integer; a test now pins that.
+- `autostart:=true` no longer leaves the node inactive when the launch misses the node's
+  `configuring` to `inactive` transition event, or a reply from `~/change_state`, as on a busy DDS
+  graph, where the node logged `failed to send response to /cognitive3d/change_state (timeout)` and
+  was never activated. The launch now reads the node's state from `~/get_state` and asks for the next
+  transition until the node is active. A request with no reply in 10 seconds is logged and followed
+  by reading the state again, and after six without a reply autostart gives up with an error naming
+  the state it left the node in. A transition the node refuses is still not asked for again, and an
+  operator's later cleanup and configure is still not followed by an activate. See
+  [Lifecycle](docs/sessions.md#lifecycle).
 
 ## [3.0.0] - 2026-12-09
 

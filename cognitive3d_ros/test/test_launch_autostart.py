@@ -1,8 +1,10 @@
 """`autostart:=true` configures and then activates the node; without it the node stays unconfigured.
 
-Run with the built `cognitive3d_node` as the only argument. Each case runs the shipped launch
-description with that executable and reads the node's state from its own `get_state` service, so
-what is checked is the state the node reports, not the actions the launch file builds.
+Run with the built `cognitive3d_node` as the only argument. Each `Autostart` case runs the shipped
+launch description with that executable and reads the node's state from its own `get_state`
+service, so what is checked is the state the node reports, not the actions the launch file builds.
+`AutostartDriver` runs the launch file's driver against a fake node, for the replies a live graph
+cannot be made to lose on cue.
 """
 
 import importlib.util
@@ -17,6 +19,7 @@ import unittest
 import rclpy
 from launch import LaunchContext, LaunchDescriptionSource, LaunchService
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch_ros.actions import LifecycleNode
 from lifecycle_msgs.msg import Transition
 from lifecycle_msgs.srv import ChangeState, GetState
 
@@ -145,6 +148,21 @@ class Autostart(unittest.TestCase):
         )
         self.assertEqual(state, "active")
 
+    def test_autostart_reaches_active_when_the_launch_never_hears_a_transition_event(self):
+        # The node publishes its transition events where the launch is not subscribed, so the
+        # launch sees none: what a subscription that has not matched yet on a busy graph sees.
+        def unheard(**kwargs):
+            return LifecycleNode(
+                remappings=[("/cognitive3d/transition_event", "/autostart_test/unheard")],
+                **kwargs,
+            )
+
+        self.launch.LifecycleNode = unheard
+        state = self.run_launch(
+            [("autostart", "true")], lambda probe: probe.wait_for("active", 30.0)
+        )
+        self.assertEqual(state, "active")
+
     def test_without_autostart_the_node_stays_unconfigured(self):
         def body(probe):
             time.sleep(_SETTLE_S)
@@ -166,6 +184,101 @@ class Autostart(unittest.TestCase):
             self.run_launch([("autostart", "true")], body),
             ["active", True, True, True, "inactive"],
         )
+
+
+class _FakeNode:
+    """A lifecycle node whose replies are lost on cue, for the autostart driver alone.
+
+    `lost` names the calls, as "get_state" or a transition id, whose reply never comes; a lost
+    change_state still makes the transition, as the node does when only its reply is lost.
+    `refused` names the transitions the node refuses.
+    """
+
+    _AFTER = {
+        Transition.TRANSITION_CONFIGURE: ("unconfigured", "inactive"),
+        Transition.TRANSITION_ACTIVATE: ("inactive", "active"),
+    }
+
+    def __init__(self, lost=(), refused=()):
+        self.state = "unconfigured"
+        self.lost = list(lost)
+        self.refused = set(refused)
+        self.calls = []
+
+    def _reply_lost(self, call):
+        self.calls.append(call)
+        if len(self.calls) > 50:
+            raise AssertionError("autostart kept calling past any bound")
+        if call in self.lost:
+            self.lost.remove(call)
+            return True
+        return False
+
+    def get_state(self):
+        return None if self._reply_lost("get_state") else self.state
+
+    def change_state(self, transition_id):
+        lost = self._reply_lost(transition_id)
+        start, goal = self._AFTER[transition_id]
+        made = self.state == start and transition_id not in self.refused
+        if made:
+            self.state = goal
+        return None if lost else made
+
+
+class _Log:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, line):
+        self.lines.append(("info", line))
+
+    def warning(self, line):
+        self.lines.append(("warning", line))
+
+    def error(self, line):
+        self.lines.append(("error", line))
+
+
+class AutostartDriver(unittest.TestCase):
+    """The driver against a node whose replies are lost on cue, which a live graph cannot do."""
+
+    def setUp(self):
+        self.launch = _load_launch_module()
+        self.log = _Log()
+
+    def drive(self, node):
+        return self.launch._drive_to_active(
+            "/cognitive3d", node.get_state, node.change_state, self.log, pause=lambda _: None
+        )
+
+    def test_a_lost_configure_reply_is_followed_by_reading_the_state_and_an_activate(self):
+        node = _FakeNode(lost=[Transition.TRANSITION_CONFIGURE])
+        self.assertTrue(self.drive(node))
+        self.assertEqual(node.state, "active")
+        # The configure was made, so it is not asked for again.
+        self.assertEqual(node.calls.count(Transition.TRANSITION_CONFIGURE), 1)
+
+    def test_a_refused_configure_is_not_asked_for_again(self):
+        node = _FakeNode(refused=[Transition.TRANSITION_CONFIGURE])
+        self.assertFalse(self.drive(node))
+        self.assertEqual(node.state, "unconfigured")
+        self.assertEqual(node.calls.count(Transition.TRANSITION_CONFIGURE), 1)
+        self.assertIn("refused to configure", self.log.lines[-1][1])
+
+    def test_a_refused_activate_leaves_the_node_inactive(self):
+        node = _FakeNode(refused=[Transition.TRANSITION_ACTIVATE])
+        self.assertFalse(self.drive(node))
+        self.assertEqual(node.state, "inactive")
+        self.assertEqual(node.calls.count(Transition.TRANSITION_ACTIVATE), 1)
+
+    def test_a_node_that_never_answers_is_given_up_on_and_said_so(self):
+        node = _FakeNode(lost=["get_state"] * 50)
+        self.assertFalse(self.drive(node))
+        self.assertEqual(len(node.calls), self.launch._UNANSWERED_LIMIT)
+        level, line = self.log.lines[-1]
+        self.assertEqual(level, "error")
+        self.assertIn("gave up: /cognitive3d is still not answering", line)
 
 
 class AutostartArgument(unittest.TestCase):

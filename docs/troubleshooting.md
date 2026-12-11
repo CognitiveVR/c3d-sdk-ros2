@@ -60,6 +60,7 @@ Every parameter takes its default while the run looks configured.
 | likely cause | check | fix |
 | -- | -- | -- |
 | The node was never activated | `ros2 lifecycle get /cognitive3d` says `unconfigured` or `inactive` | Configure and activate it, or launch with `autostart:=true`: [Lifecycle](sessions.md#lifecycle) |
+| With `autostart:=true`, the node's lifecycle services did not answer, and autostart gave up | The launch log shows `[cognitive3d.autostart]: gave up: /cognitive3d is still …` | Configure and activate it by hand, and look for what keeps the node from answering, such as discovery on a busy graph: [Lifecycle](sessions.md#lifecycle) |
 | `auto_start_session: false`, and nothing calls `~/start_session` | The parameter in your params file | [Automatic sessions](sessions.md#automatic-sessions) |
 | `~/start_session` is refused | The response's `ok`, `session_id` and `message` | [The refusal contract](sessions.md#the-refusal-contract) |
 | The system clock is unset, as on a board with no real-time clock before NTP | `no session was started: the wall clock reads …`; activation fails; doctor's `wall clock` check | Wait for time synchronization, and under systemd order the unit after it: [An unset wall clock](sessions.md#an-unset-wall-clock) |
