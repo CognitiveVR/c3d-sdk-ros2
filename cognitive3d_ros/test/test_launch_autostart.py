@@ -2,8 +2,8 @@
 
 Run with the built `cognitive3d_node` as the only argument. Each `Autostart` case runs the shipped
 launch description with that executable and reads the node's state from its own `get_state`
-service, so what is checked is the state the node reports, not the actions the launch file builds.
-`AutostartDriver` runs the launch file's driver against a fake node, for the replies a live graph
+service, so what is checked is the state the node reports, not the actions the launch file builds;
+one case runs it with a process that exits before it is active instead. `AutostartDriver` runs the launch file's driver against a fake node, for the replies a live graph
 cannot be made to lose on cue.
 """
 
@@ -31,6 +31,10 @@ _LAUNCH_FILE = os.path.join(
 
 # Long enough for a configure and an activate that were going to happen to have happened.
 _SETTLE_S = 4.0
+
+# How long a launch may take to end once its node's process has exited. Autostart checks for the
+# exit every second.
+_EXIT_BOUND_S = 15.0
 
 
 def _load_launch_module():
@@ -183,6 +187,41 @@ class Autostart(unittest.TestCase):
         self.assertEqual(
             self.run_launch([("autostart", "true")], body),
             ["active", True, True, True, "inactive"],
+        )
+
+    def test_the_launch_ends_when_the_node_exits_before_it_is_active(self):
+        # A process that offers no lifecycle services and exits after a second: a node that dies
+        # at startup, as autostart sees it. The launch waits for autostart's worker, so a worker
+        # that keeps waiting for the node's services keeps the launch running after its only
+        # process has gone.
+        fake = os.path.join(self.dir, "exits_before_active")
+        with open(fake, "w") as out:
+            out.write(f"#!{sys.executable}\nimport time\ntime.sleep(1.0)\n")
+        os.chmod(fake, 0o755)
+        self.launch._entry_point = lambda: (None, fake)
+
+        service = LaunchService(argv=[], noninteractive=True)
+        service.include_launch_description(
+            IncludeLaunchDescription(
+                LaunchDescriptionSource(self.launch.generate_launch_description()),
+                launch_arguments=[("params_file", self.params), ("autostart", "true")],
+            )
+        )
+        finished = threading.Event()
+
+        def watchdog():
+            if not finished.wait(_EXIT_BOUND_S):
+                service.shutdown()
+
+        threading.Thread(target=watchdog, daemon=True).start()
+        started = time.monotonic()
+        service.run()
+        elapsed = time.monotonic() - started
+        finished.set()
+        self.assertLess(
+            elapsed,
+            _EXIT_BOUND_S,
+            f"the launch ran {elapsed:.1f} s, and its node's process exited after about 1 s",
         )
 
 
