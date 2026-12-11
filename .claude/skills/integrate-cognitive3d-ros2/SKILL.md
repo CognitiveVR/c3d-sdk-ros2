@@ -184,7 +184,9 @@ cognitive3d = IncludeLaunchDescription(
 - Under systemd or in a container, follow
   [Running in a container or under systemd](https://github.com/CognitiveVR/c3d-sdk-ros2/blob/v3.0.0/docs/sessions.md#running-in-a-container-or-under-systemd):
   an explicit `spool_dir` on persistent storage, the node in the container's main process tree,
-  and `--network=host --ipc=host`. When the robot's stack is a container you can only
+  `--network=host --ipc=host`, and SIGINT as the stop signal for a `ros2 launch`
+  (`--stop-signal SIGINT` for docker, `KillSignal=SIGINT` in a systemd unit), because the launch
+  does not pass SIGTERM on and the session would be closed as `abnormalEnd` at the next start. When the robot's stack is a container you can only
   `docker exec` into, follow
   [A robot stack in a container you cannot recreate](https://github.com/CognitiveVR/c3d-sdk-ros2/blob/v3.0.0/docs/sessions.md#a-robot-stack-in-a-container-you-cannot-recreate):
   stop the node with SIGINT to the launch process, never by stopping the container, and tell the

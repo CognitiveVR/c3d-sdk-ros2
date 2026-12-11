@@ -163,7 +163,7 @@ Sessions the node ends on its own carry the reason:
 | reason | when |
 | -- | -- |
 | `deactivated`, `cleanup` | the lifecycle transition of that name |
-| `shutdown` | the shutdown transition, or a stop by SIGINT or SIGTERM, from the executable or a component container |
+| `shutdown` | the shutdown transition, or a stop by SIGINT or SIGTERM sent to the node's process, from the executable or a component container. A launch ends its node this way only on SIGINT: see [Running in a container or under systemd](#running-in-a-container-or-under-systemd) |
 | `activation_failed` | an activation that opened the session and then failed |
 | `ros_time_jumped_backwards` | ROS time stepped back; see [Clock jumps](#clock-jumps) |
 | `abnormalEnd` | a session closed after a crash; see [Shutdown and crashes](#shutdown-and-crashes) |
@@ -414,8 +414,10 @@ spool empty before you move a robot to another project or stack.
 
 ### Shutdown and crashes
 
-An orderly stop, by `~/end_session`, deactivate, cleanup, Ctrl-C or SIGTERM, writes the session's
-end to the spool and returns without waiting for an upload. As the process exits, uploads get up to
+An orderly stop, by `~/end_session`, deactivate, cleanup, Ctrl-C or SIGTERM to the node's process
+(SIGINT, to a `ros2 launch`: see [Running in a container or under systemd](#running-in-a-container-or-under-systemd)),
+writes the session's end to the spool and returns without waiting for an upload. As the process
+exits, uploads get up to
 2 more seconds. If anything is still spooled, one log line says how many chunks are left and whether
 a session's end is among them, and they upload at the next start. Uploads start at configure,
 before activation, so a node that is configured and never activated still uploads its spool.
@@ -523,12 +525,21 @@ frame.
   `spool_dir` to it. Under systemd, set `spool_dir` explicitly, because a system service may have
   neither `XDG_STATE_HOME` nor `HOME`, and the node then refuses to configure. `StateDirectory=`
   gives the service a directory of its own.
-- Let the stop signal reach the node. SIGINT or SIGTERM ends the session in order within a few
-  seconds. Run the node in the container's main process tree and forward the signal to it: `exec`
-  it from an entrypoint script, or start the container with `docker run --init`. A process started
-  with `docker exec` is outside that tree, is killed outright when the container stops, and its
-  session is closed as `abnormalEnd` at the next start. Allow at least 5 seconds between the stop
-  signal and SIGKILL. For a robot whose stack you can reach only with `docker exec`, see
+- Let the stop signal reach the node, and make it SIGINT when the node runs under `ros2 launch`.
+  SIGINT or SIGTERM sent to the node's own process ends the session in order within a few seconds.
+  `ros2 launch` treats them differently: on SIGINT it stops the node it started, and on SIGTERM it
+  only logs that processes can be orphaned and signals none of them, so the node is left to die
+  with the container or the unit, and its session is closed as `abnormalEnd` at the next start. So
+  stop a launch with SIGINT: `docker run --stop-signal SIGINT` (or `STOPSIGNAL SIGINT` in the
+  image), since `docker stop` sends SIGTERM by default, and `KillSignal=SIGINT` in a systemd unit
+  that runs `ros2 launch`. A unit that runs the node's executable directly needs no change.
+  Run the node in the container's main process tree and forward the signal to it: from an
+  entrypoint script, `exec` it, because a shell that does not `exec` and runs other commands as
+  well ignores SIGTERM as the container's main process, and `docker run --init` hands the signal to
+  that shell alone. A process started with `docker exec` is outside that tree, is killed outright
+  when the container stops, and its session is closed as `abnormalEnd` at the next start. Allow at
+  least 5 seconds between the stop signal and SIGKILL. For a robot whose stack you can reach only
+  with `docker exec`, see
   [A robot stack in a container you cannot recreate](#a-robot-stack-in-a-container-you-cannot-recreate).
 - Under systemd, set `KillMode=mixed` in the unit. The default, `control-group`, sends the stop
   signal to every process in the unit at once, each camera's `ffmpeg` included, so the encoders

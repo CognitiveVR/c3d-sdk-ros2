@@ -37,6 +37,14 @@ marks as provisional may change in a minor release, and its entry here says how 
   the state it left the node in. A transition the node refuses is still not asked for again, and an
   operator's later cleanup and configure is still not followed by an activate. See
   [Lifecycle](docs/sessions.md#lifecycle).
+- Stopping a container that runs `ros2 launch` with `docker stop`, as the install guide's recipe
+  did, lost the session's orderly end every time. `docker stop` and systemd send SIGTERM, which the
+  launch does not pass on to the node: the node is orphaned and killed, and its session is closed as
+  `abnormalEnd` at the next start. SIGINT ends the session in order, so the recipe now has
+  `--stop-signal SIGINT`, and the docs say to set `KillSignal=SIGINT` in a systemd unit that runs
+  the launch and to `exec` the launch from a shell entrypoint. SIGTERM sent to the node's own
+  process was already orderly. See
+  [Running in a container or under systemd](docs/sessions.md#running-in-a-container-or-under-systemd).
 
 ## [3.0.0] - 2026-12-09
 
