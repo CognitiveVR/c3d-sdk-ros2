@@ -1,0 +1,34 @@
+# Parameters of cognitive3d_ros_teleop's node. docs/teleop.md describes each one.
+#
+# The room token is not here and never is: it comes from C3D_TELEOP_TOKEN or
+# C3D_TELEOP_TOKEN_FILE in the node's environment.
+cognitive3d_teleop:
+  ros__parameters:
+    # The LiveKit server the robot stays connected to.
+    server_url: "wss://your-project.livekit.cloud"
+
+    # Where the operator's commands go. Point this at an input of your velocity multiplexer,
+    # not at the topic your base obeys, if anything else on the robot also commands it.
+    cmd_vel_topic: "cmd_vel"
+    cmd_vel_stamped: false        # true publishes geometry_msgs/TwistStamped
+    cmd_vel_frame_id: "base_link"
+
+    # The fastest an operator can ask for. An operator sends fractions of these.
+    max_linear_x_mps: 0.5
+    max_linear_x_reverse_mps: 0.25
+    max_linear_y_mps: 0.0         # above zero only on a base that can strafe
+    max_yaw_rate_radps: 1.0
+    max_linear_accel_mps2: 1.0    # how fast a speed may grow; slowing down is never limited
+    max_yaw_accel_radps2: 3.0
+
+    # The robot stops when no command has been accepted for this long.
+    deadman_timeout_s: 0.3
+
+    # Identities allowed to take control. Empty allows anyone the server let into the room.
+    operators: []
+
+    # The camera the operator sees: a sensor_msgs/Image, or a topic that already carries H.264.
+    camera:
+      topic: "/camera/image_raw"
+      max_bitrate_kbps: 1500
+      max_fps: 30.0

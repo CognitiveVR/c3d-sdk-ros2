@@ -1,0 +1,45 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>cognitive3d_ros_teleop</name>
+  <version>3.0.0</version>
+  <description>
+    Optional remote teleoperation for a robot that runs cognitive3d_ros. A
+    separate node that keeps the robot online in a LiveKit room, streams one
+    camera to an operator and publishes the operator's velocity commands,
+    behind a single-operator lease, a deadman timeout, speed limits set on
+    the robot and a local stop. Kept separate because it publishes commands:
+    cognitive3d_ros stays subscribe-only on every robot that does not install
+    this package.
+  </description>
+  <maintainer email="support@cognitive3d.com">Cognitive3D</maintainer>
+  <license file="LICENSE">LicenseRef-Cognitive3D-SDK</license>
+
+  <url type="website">https://cognitive3d.com</url>
+  <url type="repository">https://github.com/CognitiveVR/c3d-sdk-ros2</url>
+  <url type="bugtracker">https://github.com/CognitiveVR/c3d-sdk-ros2/issues</url>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!--
+    The LiveKit C++ SDK is not named here: it has no rosdep key and no apt package. CMake finds
+    it through LiveKit_DIR, and without it the package still builds and tests, with a node that
+    refuses to start and says why.
+  -->
+  <depend>cognitive3d_ros</depend>
+  <depend>rclcpp</depend>
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>rcl_interfaces</depend>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

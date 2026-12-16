@@ -2,7 +2,8 @@
 
 The Cognitive3D ROS 2 SDK is licensed under the Cognitive3D SDK Software License (`LICENSE`). It
 incorporates the third-party components below, each under its own license. This file is installed
-with the `cognitive3d_ros` and `cognitive3d_ros_nav2` packages, in `share/<package>/`.
+with the `cognitive3d_ros`, `cognitive3d_ros_nav2` and `cognitive3d_ros_teleop` packages, in
+`share/<package>/`.
 
 ## Compiled into the SDK
 
@@ -112,6 +113,32 @@ them from their own distributions, under their own licenses.
 | OpenCV | Apache-2.0 | `cv_bridge`, and decoding and scaling camera frames before they reach `ffmpeg` |
 | TinyXML-2 | Zlib | the robot description reader |
 | ROS 2 (rclcpp, tf2, cv_bridge, message packages, Nav2 messages) | Apache-2.0 and BSD | the node |
+
+## Linked by the optional teleop package
+
+### LiveKit C++ SDK
+
+`cognitive3d_ros_teleop` links the LiveKit C++ client SDK, `liblivekit.so` and `liblivekit_ffi.so`,
+when it is built with one, and installs those two libraries beside its own. They are not built
+from this repository: they come from the SDK release the build was pointed at, which carries its
+own `LICENSE` and `NOTICE` and the notices of what it bundles, WebRTC among them. No other package
+in this repository uses it.
+
+```text
+Copyright 2023 LiveKit, Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+```
 
 ## Runtime programs
 

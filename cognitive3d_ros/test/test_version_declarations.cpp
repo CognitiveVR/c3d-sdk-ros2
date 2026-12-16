@@ -41,6 +41,7 @@ const std::vector<std::string> kManifests = {
     "cognitive3d_ros/package.xml",
     "cognitive3d_ros_msgs/package.xml",
     "cognitive3d_ros_nav2/package.xml",
+    "cognitive3d_ros_teleop/package.xml",
 };
 
 }  // namespace

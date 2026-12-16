@@ -46,7 +46,8 @@ DOMAIN = re.compile(r'(?<![\w./])[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*'
 
 # The top-level directories a release ships. A path under any other is one its reader cannot open.
 SHIPPED_ROOTS = {'.claude', '.github', 'cognitive3d_ros', 'cognitive3d_ros_msgs',
-                 'cognitive3d_ros_nav2', 'core', 'docker', 'docs', 'tools'}
+                 'cognitive3d_ros_nav2', 'cognitive3d_ros_teleop', 'core', 'docker', 'docs',
+                 'tools'}
 RELATIVE_PATH = re.compile(r'(?<![\w./:~$-])[\w.-]+(?:/[\w.-]+)+')
 
 # The Markdown files a release ships, and all it ships under `docs/`. Any other `.md` a tool names
@@ -55,7 +56,7 @@ SHIPPED_DOCS = {
     'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'THIRD_PARTY_NOTICES.md',
     'install.md', 'quickstart.md', 'scenes.md', 'configuration.md', 'sessions.md',
     'coordinates.md', 'recording.md', 'camera-and-lidar.md', 'remote-variables.md',
-    'doctor-and-verification.md', 'troubleshooting.md', 'data-format.md',
+    'doctor-and-verification.md', 'troubleshooting.md', 'data-format.md', 'teleop.md',
 }
 MARKDOWN = re.compile(r'[\w./-]*\.md\b')
 

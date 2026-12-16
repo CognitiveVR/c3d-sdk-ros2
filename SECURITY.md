@@ -52,7 +52,11 @@ not hold is in scope.
   characters unless asked for an environment line. The capture tier's stub gateway records
   whether an `Authorization` header was present, never its value.
 - **The node is subscribe-only.** It creates no publisher on any topic it does not own and
-  cannot command a robot. Deactivating it destroys every subscription, including the tf listener
+  cannot command a robot. The one exception in this repository is the optional
+  `cognitive3d_ros_teleop` package, a separate node that exists to publish an operator's velocity
+  commands; a robot that does not install it has nothing that can. Its room token comes from the
+  environment, never from a parameter, and [Teleoperation](docs/teleop.md) lists the rules it
+  enforces on the robot. Deactivating it destroys every subscription, including the tf listener
   and `~/events`, so a deactivated node receives no topic traffic.
 - **The spool is per user.** By default it is a per-user state directory, not a shared one, and
   a spool directory held by another process, or a lock file planted as a link, is refused at

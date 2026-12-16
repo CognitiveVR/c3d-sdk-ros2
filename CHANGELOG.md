@@ -8,6 +8,18 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
+### Added
+
+- `cognitive3d_ros_teleop`, an optional and provisional package for remote teleoperation, built
+  from source. Its node keeps the robot online in a room on a LiveKit server, streams one camera
+  to an operator and publishes the operator's velocity commands. Both ends connect outbound to
+  the server, so it works the same behind any NAT. One operator holds control at a time, a
+  command is a fraction of the speed limits in the robot's own params file, the node publishes
+  zero when commands stop arriving, the link drops or the operator leaves, and a local stop on
+  `~/stop` overrides every operator until it is cleared on the robot. Taking control sets
+  `lobby_id` on the recording node. `cognitive3d_ros` itself is unchanged and still creates no
+  publisher on a topic it does not own. See [Teleoperation](docs/teleop.md).
+
 ## [3.0.0] - 2026-12-09
 
 A major release: `cognitive3d_ros_msgs/msg/Event` has a new definition and type hash, so every

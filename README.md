@@ -31,6 +31,7 @@ container.
 | `cognitive3d_ros` | The node, `doctor`, the launch file, the reference parameter files and the integrator tools |
 | `cognitive3d_ros_msgs` | The `StartSession` and `EndSession` services and the `Event` message |
 | `cognitive3d_ros_nav2` | Optional. Records Nav2's behavior tree; install it on a robot that runs Nav2 |
+| `cognitive3d_ros_teleop` | Optional, provisional, source build only. Remote teleoperation: a camera to an operator and velocity commands back |
 
 ## Quickstart
 
@@ -94,6 +95,7 @@ misplaced or filed under another project. `doctor` finds most of them before you
 | [Camera and lidar](docs/camera-and-lidar.md) | Camera chunks, laser scans and point clouds, and what they cost |
 | [Pose stream](docs/pose.md) | Provisional: the robot's tf tree as a rig, off by default |
 | [Remote variables](docs/remote-variables.md) | Remote variables and A/B tests |
+| [Teleoperation](docs/teleop.md) | Provisional: the optional teleop package, its safety rules and its parameters |
 | [Doctor and verification](docs/doctor-and-verification.md) | Every `doctor` check, and checking a stored session |
 | [Troubleshooting](docs/troubleshooting.md) | What goes wrong, by symptom |
 | [Data format](docs/data-format.md) | What a stored session contains, for tools that read it |

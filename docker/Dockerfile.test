@@ -59,6 +59,7 @@ RUN if [ "$CAPTURE_TOOLS" = 1 ]; then \
 COPY cognitive3d_ros/package.xml      /manifests/src/cognitive3d_ros/package.xml
 COPY cognitive3d_ros_nav2/package.xml /manifests/src/cognitive3d_ros_nav2/package.xml
 COPY cognitive3d_ros_msgs/package.xml /manifests/src/cognitive3d_ros_msgs/package.xml
+COPY cognitive3d_ros_teleop/package.xml /manifests/src/cognitive3d_ros_teleop/package.xml
 RUN apt-get update \
     && rosdep update --rosdistro "$ROS_DISTRO" \
     && rosdep install --from-paths /manifests/src --ignore-src -y --rosdistro "$ROS_DISTRO" \

@@ -18,6 +18,7 @@ core/capnp/            vendored Cap'n Proto schemas; never edited by hand (core/
 cognitive3d_ros/       the ament package: the lifecycle node, translators, QoS, configuration, doctor
 cognitive3d_ros_msgs/  the StartSession and EndSession services and the Event message
 cognitive3d_ros_nav2/  optional: the Nav2 behavior tree translator and its node entry point
+cognitive3d_ros_teleop/ optional: the teleop node, the only code here that publishes commands
 tools/                 test harnesses, the onboarding tools, the session verifiers, release tooling
 docker/                the test image every build and test runs in
 docs/                  the integrator documentation
