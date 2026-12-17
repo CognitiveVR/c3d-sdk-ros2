@@ -186,11 +186,11 @@ A topic of any other type is subscribed and counted, its line in the periodic re
 
 | message type | records |
 | -- | -- |
-| `nav_msgs/msg/Odometry` | `odom.speed` (meters per second), `odom.yaw_rate` (radians per second), `odom.distance_travelled` (meters, summed from the pose; a step of 10 meters or more is taken as a reset, not motion) |
+| `nav_msgs/msg/Odometry` | `odom.speed` (meters per second, never negative), `odom.linear_x_meters_per_second` (the robot's forward speed, negative when it backs up), `odom.linear_y_meters_per_second` (its sideways speed, positive to the left, recorded from the first sample that is not zero), `odom.yaw_rate` (radians per second), `odom.distance_travelled` (meters, summed from the pose; a step of 10 meters or more is taken as a reset, not motion) |
 | `sensor_msgs/msg/Imu` | `imu.roll_degrees`, `imu.pitch_degrees`, `imu.yaw_rate_degrees_per_second`, `imu.acceleration_meters_per_second_squared` (the magnitude, gravity included). An estimate whose covariance marks it absent (REP-145) is skipped, not recorded as zero. The IMU never feeds the pose timeline. |
 | `sensor_msgs/msg/JointState` | `joints.count`, `joints.effort_rms`, `joints.effort_max`, `joints.velocity_max` |
 | `sensor_msgs/msg/LaserScan` | `scan.range_min_meters` and `scan.range_mean_meters` over valid returns, and `scan.valid_fraction`. The ranges themselves are recorded only by a lidar stream. |
-| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_meters_per_second`, the commanded speed in the horizontal plane (meters per second, never negative), and `cmd.angular_radians_per_second`, the commanded yaw rate (radians per second, signed). A stop that ends a command to move is recorded whatever the rate; see [Velocity commands](#velocity-commands) |
+| `geometry_msgs/msg/Twist`, `geometry_msgs/msg/TwistStamped` | `cmd.linear_meters_per_second`, the commanded speed in the horizontal plane (meters per second, never negative), `cmd.linear_x_meters_per_second` and `cmd.linear_y_meters_per_second`, its signed components, and `cmd.angular_radians_per_second`, the commanded yaw rate (radians per second, signed). A stop that ends a command to move is recorded whatever the rate; see [Velocity commands](#velocity-commands) |
 | `sensor_msgs/msg/BatteryState` | `battery.percent` (0 to 100), `battery.voltage`, `battery.current`, `battery.temperature`, and the events `robot.power.status_changed` and `robot.power.health_changed` |
 | `diagnostic_msgs/msg/DiagnosticArray` | the events `robot.diagnostic.degraded` and `robot.diagnostic.recovered` when a status changes level, and `robot.diagnostic.degraded` for a status first seen unhealthy |
 | `std_msgs/msg/Float32` | one series; see [Series names](#series-names) |
@@ -217,6 +217,14 @@ y, and is never negative: a reversing command is a speed. `odom.speed` is the sp
 axes, so on a robot whose odometry reports vertical speed the two differ even when the command is
 followed exactly. `cmd.angular_radians_per_second` is the command's angular z, signed as
 `odom.yaw_rate` is.
+
+The direction is recorded beside the speed. `cmd.linear_x_meters_per_second` is the command's linear
+x with its sign, so a command to back up is negative, and `odom.linear_x_meters_per_second` is the
+same for what the robot did: an odometry twist is in the robot's own frame, where x is forward.
+`cmd.linear_y_meters_per_second` and `odom.linear_y_meters_per_second` are the sideways components,
+positive to the left. Each is recorded from the first message on its topic whose y is not zero, and
+on every sample after it for the rest of the session, so a base that cannot move sideways records no
+series of zeros. A second command topic qualifies these names as it does the others.
 
 Allowlist the topic the base obeys, the last one in the chain, when you want one command to compare
 with the odometry. A second command topic records under its own name. The first command topic a
@@ -279,6 +287,7 @@ ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
 | `stamp` | Optional. When it happened, on the publisher's ROS clock. Zero means when the node receives it. |
 | `frame_id` | Optional. A tf frame to place the event at instead of the robot, such as a gripper's palm frame. Empty places it where the robot is. See [Placing an event at a frame](#placing-an-event-at-a-frame). |
 | `point` | Optional. A `geometry_msgs/Point` in `frame_id`, in meters. Zero, the default, is the frame's origin. Ignored without a `frame_id`. |
+| `property_point_names`, `property_points` | Optional. Further places the event is about, recorded as properties in the scene's axes. See [Positions in an event's properties](#positions-in-an-events-properties). |
 
 - A non-zero `stamp` is placed like a header stamp ([Time](sessions.md#time)): one more than 1
   second ahead of the node's ROS clock, or more than an hour behind it, is placed at the current
@@ -338,6 +347,34 @@ ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
   the frame, at most every 10 seconds.
 - An event without `frame_id` or `point` is placed exactly as it was before the two fields
   existed.
+
+#### Positions in an event's properties
+
+An event is often about a second place: the goal a robot was sent to, the thing it reached for,
+where a path ends. A number written into `properties_json` is recorded as written, in whatever axes
+its publisher used, and the scene's axes are usually not ROS's: under the `unity` convention a map
+position of (3, 1, 0) is the scene's (-1, 0, 3). Give the place as a property point instead, and the
+node converts it as it converts the event's own position:
+
+```bash
+ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
+  "{name: 'nav.goal_set', property_point_names: ['goal'], property_points: [{header: {frame_id: 'map'}, point: {x: 3.0, y: 1.0, z: 0.0}}]}"
+```
+
+- `property_point_names[i]` names `property_points[i]`. A point named `goal` is recorded as the
+  three numeric properties `goal.x_meters`, `goal.y_meters` and `goal.z_meters`, in the scene's
+  axes: the space the event's own position and the pose timeline are in.
+- Each point is read in the tf frame its own header names, looked up as `frame_id` is: in the
+  session's reference frame, at the latest transform tf has when the node receives the event, and
+  held to `event_frame_stale_after_s`. The header's stamp is not read.
+- The event itself is placed as before: where the robot is, or at its own `frame_id` and `point`.
+- A property of the same name in `properties_json` is replaced.
+- A point is left out, and the event recorded without it, when its name is empty or in `c3d.`, when
+  its header names no frame, when the frame does not resolve or its transform has stopped
+  advancing, or when it is not a finite number. Every point is left out when the two lists differ
+  in length, and so is each one past the eighth. Each point left out is counted in
+  `c3d.event_property_points_dropped`, recorded once any event in the session has carried a
+  property point, and the node warns at most every 10 seconds.
 
 #### Placing diagnostics at a frame
 
@@ -558,6 +595,7 @@ counts in none of the restart series.
 | `c3d.events_suppressed` | events discarded by the rate cap | this session |
 | `c3d.event_properties_dropped` | event properties dropped because their key was in `c3d.` | this session |
 | `c3d.event_position_fallbacks` | published events placed where the robot is because their `frame_id` did not resolve or its transform had stopped advancing for longer than `event_frame_stale_after_s`, their `point` was not a finite number, or they gave a `point` without a `frame_id`, and diagnostics events placed where the robot is because the frame `diagnostics_frames` gives them could not be placed for the same reasons; only once an event in the session sets `frame_id` or `point`, or is placed by `diagnostics_frames` | this session |
+| `c3d.event_property_points_dropped` | property points left out of published events because their name was empty or in `c3d.`, their header named no frame, the frame did not resolve or its transform had stopped advancing for longer than `event_frame_stale_after_s`, the point was not a finite number, the two lists differed in length, or the event carried more than eight; only once an event in the session carries a property point | this session |
 | `c3d.gaze_frame_failures` | samples whose `gaze_frame` did not resolve; only with `gaze_frame` set | this session |
 | `c3d.pose.samples`, `c3d.pose.held_frames` | with `pose.enabled` only: [pose stream](pose.md) samples, and joint values held for a frame tf could not look up | this session |
 | `c3d.camera.<name>.*`, `c3d.lidar.<name>.*` | per camera and lidar: frames or scans, bytes, pose failures, refusals and drops; see [Camera and lidar](camera-and-lidar.md) | this session, except the three series below |

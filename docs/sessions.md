@@ -128,6 +128,36 @@ and call again.
 | The wall clock is unset. See [An unset wall clock](#an-unset-wall-clock). | empty |
 | Anything else; the message points at the node log. | empty |
 
+## Setting properties on a running session
+
+`~/set_session_properties` sets session properties on the session that is running, for what is known
+only once it is under way: how the run was driven, how many goals it reached, what it turned out to
+be:
+
+```bash
+ros2 service call /cognitive3d/set_session_properties cognitive3d_ros_msgs/srv/SetSessionProperties \
+  "{properties_json: '{\"driven_by\": \"policy\", \"goals_reached\": 3}'}"
+```
+
+`properties_json` is read exactly as the one in `~/start_session` is: a flat JSON object, each value
+keeping its JSON type, and no key in `c3d.`. A session property holds one value for the whole
+session, so setting a key again replaces it and the session keeps the last one; for something that
+happened at a moment, [publish an event](recording.md#publishing-your-own-events). The properties
+are sent with the session's next part and again with its end.
+
+The response carries `ok`, the id of the session the properties were set on, and a message. A
+request that is refused sets nothing, not even the keys before the one at fault:
+
+| refused because | `session_id` |
+| -- | -- |
+| No session is running. | empty |
+| `properties_json` is not a flat JSON object of scalars, or names no property. | the running session's |
+| `properties_json` names a key in `c3d.`, the SDK's namespace. `c3d.remote_variable.*` is allowed while `remote_variables` is false. | the running session's |
+
+The properties belong to that session alone. A later session does not carry them, and neither does
+the session the node opens after a [clock jump](#clock-jumps), which repeats the `~/start_session`
+request and the `session_properties` parameter only.
+
 ## Ending a session
 
 `~/end_session` ends the running session:
@@ -164,7 +194,9 @@ participant, the ROS distro, RMW, domain and namespace, the pose convention and 
 More appear when a feature is on, such as a gaze frame, a camera or remote variables.
 [Session properties](data-format.md#session-properties) lists every one.
 
-Your own properties come from the `session_properties` parameter and from `properties_json`. A
+Your own properties come from the `session_properties` parameter, from the `properties_json` of
+`~/start_session`, and, once the session is running, from
+[`~/set_session_properties`](#setting-properties-on-a-running-session). A
 `session_properties` entry is a `key=value` string, typed from its text: `true` and `false` are
 booleans, a whole number is an integer, a decimal is a double, and anything else, a zero-padded
 number such as `002` included, is a string. `properties_json` keeps each value's JSON type, and
@@ -173,8 +205,8 @@ properties separately from text, so a number sent as a string is invisible to a 
 
 Keep your keys out of the `c3d.` namespace, where the SDK records its own properties. A
 `session_properties` entry there refuses configure, naming the key, and a `ros2 param set` that adds
-one is rejected; a `~/start_session` whose `properties_json` names one is refused and opens nothing. The
-one exception is `c3d.remote_variable.*` with the remote-variables fetch turned off; see
+one is rejected; a `~/start_session` whose `properties_json` names one is refused and opens nothing,
+and a `~/set_session_properties` that names one sets nothing. The one exception is `c3d.remote_variable.*` with the remote-variables fetch turned off; see
 [Turning the fetch off](remote-variables.md#turning-the-fetch-off).
 
 ## Multiplayer lobbies
