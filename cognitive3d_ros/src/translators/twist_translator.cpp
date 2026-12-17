@@ -44,6 +44,16 @@ void TranslateCommand(CommandTopics& topics, const rclcpp::SerializedMessage& me
   const std::string& prefix = topics.PrefixFor(ctx.topic);
   if (has_speed) session->RecordSensor(prefix + "linear_meters_per_second", ctx.wire_time, speed);
   if (has_yaw_rate) session->RecordSensor(prefix + "angular_radians_per_second", ctx.wire_time, wz);
+
+  // The components keep the sign the speed drops: a reversing command is a negative x. Only
+  // beside a speed that was recorded: components that overflow it cannot reach the wire either.
+  if (has_speed) {
+    session->RecordSensor(prefix + "linear_x_meters_per_second", ctx.wire_time, command.linear.x);
+    if (topics.Sideways(ctx.topic, command.linear.y)) {
+      session->RecordSensor(prefix + "linear_y_meters_per_second", ctx.wire_time,
+                            command.linear.y);
+    }
+  }
 }
 
 }  // namespace
@@ -77,6 +87,12 @@ bool CommandTopics::Accept(const std::string& topic, double gate_time, double ra
   const bool admitted = gate.rate.Accept(gate_time, rate_hz) || (stop && gate.moving);
   if (admitted) gate.moving = !stop;
   return admitted;
+}
+
+bool CommandTopics::Sideways(const std::string& topic, double linear_y) {
+  Gate& gate = gates_[topic];
+  if (linear_y != 0.0) gate.sideways = true;
+  return gate.sideways;
 }
 
 void CommandTopics::Reset() {

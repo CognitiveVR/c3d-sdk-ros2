@@ -8,6 +8,7 @@ void OdometryTranslator::Reset() {
   gate_.Reset();
   have_last_position_ = false;
   distance_travelled_ = 0.0;
+  sideways_ = false;
 }
 
 void OdometryTranslator::Translate(const rclcpp::SerializedMessage& message,
@@ -24,8 +25,15 @@ void OdometryTranslator::Translate(const rclcpp::SerializedMessage& message,
   const double vz = msg.twist.twist.linear.z;
   const double wz = msg.twist.twist.angular.z;
 
-  if (std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)) {
-    session->RecordSensor("odom.speed", ctx.wire_time, std::sqrt(vx * vx + vy * vy + vz * vz));
+  const double speed = std::sqrt(vx * vx + vy * vy + vz * vz);
+  if (std::isfinite(speed)) {
+    session->RecordSensor("odom.speed", ctx.wire_time, speed);
+    // The twist is in the robot's own frame (the message's child frame), so x is forward and its
+    // sign is the direction the speed drops. y is recorded from the first sample that has one: a
+    // base that cannot move sideways reports exactly zero there.
+    session->RecordSensor("odom.linear_x_meters_per_second", ctx.wire_time, vx);
+    if (vy != 0.0) sideways_ = true;
+    if (sideways_) session->RecordSensor("odom.linear_y_meters_per_second", ctx.wire_time, vy);
   }
   if (std::isfinite(wz)) session->RecordSensor("odom.yaw_rate", ctx.wire_time, wz);
 

@@ -36,6 +36,10 @@ class CommandTopics {
   // then ends on a speed the robot was no longer told to hold. It adds at most one sample for each
   // recorded command to move.
   bool Accept(const std::string& topic, double gate_time, double rate_hz, bool stop);
+  // Whether `topic` records its linear y: from the first command on it whose y is not zero, and
+  // for the rest of the session. A base that cannot move sideways is commanded a y of exactly
+  // zero for ever, and a series of zeros beside every command topic would say nothing.
+  bool Sideways(const std::string& topic, double linear_y);
   void Reset();
 
   static std::string SeriesPrefix(const std::string& topic, bool first_seen);
@@ -44,6 +48,7 @@ class CommandTopics {
   struct Gate {
     RateGate rate;
     bool moving = false;
+    bool sideways = false;
   };
   std::map<std::string, std::string> prefixes_;
   std::map<std::string, Gate> gates_;
@@ -55,6 +60,10 @@ class CommandTopics {
 // The speed is the command's magnitude in the plane, so a reversing or strafing command is a
 // speed and not a negative one; the yaw rate keeps its sign, as `odom.yaw_rate` does. `odom.speed`
 // is the magnitude in all three axes, so the two differ wherever odometry reports vertical speed.
+//
+// The direction is recorded beside the speed, not in it: the command's linear x, signed, and its
+// linear y once the topic has commanded one. A speed alone cannot tell a base told to back away
+// from one told to advance.
 //
 // A command topic is silent whenever nothing is commanding, and a translator sees only what
 // arrives: it records a stop that is published, and no zero for a topic that merely stops.
