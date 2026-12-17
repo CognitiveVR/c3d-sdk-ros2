@@ -65,3 +65,25 @@ string frame_id
 # is ignored, the event is placed where the robot is, and that is counted and
 # warned about as a fallback too.
 geometry_msgs/Point point
+
+# Optional. Further places the event is about, each recorded as three numeric
+# properties of the event: a goal, the thing being reached for, where a path
+# ends. `property_point_names[i]` names `property_points[i]`, and a point named
+# `goal` is recorded as `goal.x_meters`, `goal.y_meters` and `goal.z_meters`.
+#
+# Each point is given in the tf frame its own header names, and is recorded in
+# the scene's axes: the space the event's own position and the session's pose
+# timeline are in, so it can be compared with either. A number written into
+# `properties_json` is recorded as written, in whatever axes its publisher used.
+# The frame is looked up as `frame_id` above is, at the latest transform tf has
+# when the node receives the event; the header's stamp is not read.
+#
+# A point is left out, and the event recorded without it, when its name is empty
+# or in the `c3d.` namespace, when its header names no frame, when the frame
+# does not resolve or its transform has stopped advancing, or when the point is
+# not finite. So is every point when the two lists differ in length, and each
+# one past the eighth. Every point left out is counted in the session's
+# `c3d.event_property_points_dropped` and warned about. A property of the same
+# name in `properties_json` is replaced.
+string[] property_point_names
+geometry_msgs/PointStamped[] property_points

@@ -1,0 +1,30 @@
+# Set session properties on the running Cognitive3D session: the Cognitive3D
+# node's `~/set_session_properties` service. For what is known only once the
+# session is under way: how a run was driven, how many goals it reached, what
+# it turned out to be.
+#
+# A session property describes the whole session and holds one value: setting a
+# key again replaces its value, and the session keeps the last one. For
+# something that happened at a moment, publish an event instead.
+#
+# The properties belong to the running session only. They are not carried into
+# the session the node opens after a backward clock jump, nor into any later
+# one.
+
+# Required. A flat JSON object of session properties, each value keeping its
+# own JSON type, exactly as `properties_json` of `~/start_session` is read: a
+# JSON string is recorded as written, and nested objects, arrays and null are
+# refused. So is any key in the `c3d.` namespace, where the SDK records its own
+# session properties; the one exception is `c3d.remote_variable.*` while the
+# node's `remote_variables` is false. A request that is refused sets nothing:
+# no part of it is applied.
+string properties_json
+---
+# True when every property in the request was set.
+bool ok
+
+# The session the properties were set on. Empty when no session was running.
+string session_id
+
+# Empty on success; on a refusal, what went wrong and what to do about it.
+string message

@@ -73,11 +73,13 @@
 #include "throttled_http_server.hpp"
 #include "cognitive3d_ros_msgs/msg/event.hpp"
 #include "cognitive3d_ros_msgs/srv/end_session.hpp"
+#include "cognitive3d_ros_msgs/srv/set_session_properties.hpp"
 #include "cognitive3d_ros_msgs/srv/start_session.hpp"
 
 namespace fs = std::filesystem;
 using cognitive3d_ros_msgs::msg::Event;
 using cognitive3d_ros_msgs::srv::EndSession;
+using cognitive3d_ros_msgs::srv::SetSessionProperties;
 using cognitive3d_ros_msgs::srv::StartSession;
 
 namespace {
@@ -145,6 +147,8 @@ class SessionControlTest : public ::testing::Test {
     events_ = client_node_->create_publisher<Event>("/cognitive3d/events",
                                                     rclcpp::QoS(100).reliable());
     end_ = client_node_->create_client<EndSession>("/cognitive3d/end_session");
+    set_properties_ = client_node_->create_client<SetSessionProperties>(
+        "/cognitive3d/set_session_properties");
 
     executor_.add_node(node_->get_node_base_interface());
     executor_.add_node(client_node_);
@@ -187,6 +191,18 @@ class SessionControlTest : public ::testing::Test {
     auto request = std::make_shared<EndSession::Request>();
     request->reason = reason;
     auto future = end_->async_send_request(request);
+    if (executor_.spin_until_future_complete(future, std::chrono::seconds(10)) !=
+        rclcpp::FutureReturnCode::SUCCESS) {
+      return nullptr;
+    }
+    return future.get();
+  }
+
+  SetSessionProperties::Response::SharedPtr SetProperties(const std::string& properties_json) {
+    if (!set_properties_->wait_for_service(std::chrono::seconds(5))) return nullptr;
+    auto request = std::make_shared<SetSessionProperties::Request>();
+    request->properties_json = properties_json;
+    auto future = set_properties_->async_send_request(request);
     if (executor_.spin_until_future_complete(future, std::chrono::seconds(10)) !=
         rclcpp::FutureReturnCode::SUCCESS) {
       return nullptr;
@@ -248,6 +264,7 @@ class SessionControlTest : public ::testing::Test {
   std::shared_ptr<rclcpp::Node> client_node_;
   rclcpp::Client<StartSession>::SharedPtr start_;
   rclcpp::Client<EndSession>::SharedPtr end_;
+  rclcpp::Client<SetSessionProperties>::SharedPtr set_properties_;
   rclcpp::Publisher<Event>::SharedPtr events_;
   rclcpp::executors::SingleThreadedExecutor executor_;
   static int counter_;
@@ -366,6 +383,87 @@ TEST_F(SessionControlTest, ARefusalCarryingASessionIdAlwaysMeansAlreadyRunning) 
   ASSERT_NE(blocked_and_malformed, nullptr);
   EXPECT_FALSE(blocked_and_malformed->ok);
   EXPECT_EQ(blocked_and_malformed->session_id, first->session_id);
+}
+
+// ---------------------------------------------------------------------------
+// Properties set on a running session: what is known only once the run is under way.
+// ---------------------------------------------------------------------------
+
+TEST_F(SessionControlTest, APropertySetOnARunningSessionReachesItAndALaterValueReplacesIt) {
+  auto started = Start("driven", R"({"site":"warehouse-3"})");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+
+  auto first = SetProperties(R"({"driven_by":"hand","goals_reached":1})");
+  ASSERT_NE(first, nullptr);
+  EXPECT_TRUE(first->ok) << first->message;
+  EXPECT_EQ(first->session_id, started->session_id);
+  EXPECT_TRUE(first->message.empty());
+  auto second = SetProperties(R"({"goals_reached":3})");
+  ASSERT_NE(second, nullptr);
+  EXPECT_TRUE(second->ok) << second->message;
+
+  auto ended = End("completed");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  // End flushes, and a session's end carries its whole property set.
+  EXPECT_GE(SpoolOccurrences("\"driven_by\":\"hand\""), 1);
+  EXPECT_GE(SpoolOccurrences("\"goals_reached\":3"), 1) << "the later value never reached the wire";
+  EXPECT_EQ(SpoolOccurrences("\"goals_reached\":\"3\""), 0) << "sent as a string";
+  EXPECT_GE(SpoolOccurrences("\"site\":\"warehouse-3\""), 1)
+      << "a property the session started with was lost to a later set";
+}
+
+TEST_F(SessionControlTest, SettingPropertiesWithNoSessionRunningIsRefusedAndNamesNone) {
+  auto refused = SetProperties(R"({"driven_by":"hand"})");
+  ASSERT_NE(refused, nullptr);
+  EXPECT_FALSE(refused->ok);
+  EXPECT_TRUE(refused->session_id.empty());
+  EXPECT_NE(refused->message.find("no session is running"), std::string::npos)
+      << refused->message;
+
+  // Nothing was kept for the session that comes next.
+  auto started = Start("after_the_refusal");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+  EXPECT_EQ(SpoolOccurrences("driven_by"), 0);
+}
+
+TEST_F(SessionControlTest, ARefusedSetOfPropertiesAppliesNoPartOfItself) {
+  auto started = Start("all_or_nothing");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+
+  // An SDK key beside a consumer's: the consumer's must not be set on the way to the refusal.
+  auto sdk_key = SetProperties(R"({"run_outcome":"aborted","c3d.sessionname":"mine"})");
+  ASSERT_NE(sdk_key, nullptr);
+  EXPECT_FALSE(sdk_key->ok);
+  EXPECT_EQ(sdk_key->session_id, started->session_id);
+  EXPECT_NE(sdk_key->message.find("c3d.sessionname"), std::string::npos) << sdk_key->message;
+
+  auto malformed = SetProperties("{not json");
+  ASSERT_NE(malformed, nullptr);
+  EXPECT_FALSE(malformed->ok);
+  EXPECT_NE(malformed->message.find("properties_json"), std::string::npos) << malformed->message;
+
+  auto nested = SetProperties(R"({"goal":{"x":1.0}})");
+  ASSERT_NE(nested, nullptr);
+  EXPECT_FALSE(nested->ok);
+
+  auto empty = SetProperties("");
+  ASSERT_NE(empty, nullptr);
+  EXPECT_FALSE(empty->ok) << "a request that set nothing reported success";
+
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+  EXPECT_EQ(SpoolOccurrences("run_outcome"), 0);
+  EXPECT_EQ(SpoolOccurrences("\"c3d.sessionname\":\"mine\""), 0);
+  EXPECT_GE(SpoolOccurrences("\"c3d.sessionname\":\"all_or_nothing\""), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -777,6 +875,159 @@ TEST_F(EventPositionTest, AFrameAndAPointPlaceTheEventAndAnUnresolvableOneFallsB
   ExpectPoint(points, "test.point_without_frame", 2.0, 0.0, 0.0);
   EXPECT_EQ(LastSensorValue("c3d.event_position_fallbacks"), 2.0);
   EXPECT_EQ(SpoolOccurrences("c3d.position_unknown"), 0);
+}
+
+// Named points recorded as properties of an event: `property_points`. Under the unity convention,
+// where ROS (x, y, z) is stored as (-y, z, x), so a point written through unconverted is on the
+// wrong axes and the assertion sees it.
+class EventPropertyPointTest : public EventPositionTest {
+ protected:
+  std::vector<rclcpp::Parameter> ExtraOverrides() override {
+    return {{"pose_convention", std::string("unity")},
+            {"event_rate_limit_hz", 0.0},
+            {"remote_variables", false}};
+  }
+
+  struct Named {
+    std::string name;
+    std::string frame;
+    double x, y, z;
+  };
+
+  void PublishWith(const std::string& event_name, const std::vector<Named>& points,
+                   const std::string& properties_json = "",
+                   std::size_t names_to_send = std::numeric_limits<std::size_t>::max()) {
+    Event event;
+    event.name = event_name;
+    event.properties_json = properties_json;
+    for (const auto& named : points) {
+      if (event.property_point_names.size() < names_to_send) {
+        event.property_point_names.push_back(named.name);
+      }
+      geometry_msgs::msg::PointStamped point;
+      point.header.frame_id = named.frame;
+      point.point.x = named.x;
+      point.point.y = named.y;
+      point.point.z = named.z;
+      event.property_points.push_back(point);
+    }
+    events_->publish(event);
+  }
+
+  // The properties of the one event recorded under `name`.
+  nlohmann::json PropertiesOf(const std::string& name) {
+    nlohmann::json found = nullptr;
+    int seen = 0;
+    for (const auto& body : Bodies("events")) {
+      for (const auto& record : body["data"]) {
+        if (record["name"] != name) continue;
+        ++seen;
+        found = record.value("properties", nlohmann::json::object());
+      }
+    }
+    EXPECT_EQ(seen, 1) << name;
+    return found;
+  }
+
+  static void ExpectProperty(const nlohmann::json& properties, const std::string& key,
+                             double value) {
+    ASSERT_TRUE(properties.contains(key)) << key << " is missing from " << properties.dump();
+    ASSERT_TRUE(properties[key].is_number()) << key << " is not a number: " << properties.dump();
+    EXPECT_NEAR(properties[key].get<double>(), value, 1e-4) << key;
+  }
+};
+
+TEST_F(EventPropertyPointTest, APropertyPointIsRecordedInTheScenesAxesFromItsOwnFrame) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  PublishTree(&tf);
+  auto started = Start("property_points");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);
+
+  // A goal given in map and a target given in the palm's own axes, on one event that is itself
+  // placed where the robot is. The `goal.x_meters` in properties_json is the unconverted number a
+  // publisher would otherwise have written, and is replaced.
+  PublishWith("test.goal_set",
+              {{"goal", "map", 3.0, 1.0, 0.0}, {"target", "palm", 0.1, 0.0, 0.0}},
+              R"({"goal.x_meters":99.0,"attempt":2})");
+  SpinFor(6.0);
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  // The robot is at map (2, 0, 0): unity (0, 0, 2). The event stays there.
+  ExpectPoint(EventPoints(), "test.goal_set", 0.0, 0.0, 2.0);
+  const auto properties = PropertiesOf("test.goal_set");
+  // map (3, 1, 0) is unity (-1, 0, 3).
+  ExpectProperty(properties, "goal.x_meters", -1.0);
+  ExpectProperty(properties, "goal.y_meters", 0.0);
+  ExpectProperty(properties, "goal.z_meters", 3.0);
+  // 0.1 m ahead of the palm is map (2, 0.6, 0.25): unity (-0.6, 0.25, 2).
+  ExpectProperty(properties, "target.x_meters", -0.6);
+  ExpectProperty(properties, "target.y_meters", 0.25);
+  ExpectProperty(properties, "target.z_meters", 2.0);
+  ExpectProperty(properties, "attempt", 2.0);
+  EXPECT_EQ(LastSensorValue("c3d.event_property_points_dropped"), 0.0);
+}
+
+TEST_F(EventPropertyPointTest, APointThatCannotBeHonouredIsLeftOutCountedAndTheEventIsKept) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  PublishTree(&tf);
+  auto started = Start("property_points_dropped");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // Four left out, one kept beside them: a frame that does not resolve, a name of the SDK's, no
+  // frame, and a point that is no number.
+  PublishWith("test.mixed", {{"lost", "plam", 1.0, 0.0, 0.0},
+                             {"c3d.mine", "map", 1.0, 0.0, 0.0},
+                             {"nowhere", "", 1.0, 0.0, 0.0},
+                             {"broken", "map", nan, 0.0, 0.0},
+                             {"kept", "map", 1.0, 0.0, 0.0}});
+  // Two points and one name: which name goes with which point is not said, so neither is read.
+  PublishWith("test.unpaired", {{"first", "map", 1.0, 0.0, 0.0}, {"second", "map", 2.0, 0.0, 0.0}},
+              R"({"attempt":3})", /*names_to_send=*/1);
+  // Ten on one event: the first eight are read.
+  std::vector<Named> many;
+  for (int i = 0; i < 10; ++i) many.push_back({"p" + std::to_string(i), "map", 1.0 * i, 0.0, 0.0});
+  PublishWith("test.many", many);
+  SpinFor(6.0);
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  const auto mixed = PropertiesOf("test.mixed");
+  ExpectProperty(mixed, "kept.z_meters", 1.0);
+  for (const char* name : {"lost", "c3d.mine", "nowhere", "broken"}) {
+    EXPECT_FALSE(mixed.contains(std::string(name) + ".x_meters")) << mixed.dump();
+  }
+  const auto unpaired = PropertiesOf("test.unpaired");
+  EXPECT_FALSE(unpaired.contains("first.x_meters")) << unpaired.dump();
+  ExpectProperty(unpaired, "attempt", 3.0);
+  const auto many_properties = PropertiesOf("test.many");
+  ExpectProperty(many_properties, "p7.z_meters", 7.0);
+  EXPECT_FALSE(many_properties.contains("p8.z_meters")) << many_properties.dump();
+  // 4 on the first event, 2 on the second, 2 on the third.
+  EXPECT_EQ(LastSensorValue("c3d.event_property_points_dropped"), 8.0);
+}
+
+// A session whose events carry no property points records no series for them.
+TEST_F(EventPropertyPointTest, EventsWithoutPropertyPointsRecordNoDroppedSeries) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  PublishTree(&tf);
+  auto started = Start("no_property_points");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);
+  Publish("test.plain", "");
+  SpinFor(6.0);
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+  EXPECT_EQ(LastSensorValue("c3d.event_property_points_dropped"), -1.0);
 }
 
 // A session whose events never ask for a position of their own records no fallback series, as a

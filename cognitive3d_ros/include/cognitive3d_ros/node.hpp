@@ -26,6 +26,7 @@
 #include "c3d/transport.hpp"
 #include "cognitive3d_ros_msgs/msg/event.hpp"
 #include "cognitive3d_ros_msgs/srv/end_session.hpp"
+#include "cognitive3d_ros_msgs/srv/set_session_properties.hpp"
 #include "cognitive3d_ros_msgs/srv/start_session.hpp"
 
 #include "cognitive3d_ros/action_discovery.hpp"
@@ -315,9 +316,17 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   // counts the request.
   bool PlaceEventAtFrame(const std::string& event_name, bool from_diagnostics,
                          const std::string& frame, const c3d::Vec3& point, c3d::Vec3* position);
+  // Adds an event's `property_points` to `properties`, each as three numbers in the scene's axes.
+  // One that cannot be honoured is left out, counted in `event_property_points_dropped_` and
+  // warned about; the event is recorded either way.
+  void AddEventPropertyPoints(const cognitive3d_ros_msgs::msg::Event& message,
+                              c3d::Properties* properties);
   void OnEndSessionRequest(
       const std::shared_ptr<cognitive3d_ros_msgs::srv::EndSession::Request> request,
       std::shared_ptr<cognitive3d_ros_msgs::srv::EndSession::Response> response);
+  void OnSetSessionPropertiesRequest(
+      const std::shared_ptr<cognitive3d_ros_msgs::srv::SetSessionProperties::Request> request,
+      std::shared_ptr<cognitive3d_ros_msgs::srv::SetSessionProperties::Response> response);
   // Applies `session_name` (falling back through the parameter to the session id,
   // so a session can never inherit the previous one's name) and the
   // `session_properties` parameter. Returns the name it settled on.
@@ -424,6 +433,8 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
 
   rclcpp::Service<cognitive3d_ros_msgs::srv::StartSession>::SharedPtr start_session_srv_;
   rclcpp::Service<cognitive3d_ros_msgs::srv::EndSession>::SharedPtr end_session_srv_;
+  rclcpp::Service<cognitive3d_ros_msgs::srv::SetSessionProperties>::SharedPtr
+      set_session_properties_srv_;
   rclcpp::Subscription<cognitive3d_ros_msgs::msg::Event>::SharedPtr event_sub_;
   // Only while active, and only with the pose stream on and `pose.read_robot_description`.
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
@@ -440,6 +451,9 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   // robot instead because it could not be honoured.
   std::uint64_t event_position_requests_ = 0;
   std::uint64_t event_position_fallbacks_ = 0;
+  // Named points published with an event, and those left out of it: `property_points`.
+  std::uint64_t event_property_points_requested_ = 0;
+  std::uint64_t event_property_points_dropped_ = 0;
   // When PlaceEventAtFrame last warned, on the steady clock, per source (a published event, a
   // diagnostics event) and reason (unresolved, stale); negative for never.
   double event_frame_warned_at_[2][2] = {{-1.0, -1.0}, {-1.0, -1.0}};

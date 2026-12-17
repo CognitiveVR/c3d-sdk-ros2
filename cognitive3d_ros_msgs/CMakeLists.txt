@@ -10,6 +10,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   msg/Event.msg
   srv/StartSession.srv
   srv/EndSession.srv
+  srv/SetSessionProperties.srv
   DEPENDENCIES builtin_interfaces geometry_msgs
 )
 
