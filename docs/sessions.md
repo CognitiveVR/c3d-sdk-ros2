@@ -34,9 +34,22 @@ and activates it once configure succeeds:
 ros2 launch cognitive3d_ros cognitive3d.launch.py params_file:=<path/to/params.yaml> autostart:=true
 ```
 
-Only the launch's own configure is followed by an activate. After that the lifecycle is yours: a
-later cleanup and configure leaves the node inactive. A configure that fails leaves the node
-unconfigured, with the reason in its log.
+Autostart reads the node's state from its `get_state` service and asks for the next transition
+until the node is active, so a reply or a transition event lost on a busy graph does not leave the
+node inactive. A request that has no reply in 10 seconds is logged by the launch, as
+`[cognitive3d.autostart]: no reply from /cognitive3d/change_state to configure in 10 s; reading its
+state again`, and autostart reads the state and carries on from there. After six requests without
+a reply it gives up and says where it left the node:
+
+```text
+[ERROR] [cognitive3d.autostart]: gave up: /cognitive3d is still inactive. ...
+```
+
+Only the launch's own configure is followed by an activate. Autostart ends once the node is
+active, and after that the lifecycle is yours: a later cleanup and configure leaves the node
+inactive. A configure that fails leaves the node unconfigured, with the reason in its log, and an
+activation that fails leaves it inactive; autostart does not ask again for a transition the node
+refused.
 
 A node that is never activated records nothing and reports no error. Check its state with
 `ros2 lifecycle get /cognitive3d`. The configure refusals are listed in
@@ -150,7 +163,7 @@ Sessions the node ends on its own carry the reason:
 | reason | when |
 | -- | -- |
 | `deactivated`, `cleanup` | the lifecycle transition of that name |
-| `shutdown` | the shutdown transition, or a stop by SIGINT or SIGTERM, from the executable or a component container |
+| `shutdown` | the shutdown transition, or a stop by SIGINT or SIGTERM sent to the node's process, from the executable or a component container. A launch ends its node this way only on SIGINT: see [Running in a container or under systemd](#running-in-a-container-or-under-systemd) |
 | `activation_failed` | an activation that opened the session and then failed |
 | `ros_time_jumped_backwards` | ROS time stepped back; see [Clock jumps](#clock-jumps) |
 | `abnormalEnd` | a session closed after a crash; see [Shutdown and crashes](#shutdown-and-crashes) |
@@ -254,8 +267,9 @@ The node refuses to begin a session while the wall clock reads earlier than 2026
 which means the clock has not been set, as on a board without a real-time clock that boots at 1970
 until NTP synchronizes it. `~/start_session` returns `ok: false`, an empty id and a message
 beginning `no session was started: the wall clock reads`. With `auto_start_session: true`,
-activation fails and the node stays inactive. The launch file's `autostart:=true` activates once
-and does not retry, so a node started this way records nothing until something activates it again.
+activation fails and the node stays inactive. The launch file's `autostart:=true` does not ask
+again for an activation the node refused, so a node started this way records nothing until
+something activates it again.
 doctor's `wall clock` check fails for the same reading.
 
 The floor catches only a clock before 2026-01-01. A board that restores the time it last saved,
@@ -400,11 +414,23 @@ spool empty before you move a robot to another project or stack.
 
 ### Shutdown and crashes
 
-An orderly stop, by `~/end_session`, deactivate, cleanup, Ctrl-C or SIGTERM, writes the session's
-end to the spool and returns without waiting for an upload. As the process exits, uploads get up to
+An orderly stop, by `~/end_session`, deactivate, cleanup, Ctrl-C or SIGTERM to the node's process
+(SIGINT, to a `ros2 launch`: see [Running in a container or under systemd](#running-in-a-container-or-under-systemd)),
+writes the session's end to the spool and returns without waiting for an upload. As the process
+exits, uploads get up to
 2 more seconds. If anything is still spooled, one log line says how many chunks are left and whether
 a session's end is among them, and they upload at the next start. Uploads start at configure,
 before activation, so a node that is configured and never activated still uploads its spool.
+
+The drain is sized to fit the 5 seconds `ros2 launch` allows between SIGINT and SIGTERM, and a
+longer stop grace does not extend it. So a session's last seconds, typically its last camera
+chunks, reach the platform only at the next start. To have everything uploaded before a planned
+stop, such as a robot about to be reimaged or shipped, call `~/end_session` while the node is
+active and the platform is reachable, wait until the [report line](#the-report-line) shows
+`spooled=0`, and only then deactivate or stop the node. The node stays active after
+`~/end_session`, so its report line keeps counting the spool down; a deactivated node prints no
+report line. The `spool drained` log line usually says the same, but it is missing when the spool
+empties while the session's end is still being written, so go by `spooled=0`.
 
 A session whose end is still in the spool stays open on the platform until something uploads it.
 On a robot that is about to be retired or reimaged, configure the node once more, with its network
@@ -472,6 +498,7 @@ actions. `, refusing <n>` follows when it refuses some. The session line:
 | `events=` | Events published on `~/events` that the node recorded since it started. Only these: objectives, and the events the node records from diagnostics, batteries, Nav2 and the pose timeline, are not counted. Shown once anything is counted. |
 | `DROPPED=` | Events on `~/events` that were dropped, because no session was open or the name was empty. |
 | `suppressed=` | Events from every source discarded by the [event rate cap](recording.md#the-event-rate-cap) this session, as `c3d.events_suppressed`. |
+| `EVENT_PUBLISHERS_MISMATCHED=` | Publishers on `~/events` found this session built against another version of `cognitive3d_ros_msgs`, as `c3d.event_publishers_mismatched`. Shown only when there is one. See [A publisher built against another version](recording.md#a-publisher-built-against-another-version). |
 
 Then one line per topic: the messages received since configure (`msg`), the messages handed to the
 topic's translator while a session was open (`xlat`, or `no-xlat` for a type with no translator,
@@ -508,18 +535,32 @@ frame.
   `spool_dir` to it. Under systemd, set `spool_dir` explicitly, because a system service may have
   neither `XDG_STATE_HOME` nor `HOME`, and the node then refuses to configure. `StateDirectory=`
   gives the service a directory of its own.
-- Let the stop signal reach the node. SIGINT or SIGTERM ends the session in order within a few
-  seconds. Run the node in the container's main process tree and forward the signal to it: `exec`
-  it from an entrypoint script, or start the container with `docker run --init`. A process started
-  with `docker exec` is outside that tree, is killed outright when the container stops, and its
-  session is closed as `abnormalEnd` at the next start. Allow at least 5 seconds between the stop
-  signal and SIGKILL. For a robot whose stack you can reach only with `docker exec`, see
+- Let the stop signal reach the node, and make it SIGINT when the node runs under `ros2 launch`.
+  SIGINT or SIGTERM sent to the node's own process ends the session in order within a few seconds.
+  `ros2 launch` treats them differently: on SIGINT it stops the node it started, and on SIGTERM it
+  only logs that processes can be orphaned and signals none of them. A node whose launch alone gets
+  SIGTERM is left to die with the container or the unit, and its session is closed as `abnormalEnd`
+  at the next start. In a container, stop a launch with SIGINT: `docker run --stop-signal SIGINT`
+  (or `STOPSIGNAL SIGINT` in the image), since `docker stop` sends SIGTERM by default. Under
+  systemd, the default `KillMode=control-group` sends the stop signal to every process in the unit,
+  the node included, so SIGTERM still ends the session in order; `KillMode=mixed`, recommended
+  below, and `KillMode=process` send it to the unit's main process alone. So in a unit that runs
+  `ros2 launch`, set `KillSignal=SIGINT`: it is the safe choice with any `KillMode`, and needed with
+  `mixed` or `process`. A unit that runs the node's executable directly needs no change.
+  Run the node in the container's main process tree and forward the signal to it: from an
+  entrypoint script, `exec` it, because a shell that does not `exec` and runs other commands as
+  well ignores SIGTERM as the container's main process, and `docker run --init` hands the signal to
+  that shell alone. A process started with `docker exec` is outside that tree, is killed outright
+  when the container stops, and its session is closed as `abnormalEnd` at the next start. Allow at
+  least 5 seconds between the stop signal and SIGKILL. For a robot whose stack you can reach only
+  with `docker exec`, see
   [A robot stack in a container you cannot recreate](#a-robot-stack-in-a-container-you-cannot-recreate).
 - Under systemd, set `KillMode=mixed` in the unit. The default, `control-group`, sends the stop
   signal to every process in the unit at once, each camera's `ffmpeg` included, so the encoders
   exit before the node can finish them: every stop loses each camera's last frames, counted in
-  `dropped_at_stop`, and logs an encoder failure. `mixed` signals the node alone, which stops its
-  encoders before it ends the session, and kills whatever is left when `TimeoutStopSec` runs out:
+  `dropped_at_stop`, and logs an encoder failure. `mixed` signals the unit's main process alone:
+  the node, or a `ros2 launch` with `KillSignal=SIGINT`, which passes it on. The node then stops its
+  encoders before it ends the session, and whatever is left is killed when `TimeoutStopSec` runs out:
 
   ```ini
   [Service]

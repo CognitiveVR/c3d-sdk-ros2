@@ -309,6 +309,15 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
       const std::shared_ptr<cognitive3d_ros_msgs::srv::StartSession::Request> request,
       std::shared_ptr<cognitive3d_ros_msgs::srv::StartSession::Response> response);
   void OnEvent(const cognitive3d_ros_msgs::msg::Event::SharedPtr message);
+  // A publisher on `~/events` built against another `cognitive3d_ros_msgs`: from Iron on, found
+  // by the type hash it carries on the graph, on each discovery tick and at a session's start;
+  // on Humble, whose graph carries none, by a message whose bytes do not read as this node's
+  // Event, which `event_check_sub_` hands to OnEventBytes. Each is counted once per session in
+  // `mismatched_event_publishers_` and warned about then, naming its node.
+  void CheckEventPublisherTypes();
+  void OnEventBytes(const rclcpp::SerializedMessage& bytes, const rclcpp::MessageInfo& info);
+  void FlagMismatchedEventPublisher(const std::string& key, const std::string& node_label,
+                                    const std::string& detail);
   // Where `point` in `frame` is, for an event named `event_name` placed there, or false when it is
   // placed at the robot instead: counted in `event_position_fallbacks_` and warned about, naming
   // the frame as a published event's `frame_id` or as a `diagnostics_frames` frame. The caller
@@ -425,6 +434,14 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   rclcpp::Service<cognitive3d_ros_msgs::srv::StartSession>::SharedPtr start_session_srv_;
   rclcpp::Service<cognitive3d_ros_msgs::srv::EndSession>::SharedPtr end_session_srv_;
   rclcpp::Subscription<cognitive3d_ros_msgs::msg::Event>::SharedPtr event_sub_;
+  // Humble only: `~/events` again, taken as bytes, for OnEventBytes. A second subscription rather
+  // than reading the bytes in `event_sub_`, because Cyclone DDS's own take reads an older
+  // publisher's message with the fields it lacks left empty while a strict read refuses it, and
+  // the node records whatever its RMW delivers.
+  rclcpp::Subscription<cognitive3d_ros_msgs::msg::Event>::SharedPtr event_check_sub_;
+  // Per session, and from activation to the first: the publishers found built against another
+  // `cognitive3d_ros_msgs`, by gid.
+  std::set<std::string> mismatched_event_publishers_;
   // Only while active, and only with the pose stream on and `pose.read_robot_description`.
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_sub_;
   double last_event_warn_ = 0.0;

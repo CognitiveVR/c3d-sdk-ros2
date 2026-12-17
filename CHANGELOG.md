@@ -8,6 +8,53 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
+### Fixed
+
+- A publisher on `~/events` built against another version of `cognitive3d_ros_msgs` is no longer
+  silent. The node warns for each one it finds, naming its node: once per session, and once when
+  the node activates if the publisher is already there. It counts them in the new
+  `c3d.event_publishers_mismatched` series and as `EVENT_PUBLISHERS_MISMATCHED=` on the report
+  line. On Jazzy it reads the type hash each publisher carries on the ROS graph, so it finds
+  one before it publishes, on Fast DDS, Cyclone DDS and Zenoh. On Humble, whose graph carries no
+  type hash, it finds one by the first message whose bytes do not read as the node's `Event`, under
+  any RMW that delivers them. No interface changed: every type hash is 3.0.0's. See
+  [A publisher built against another version](docs/recording.md#a-publisher-built-against-another-version).
+- What becomes of an older publisher's events depends on the RMW, which the 3.0.0 entry did not
+  say. Fast DDS drops them, as it said. Cyclone DDS records them without `frame_id` and `point`.
+  Under Zenoh an older publisher and a newer node never connect, in either direction, so a 3.0.0
+  publisher does not reach a 2.0.0 node either. Measured on Humble and Jazzy with 2.0.0 and 3.0.0
+  publishers in C++ and Python; Zenoh on Jazzy only.
+- An H.264 input whose SPS codes a picture wider or taller than 4294967295 samples is now refused
+  with a reason, where its displayed size used to be truncated to 32 bits. A frame crop that
+  removes the whole picture was already refused, including offsets so large their sum would wrap a
+  32-bit integer; a test now pins that.
+- `autostart:=true` no longer leaves the node inactive when the launch misses the node's
+  `configuring` to `inactive` transition event, or a reply from `~/change_state`, as on a busy DDS
+  graph, where the node logged `failed to send response to /cognitive3d/change_state (timeout)` and
+  was never activated. The launch now reads the node's state from `~/get_state` and asks for the next
+  transition until the node is active. A request with no reply in 10 seconds is logged and followed
+  by reading the state again, and after six without a reply autostart gives up with an error naming
+  the state it left the node in. A transition the node refuses is still not asked for again, and an
+  operator's later cleanup and configure is still not followed by an activate. See
+  [Lifecycle](docs/sessions.md#lifecycle).
+- Stopping a container that runs `ros2 launch` with `docker stop`, as the install guide's recipe
+  did, lost the session's orderly end every time. `docker stop` sends SIGTERM, which the launch does
+  not pass on to the node: the node is killed with the container, and its session is closed as
+  `abnormalEnd` at the next start. SIGINT ends the session in order, so the recipe now has
+  `--stop-signal SIGINT`, and the docs say to `exec` the launch from a shell entrypoint. Under
+  systemd, the default `KillMode=control-group` signals the node itself, which ends its session in
+  order; `KillMode=mixed`, which the docs recommend, and `process` signal the launch alone. The
+  docs now say to set `KillSignal=SIGINT` in a unit that runs the launch, which those two need.
+  SIGTERM sent to the node's own process was already orderly. See
+  [Running in a container or under systemd](docs/sessions.md#running-in-a-container-or-under-systemd).
+- The docs now say that a session's last seconds, typically its last camera chunks, reach the
+  platform only at the next start when the node is stopped with data still spooled: uploads get up
+  to 2 more seconds as the process exits, sized to fit `ros2 launch`'s 5 seconds between SIGINT and
+  SIGTERM, and a longer stop grace does not extend that. Before a planned stop, such as a robot
+  about to be reimaged or shipped, call `~/end_session` with the node active, and wait for
+  `spooled=0` on the report line before deactivating or stopping it. See
+  [Shutdown and crashes](docs/sessions.md#shutdown-and-crashes).
+
 ## [3.0.0] - 2026-12-09
 
 A major release: `cognitive3d_ros_msgs/msg/Event` has a new definition and type hash, so every

@@ -4,6 +4,7 @@
 
 #include "c3d/properties.hpp"
 #include "cognitive3d_ros/destination.hpp"
+#include "cognitive3d_ros/event_type_check.hpp"
 #include "cognitive3d_ros/h264_camera.hpp"
 #include "cognitive3d_ros/identity.hpp"
 #include "cognitive3d_ros/image_codec.hpp"
@@ -13,8 +14,11 @@
 #include "cognitive3d_ros/upload_health.hpp"
 
 #include <lifecycle_msgs/msg/state.hpp>
+#include <rclcpp/serialization.hpp>
+#include <rcutils/error_handling.h>
 #include <rclcpp/version.h>
 #include <rclcpp_components/register_node_macro.hpp>
+#include <rosidl_typesupport_cpp/message_type_support.hpp>
 #include <tf2/time.h>
 
 #include "c3d/h264_encoder.hpp"
@@ -2091,6 +2095,16 @@ bool Cognitive3DNode::BringUp() {
       "~/events", rclcpp::QoS(100).reliable(),
       [this](const cognitive3d_ros_msgs::msg::Event::SharedPtr message) { OnEvent(message); },
       SubscriptionOptionsInGroup());
+  mismatched_event_publishers_.clear();
+#if !RCLCPP_VERSION_GTE(21, 0, 0)
+  // The same QoS, so it matches every publisher `event_sub_` does and no other.
+  event_check_sub_ = create_subscription<cognitive3d_ros_msgs::msg::Event>(
+      "~/events", rclcpp::QoS(100).reliable(),
+      [this](std::shared_ptr<const rclcpp::SerializedMessage> bytes,
+             const rclcpp::MessageInfo& info) { OnEventBytes(*bytes, info); },
+      SubscriptionOptionsInGroup());
+#endif
+  CheckEventPublisherTypes();
   media_environment_ = MakeMediaEnvironment();
   DiscoverAndSubscribe();
   DiscoverAndSubscribeMedia();
@@ -2160,6 +2174,9 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
   warned_event_property_keys_.clear();
   event_position_requests_ = 0;
   event_position_fallbacks_ = 0;
+  mismatched_event_publishers_.clear();
+  // Counted again for this session, at once rather than at the next discovery tick.
+  CheckEventPublisherTypes();
   // Per session like every translator: the `seq` each sensor stamps its records
   // with counts from the session start, and a counter carried across a boundary
   // would put session N+1's first frame at seq 400.
@@ -2937,6 +2954,7 @@ void Cognitive3DNode::TearDownSubscriptions() {
   media_subscriptions_.clear();
   for (auto& kv : stats_) kv.second.subscribed = false;
   event_sub_.reset();
+  event_check_sub_.reset();
   robot_description_sub_.reset();
   // Read again at the next activation, from whatever publishes it then.
   if (rig_sampler_) rig_sampler_->SetDescription(nullptr);
@@ -3711,6 +3729,12 @@ void Cognitive3DNode::RecordSelfTelemetry(double wire_time) {
     session->RecordSensor("c3d.event_position_fallbacks", wire_time,
                           static_cast<double>(event_position_fallbacks_));
   }
+  // Only once there is one, as for the fallbacks: a robot whose publishers all match carries no
+  // series about them.
+  if (!mismatched_event_publishers_.empty()) {
+    session->RecordSensor("c3d.event_publishers_mismatched", wire_time,
+                          static_cast<double>(mismatched_event_publishers_.size()));
+  }
   if (pose_sampler_) {
     session->RecordSensor("c3d.localisation_jumps", wire_time,
                           static_cast<double>(pose_sampler_->relocalisation_jumps()));
@@ -3786,6 +3810,68 @@ void Cognitive3DNode::OnDiscoveryTimer() {
   // the navigation stack come up in stages.
   DiscoverAndSubscribe();
   DiscoverAndSubscribeMedia();
+  CheckEventPublisherTypes();
+}
+
+void Cognitive3DNode::CheckEventPublisherTypes() {
+#if RCLCPP_VERSION_GTE(21, 0, 0)
+  if (!event_sub_) return;
+  const rosidl_message_type_support_t* type_support =
+      rosidl_typesupport_cpp::get_message_type_support_handle<cognitive3d_ros_msgs::msg::Event>();
+  const rosidl_type_hash_t& own = *type_support->get_type_hash_func(type_support);
+  const std::string topic = event_sub_->get_topic_name();
+  for (const rclcpp::TopicEndpointInfo& publisher : get_publishers_info_by_topic(topic)) {
+    if (!TypeHashesDiffer(own, publisher.topic_type_hash())) continue;
+    FlagMismatchedEventPublisher(
+        PublisherKey(publisher.endpoint_gid().data(), publisher.endpoint_gid().size()),
+        PublisherNodeLabel(publisher.node_namespace(), publisher.node_name()),
+        "its Event type hash is " + TypeHashText(publisher.topic_type_hash()) + ", this node's " +
+            TypeHashText(own));
+  }
+#endif
+}
+
+void Cognitive3DNode::OnEventBytes(const rclcpp::SerializedMessage& bytes,
+                                   const rclcpp::MessageInfo& info) {
+  const rmw_gid_t& gid = info.get_rmw_message_info().publisher_gid;
+  const std::string key = PublisherKey(gid.data, sizeof gid.data);
+  // A publisher already counted is not read again: a failed read leaves the rmw printing an
+  // "error state is being overwritten" block to stderr, once per message otherwise.
+  if (mismatched_event_publishers_.count(key) != 0) return;
+  static const rclcpp::Serialization<cognitive3d_ros_msgs::msg::Event> serialization;
+  cognitive3d_ros_msgs::msg::Event event;
+  try {
+    serialization.deserialize_message(&bytes, &event);
+    return;
+  } catch (const std::exception&) {
+    // Read on: the bytes are another definition of the type, which is what this looks for. The rmw
+    // can leave its error state set past the exception; cleared so the next call does not print it.
+    rcutils_reset_error();
+  }
+  // Looked up only for a publisher not yet counted, so one that floods the topic costs a graph
+  // query once a session.
+  std::string node_label = PublisherNodeLabel("", "");
+  for (const rclcpp::TopicEndpointInfo& publisher :
+       get_publishers_info_by_topic(event_check_sub_->get_topic_name())) {
+    if (std::equal(publisher.endpoint_gid().begin(), publisher.endpoint_gid().end(),
+                   std::begin(gid.data))) {
+      node_label = PublisherNodeLabel(publisher.node_namespace(), publisher.node_name());
+      break;
+    }
+  }
+  FlagMismatchedEventPublisher(key, node_label,
+                               "a " + std::to_string(bytes.size()) +
+                                   "-byte message from it does not read as this node's Event");
+}
+
+void Cognitive3DNode::FlagMismatchedEventPublisher(const std::string& key,
+                                                   const std::string& node_label,
+                                                   const std::string& detail) {
+  if (!mismatched_event_publishers_.insert(key).second) return;
+  RCLCPP_WARN(get_logger(), "%s",
+              MismatchedPublisherWarning(event_sub_ ? event_sub_->get_topic_name() : "~/events",
+                                         node_label, detail)
+                  .c_str());
 }
 
 void Cognitive3DNode::OnReportTimer() {
@@ -3827,6 +3913,9 @@ void Cognitive3DNode::OnReportTimer() {
       summary << "  events=" << events_recorded_;
       if (events_dropped_ > 0) summary << " DROPPED=" << events_dropped_;
       if (suppressed > 0) summary << " suppressed=" << suppressed;
+    }
+    if (!mismatched_event_publishers_.empty()) {
+      summary << "  EVENT_PUBLISHERS_MISMATCHED=" << mismatched_event_publishers_.size();
     }
     diagnostic_msgs::msg::DiagnosticStatus uploads;
     uploads.name = "cognitive3d: uploads";

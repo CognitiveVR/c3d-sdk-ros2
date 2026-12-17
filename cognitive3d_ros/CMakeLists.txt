@@ -43,6 +43,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../core ${CMAKE_CURRENT_BINARY_DIR}
 add_library(cognitive3d_ros_component SHARED
   src/action_discovery.cpp
   src/event_rate_limiter.cpp
+  src/event_type_check.cpp
   src/qos_resolver.cpp
   src/clock_policy.cpp
   src/topic_plan.cpp
@@ -194,6 +195,10 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_event_rate_limiter test/test_event_rate_limiter.cpp)
   target_link_libraries(test_event_rate_limiter cognitive3d_ros_component)
+
+  ament_add_gtest(test_event_type_check test/test_event_type_check.cpp)
+  target_link_libraries(test_event_type_check cognitive3d_ros_component)
+  ament_target_dependencies(test_event_type_check rclcpp)
 
   ament_add_gtest(test_sensor_config test/test_sensor_config.cpp)
   target_link_libraries(test_sensor_config cognitive3d_ros_component)

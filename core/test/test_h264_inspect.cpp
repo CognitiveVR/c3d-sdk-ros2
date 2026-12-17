@@ -2,6 +2,7 @@
 // streams, made with ffmpeg; each test names what its fixture holds.
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -15,6 +16,190 @@ std::string Fixture(const std::string& name) {
   std::ifstream in(std::string(C3D_H264_FIXTURES) + "/" + name, std::ios::binary);
   EXPECT_TRUE(in.good()) << name;
   return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// An SPS NAL unit written bit by bit, for the sizes and crops no fixture holds. High 4:4:4
+// Predictive (profile 244), where a crop offset is one sample, so a crop can leave a single
+// column or row. Picture order count type 2 ends the fields that precede the size.
+class BitWriter {
+ public:
+  void Bit(bool b) {
+    if (used_ % 8 == 0) bytes_.push_back(0);
+    if (b) bytes_.back() = static_cast<char>(static_cast<std::uint8_t>(bytes_.back()) |
+                                             (0x80u >> (used_ % 8)));
+    ++used_;
+  }
+  void U(int bits, std::uint32_t v) {
+    for (int i = bits - 1; i >= 0; --i) Bit(((v >> i) & 1u) != 0);
+  }
+  void Ue(std::uint32_t v) {
+    const std::uint64_t coded = static_cast<std::uint64_t>(v) + 1;
+    int length = 0;
+    while ((coded >> length) > 1) ++length;
+    for (int i = 0; i < length; ++i) Bit(false);
+    for (int i = length; i >= 0; --i) Bit(((coded >> i) & 1u) != 0);
+  }
+  // rbsp_trailing_bits, then the bytes with emulation prevention bytes put back.
+  std::string Finish() {
+    Bit(true);
+    std::string out;
+    int zeros = 0;
+    for (const char c : bytes_) {
+      if (zeros >= 2 && static_cast<std::uint8_t>(c) <= 3) {
+        out.push_back('\x03');
+        zeros = 0;
+      }
+      out.push_back(c);
+      zeros = c == 0 ? zeros + 1 : 0;
+    }
+    return out;
+  }
+
+ private:
+  std::string bytes_;
+  std::size_t used_ = 0;
+};
+
+struct SpsSpec {
+  std::uint32_t chroma_format_idc = 3;
+  std::uint32_t width_mbs_minus1 = 3;    // 64 samples
+  std::uint32_t height_units_minus1 = 2; // 48 samples, 96 with frame_mbs_only false
+  bool frame_mbs_only = true;
+  bool cropping = false;
+  std::uint32_t left = 0, right = 0, top = 0, bottom = 0;
+};
+
+std::string BuildSps(const SpsSpec& spec) {
+  BitWriter w;
+  w.U(8, 244);  // profile_idc
+  w.U(8, 0);    // constraint flags
+  w.U(8, 40);   // level_idc
+  w.Ue(0);      // seq_parameter_set_id
+  w.Ue(spec.chroma_format_idc);
+  if (spec.chroma_format_idc == 3) w.Bit(false);  // separate_colour_plane_flag
+  w.Ue(0);      // bit_depth_luma_minus8
+  w.Ue(0);      // bit_depth_chroma_minus8
+  w.Bit(false); // qpprime_y_zero_transform_bypass_flag
+  w.Bit(false); // seq_scaling_matrix_present_flag
+  w.Ue(0);      // log2_max_frame_num_minus4
+  w.Ue(2);      // pic_order_cnt_type
+  w.Ue(1);      // max_num_ref_frames
+  w.Bit(false); // gaps_in_frame_num_value_allowed_flag
+  w.Ue(spec.width_mbs_minus1);
+  w.Ue(spec.height_units_minus1);
+  w.Bit(spec.frame_mbs_only);
+  if (!spec.frame_mbs_only) w.Bit(false);  // mb_adaptive_frame_field_flag
+  w.Bit(true);  // direct_8x8_inference_flag
+  w.Bit(spec.cropping);
+  if (spec.cropping) {
+    w.Ue(spec.left);
+    w.Ue(spec.right);
+    w.Ue(spec.top);
+    w.Ue(spec.bottom);
+  }
+  return std::string(1, '\x67') + w.Finish();
+}
+
+bool ParseSps(const SpsSpec& spec, c3d::H264Sps* sps, std::string* why) {
+  return c3d::ParseH264Sps(BuildSps(spec), sps, why);
+}
+
+// The uncropped SPS is the control: the cases below change only the crop or the size.
+TEST(H264Inspect, ASyntheticSpsReadsAsWritten) {
+  c3d::H264Sps sps;
+  std::string why;
+  ASSERT_TRUE(ParseSps(SpsSpec{}, &sps, &why)) << why;
+  EXPECT_EQ(sps.width, 64u);
+  EXPECT_EQ(sps.height, 48u);
+}
+
+TEST(H264Inspect, ACropThatLeavesOneColumnAndOneRowIsAccepted) {
+  SpsSpec spec;
+  spec.cropping = true;
+  spec.left = 40;
+  spec.right = 23;
+  spec.top = 30;
+  spec.bottom = 17;
+  c3d::H264Sps sps;
+  std::string why;
+  ASSERT_TRUE(ParseSps(spec, &sps, &why)) << why;
+  EXPECT_EQ(sps.width, 1u);
+  EXPECT_EQ(sps.height, 1u);
+}
+
+TEST(H264Inspect, ACropEqualToTheFullWidthIsRefused) {
+  SpsSpec spec;
+  spec.cropping = true;
+  spec.left = 40;
+  spec.right = 24;
+  c3d::H264Sps sps;
+  std::string why;
+  EXPECT_FALSE(ParseSps(spec, &sps, &why));
+  EXPECT_NE(why.find("crops everything"), std::string::npos) << why;
+}
+
+TEST(H264Inspect, ACropEqualToTheFullHeightIsRefused) {
+  SpsSpec spec;
+  spec.cropping = true;
+  spec.top = 30;
+  spec.bottom = 18;
+  c3d::H264Sps sps;
+  std::string why;
+  EXPECT_FALSE(ParseSps(spec, &sps, &why));
+  EXPECT_NE(why.find("crops everything"), std::string::npos) << why;
+}
+
+// 4294967294 is the largest value ue(v) codes. Its sum with 3 is 2^32 + 1, which a 32-bit sum
+// would wrap to 1: a one-sample crop of a 64-sample picture.
+TEST(H264Inspect, ACropWhoseOffsetsWouldWrapAUint32IsRefusedNotReadAsSmall) {
+  SpsSpec wide;
+  wide.cropping = true;
+  wide.left = 4294967294u;
+  wide.right = 3;
+  c3d::H264Sps sps;
+  std::string why;
+  EXPECT_FALSE(ParseSps(wide, &sps, &why)) << sps.width;
+  EXPECT_NE(why.find("crops everything"), std::string::npos) << why;
+
+  SpsSpec tall;
+  tall.cropping = true;
+  tall.top = 4294967294u;
+  tall.bottom = 3;
+  EXPECT_FALSE(ParseSps(tall, &sps, &why)) << sps.height;
+  EXPECT_NE(why.find("crops everything"), std::string::npos) << why;
+}
+
+// The displayed size is a uint32, so the coded size has to fit one. 268435455 macroblocks of 16
+// samples is the widest that does; a frame_mbs_only false picture is twice as tall per unit.
+TEST(H264Inspect, ACodedSizeThatDoesNotFitAUint32IsRefusedNotTruncated) {
+  c3d::H264Sps sps;
+  std::string why;
+  SpsSpec widest;
+  widest.width_mbs_minus1 = 268435454u;
+  ASSERT_TRUE(ParseSps(widest, &sps, &why)) << why;
+  EXPECT_EQ(sps.width, 4294967280u);
+  EXPECT_EQ(sps.height, 48u);
+  SpsSpec too_wide;
+  too_wide.width_mbs_minus1 = 268435455u;
+  EXPECT_FALSE(ParseSps(too_wide, &sps, &why));
+  EXPECT_NE(why.find("32 bits"), std::string::npos) << why;
+  SpsSpec absurd = too_wide;
+  absurd.width_mbs_minus1 = 4294967294u;
+  EXPECT_FALSE(ParseSps(absurd, &sps, &why)) << sps.width;
+
+  SpsSpec tallest;
+  tallest.frame_mbs_only = false;
+  tallest.height_units_minus1 = 134217726u;
+  ASSERT_TRUE(ParseSps(tallest, &sps, &why)) << why;
+  EXPECT_EQ(sps.height, 4294967264u);
+  SpsSpec too_tall = tallest;
+  too_tall.height_units_minus1 = 134217727u;
+  EXPECT_FALSE(ParseSps(too_tall, &sps, &why));
+  EXPECT_NE(why.find("32 bits"), std::string::npos) << why;
+  SpsSpec absurd_tall = tallest;
+  absurd_tall.frame_mbs_only = true;
+  absurd_tall.height_units_minus1 = 4294967294u;
+  EXPECT_FALSE(ParseSps(absurd_tall, &sps, &why)) << sps.height;
 }
 
 // testsrc 64x48, 12 frames, High, GOP 5, no B-frames, SPS and PPS before every IDR, no AUD.

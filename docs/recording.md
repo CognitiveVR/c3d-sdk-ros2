@@ -293,6 +293,38 @@ ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
   report line shows `DROPPED=` with the count, and the node warns. One published while the node is
   inactive is lost uncounted; see [Deactivate is the kill switch](sessions.md#deactivate-is-the-kill-switch).
 
+#### A publisher built against another version
+
+A node that publishes `Event` has to be built against the `cognitive3d_ros_msgs` installed with the
+node, and a Python publisher has to run where that package is installed. `Event` changed in 3.0.0,
+and a publisher built against an earlier one sends a type with the same name and a different
+definition. What then happens to its events depends on the RMW, and none of them reports it:
+
+| RMW | an older publisher's events | a newer publisher's events, to an older node |
+| -- | -- | -- |
+| Fast DDS, the default | lost | recorded |
+| Cyclone DDS | recorded, without the fields the publisher's version lacks (`frame_id` and `point` from 2.0.0) | recorded |
+| Zenoh (measured on Jazzy) | lost: the two never connect | lost |
+
+The node looks for such a publisher itself and warns for each one it finds, naming its node: once
+per session, and once when the node activates if the publisher is already there. It counts them in
+the session's `c3d.event_publishers_mismatched` and as `EVENT_PUBLISHERS_MISMATCHED=` on the report
+line. Rebuild the publisher against the
+`cognitive3d_ros_msgs` installed with the node, or for a Python publisher install that package where
+it runs. A publisher newer than the node needs the node upgraded instead.
+
+- On Jazzy the node reads the type hash every publisher carries on the ROS graph, on each discovery
+  tick (`discovery_period_s`) and when a session starts. It finds an older or a newer publisher
+  before it publishes anything, on any RMW that fills the hash in. Fast DDS, Cyclone DDS and Zenoh
+  do.
+- On Humble the graph carries no type hash. The node takes the topic's messages a second time as
+  bytes and finds a publisher by its first message that does not read as the node's `Event`. It
+  finds an older publisher, whose message is too short to read; a newer one is not looked for. A
+  publisher that has published nothing yet is not found, nor is one whose messages never reach the
+  node. On Cyclone DDS the graph may not name the node, and the warning says so.
+- `StartSession` and `EndSession` are not checked: no ROS 2 API lists a service's callers with their
+  type hashes. Neither has changed since 1.0.0.
+
 #### Placing an event at a frame
 
 Where the robot is, is not always where an event happened: a grasp happens at the gripper, and a
@@ -558,6 +590,7 @@ counts in none of the restart series.
 | `c3d.events_suppressed` | events discarded by the rate cap | this session |
 | `c3d.event_properties_dropped` | event properties dropped because their key was in `c3d.` | this session |
 | `c3d.event_position_fallbacks` | published events placed where the robot is because their `frame_id` did not resolve or its transform had stopped advancing for longer than `event_frame_stale_after_s`, their `point` was not a finite number, or they gave a `point` without a `frame_id`, and diagnostics events placed where the robot is because the frame `diagnostics_frames` gives them could not be placed for the same reasons; only once an event in the session sets `frame_id` or `point`, or is placed by `diagnostics_frames` | this session |
+| `c3d.event_publishers_mismatched` | publishers on `~/events` found built against another `cognitive3d_ros_msgs`, each counted once; only once one is found. See [A publisher built against another version](#a-publisher-built-against-another-version) | this session |
 | `c3d.gaze_frame_failures` | samples whose `gaze_frame` did not resolve; only with `gaze_frame` set | this session |
 | `c3d.pose.samples`, `c3d.pose.held_frames` | with `pose.enabled` only: [pose stream](pose.md) samples, and joint values held for a frame tf could not look up | this session |
 | `c3d.camera.<name>.*`, `c3d.lidar.<name>.*` | per camera and lidar: frames or scans, bytes, pose failures, refusals and drops; see [Camera and lidar](camera-and-lidar.md) | this session, except the three series below |

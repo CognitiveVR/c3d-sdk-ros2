@@ -262,7 +262,7 @@ and activates it. [Running in a container or under systemd](sessions.md#running-
 covers stopping the node cleanly and running it under systemd.
 
 ```bash
-docker run --rm --init --network=host --ipc=host \
+docker run --rm --init --stop-signal SIGINT --network=host --ipc=host \
   -e C3D_APPLICATION_API_KEY -e ROS_DOMAIN_ID \
   -v cognitive3d-spool:/var/lib/cognitive3d \
   -v "$HOME/cognitive3d/params.yaml:/params.yaml:ro" \
@@ -271,6 +271,10 @@ docker run --rm --init --network=host --ipc=host \
 ```
 
 This example assumes `params.yaml` sets `spool_dir: /var/lib/cognitive3d`.
+
+`--stop-signal SIGINT` is what lets `docker stop` end the session in order: `ros2 launch` does not
+pass SIGTERM on to the node it started, so with Docker's default stop signal the node is killed
+without ending its session. In an image, `STOPSIGNAL SIGINT` does the same.
 
 On a robot whose whole ROS stack is one container that you can reach only with `docker exec`, and
 cannot recreate with a volume or another entrypoint, install the packages inside that container and

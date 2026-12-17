@@ -21,6 +21,7 @@ cognitive3d_ros_nav2/  optional: the Nav2 behavior tree translator and its node 
 tools/                 test harnesses, the onboarding tools, the session verifiers, release tooling
 docker/                the test image every build and test runs in
 docs/                  the integrator documentation
+docs/design/           design notes for the maintainers: plans, not documentation of what ships
 ```
 
 ## The core/ rule

@@ -17,7 +17,8 @@
 #
 # Last, events published with a `frame_id` and a `point`, and diagnostics events `diagnostics_frames`
 # places at a frame, under `unity`, checked against the static frame the pass published
-# (tools/event_frame_params.yaml).
+# (tools/event_frame_params.yaml), and a publisher built against the 2.0.0 Event, which the node
+# must name and count.
 #
 # The script is its own container entry point: the outer half resolves the same
 # image tools/build_and_test.sh uses and re-runs this file inside it with
@@ -93,6 +94,49 @@ touch /tmp/ws/src/tools/COLCON_IGNORE
 cd /tmp/ws
 colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release > "$LOGS/build.log" 2>&1 || {
   echo "workspace build failed"; tail -40 "$LOGS/build.log"; exit 1; }
+
+# cognitive3d_ros_msgs as 2.0.0 defined Event, in a workspace of its own, for the event pass's
+# publisher built against another version. Fields only: a type hash covers the fields' names and
+# types and none of the comments, so these four lines hash exactly as the 2.0.0 package's
+# Event.msg does, which the pass checks against the hash 2.0.0 shipped with. Built on /opt/ros
+# alone, so nothing of this workspace's 3.0.0 package is in it.
+echo "=== building cognitive3d_ros_msgs with the 2.0.0 Event ==="
+mkdir -p /tmp/ws_msgs_2_0_0/src/cognitive3d_ros_msgs/msg
+cat > /tmp/ws_msgs_2_0_0/src/cognitive3d_ros_msgs/msg/Event.msg <<'MSG'
+string name
+string properties_json
+string dynamic_object_id
+builtin_interfaces/Time stamp
+MSG
+cat > /tmp/ws_msgs_2_0_0/src/cognitive3d_ros_msgs/package.xml <<'XML'
+<?xml version="1.0"?>
+<package format="3">
+  <name>cognitive3d_ros_msgs</name>
+  <version>2.0.0</version>
+  <description>The 2.0.0 Event, for the synthetic tier only.</description>
+  <maintainer email="support@cognitive3d.com">Cognitive3D</maintainer>
+  <license>LicenseRef-Cognitive3D-SDK</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>rosidl_default_generators</buildtool_depend>
+  <depend>builtin_interfaces</depend>
+  <exec_depend>rosidl_default_runtime</exec_depend>
+  <member_of_group>rosidl_interface_packages</member_of_group>
+  <export><build_type>ament_cmake</build_type></export>
+</package>
+XML
+cat > /tmp/ws_msgs_2_0_0/src/cognitive3d_ros_msgs/CMakeLists.txt <<'CMAKE'
+cmake_minimum_required(VERSION 3.16)
+project(cognitive3d_ros_msgs)
+find_package(ament_cmake REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+find_package(builtin_interfaces REQUIRED)
+rosidl_generate_interfaces(${PROJECT_NAME} msg/Event.msg DEPENDENCIES builtin_interfaces)
+ament_export_dependencies(rosidl_default_runtime)
+ament_package()
+CMAKE
+(cd /tmp/ws_msgs_2_0_0 && colcon build > "$LOGS/build_msgs_2_0_0.log" 2>&1) || {
+  echo "the 2.0.0 message build failed"; tail -40 "$LOGS/build_msgs_2_0_0.log"; exit 1; }
+
 set +u
 source /tmp/ws/install/setup.bash
 set -u
@@ -1201,6 +1245,34 @@ rclpy.shutdown()
 PY
   cat "$LOGS/event-publisher.log"
   head -3 "$LOGS/event-tf_publisher.log"
+  echo "--- publishing from a node built against the 2.0.0 Event"
+  # In an environment of its own, with the 2.0.0 package on /opt/ros and nothing of this
+  # workspace's, as on a robot whose mission node was never rebuilt.
+  env -i HOME="$HOME" PATH=/usr/sbin:/usr/bin:/sbin:/bin ROS_DOMAIN_ID="$ROS_DOMAIN_ID" \
+    ROS_AUTOMATIC_DISCOVERY_RANGE="$ROS_AUTOMATIC_DISCOVERY_RANGE" bash -c '
+      set +u; source /opt/ros/jazzy/setup.bash; source /tmp/ws_msgs_2_0_0/install/setup.bash
+      timeout 30 python3 -' > "$LOGS/event-publisher-2_0_0.log" 2>&1 <<'PY' || echo "  (failed)"
+import time
+
+import rclpy
+from cognitive3d_ros_msgs.msg import Event
+
+rclpy.init()
+node = rclpy.create_node('event_publisher_2_0_0')
+events = node.create_publisher(Event, '/cognitive3d/events', 100)
+print('Event fields:', list(Event.get_fields_and_field_types()), flush=True)
+deadline = time.monotonic() + 4.0
+count = 0
+while time.monotonic() < deadline:
+    events.publish(Event(name='test.from_2_0_0'))
+    count += 1
+    rclpy.spin_once(node, timeout_sec=0.5)
+print(f'published {count} events, /cognitive3d/events matched {events.get_subscription_count()}',
+      flush=True)
+node.destroy_node()
+rclpy.shutdown()
+PY
+  cat "$LOGS/event-publisher-2_0_0.log"
   # Past a report period, so the fallback series is recorded after every event arrived.
   echo "--- recording"; sleep 4
   echo "--- deactivate"; timeout 30 ros2 lifecycle set /cognitive3d deactivate
@@ -1331,6 +1403,21 @@ check("frame_id 'stopping_fixture' has had no new transform in 'map'" in node_lo
 check("frame_id 'no_such_frame' does not resolve in 'map'" in node_log,
       'the node warns that the unknown frame does not resolve, naming it')
 check('is not a finite number' in node_log, 'the node warns about the NaN point')
+
+# The publisher built against 2.0.0: named, its 2.0.0 hash quoted, counted once. Its events reach
+# nothing under Fast DDS, this tier's RMW, which is why the warning is the point.
+EVENT_HASH_2_0_0 = 'RIHS01_afb8e299d6ab4eb601b891f7d9d04bdbc09a8bcf16c40d3aed948488b93fa0bc'
+warnings = [l for l in node_log.splitlines()
+            if 'different version of cognitive3d_ros_msgs' in l]
+check(len(warnings) == 1 and '(/event_publisher_2_0_0)' in warnings[0],
+      f'the node warns once about the 2.0.0 publisher, naming its node: {warnings}')
+check(any(f'its Event type hash is {EVENT_HASH_2_0_0}' in l for l in warnings),
+      'the warning quotes the type hash 2.0.0 shipped with, so the publisher was the 2.0.0 Event')
+mismatched = [s for body in bodies('sensors') for series in body.get('data', [])
+              if series['name'] == 'c3d.event_publishers_mismatched' for s in series['data']]
+last = max(mismatched, key=lambda s: s[0])[1] if mismatched else None
+check(last == 1, f'c3d.event_publishers_mismatched ends at 1, the one publisher: {last}')
+print(f'  info the 2.0.0 publisher\'s events recorded: {len(by_name.get("test.from_2_0_0", []))}')
 check("diagnostics_frames frame 'no_such_frame' does not resolve in 'map'" in node_log,
       'the node warns that the elbow status\'s frame does not resolve, naming it as a '
       'diagnostics_frames frame')
