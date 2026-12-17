@@ -133,6 +133,17 @@ The packages require one another at exactly the same version. To upgrade, run th
 with the new `SDK_VERSION`, for every package the robot has. Given only some of them, apt offers to
 remove the package left at the old version rather than mix two releases.
 
+A major release can change the `Event` message, as 3.0.0 did. After such an upgrade, a node that
+publishes `Event` and was built or run against the older `cognitive3d_ros_msgs` loses its events
+(Fast DDS, the default RMW), has them recorded without the new fields (Cyclone DDS), or never
+connects (Zenoh, measured on Jazzy, where a newer publisher does not reach an older node either).
+Install the new `cognitive3d_ros_msgs` on every machine whose nodes publish `Event`, rebuild the
+compiled publishers against it, and restart them; a Python publisher needs no code change. The
+node warns about each such publisher it finds; on Humble it finds one only once one of its
+messages reaches the node. See
+[A publisher built against another version](recording.md#a-publisher-built-against-another-version),
+and each release's migration steps in the [Changelog](../CHANGELOG.md).
+
 ### How much it installs
 
 Almost all of the install is OpenCV. `cognitive3d_ros` depends on `cv_bridge`, and `cv_bridge`

@@ -68,6 +68,7 @@ refuses configure, and `ros2 param set` of it is rejected. The node does not dec
 | `C3D_DATA_HOST`, `C3D_API_HOST` | node, `doctor`, tools | For a Cognitive3D stack other than production, such as one Cognitive3D runs for you. Set both or neither, as bare host names with an optional port: `data.<your-stack>` and `api.<your-stack>`, with no scheme or path. One without the other, an empty one, or either beside `C3D_ENVIRONMENT` refuses configure. Unset, the hosts are production. |
 | `C3D_PROJECT_ID` | `doctor`, tools | Your project's id. Lets `doctor` check that the application key belongs to it. The verifiers and `fetch_application_key.py` require it. |
 | `C3D_ORG_API_KEY` | `doctor`, tools | An organization key. Lets `doctor` ask the platform about your project; the verifiers and `fetch_application_key.py` require it. The node never reads it. |
+| `C3D_DOCTOR_H264_SAMPLE_S` | `doctor` | How long `doctor` samples a camera in mode `h264`, in seconds from 1 to 120; 15 by default. Sampling stops sooner once every h264 camera has closed two GOPs. See [Doctor and verification](doctor-and-verification.md). |
 | `XDG_STATE_HOME`, `HOME` | node | Locate the default [`spool_dir`](#the-spool). |
 
 The node discovers topics on its ROS domain. To keep two robots on one network apart, give each its
