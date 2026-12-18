@@ -995,11 +995,11 @@ TEST_F(EventPropertyPointTest, APointThatCannotBeHonouredIsLeftOutCountedAndTheE
               R"({"lost.x_meters":5.0,"attempt":1})");
   // Two points and one name: which name goes with which point is not said, so neither is read.
   PublishWith("test.unpaired", {{"first", "map", 1.0, 0.0, 0.0}, {"second", "map", 2.0, 0.0, 0.0}},
-              R"({"attempt":3})", /*names_to_send=*/1);
+              R"({"attempt":3,"first.x_meters":7.0})", /*names_to_send=*/1);
   // Ten on one event: the first eight are read.
   std::vector<Named> many;
   for (int i = 0; i < 10; ++i) many.push_back({"p" + std::to_string(i), "map", 1.0 * i, 0.0, 0.0});
-  PublishWith("test.many", many);
+  PublishWith("test.many", many, R"({"p9.x_meters":3.0})");
   SpinFor(6.0);
   auto ended = End("done");
   ASSERT_NE(ended, nullptr);
@@ -1017,6 +1017,8 @@ TEST_F(EventPropertyPointTest, APointThatCannotBeHonouredIsLeftOutCountedAndTheE
   const auto many_properties = PropertiesOf("test.many");
   ExpectProperty(many_properties, "p7.z_meters", 7.0);
   EXPECT_FALSE(many_properties.contains("p8.z_meters")) << many_properties.dump();
+  EXPECT_FALSE(many_properties.contains("p9.x_meters"))
+      << "the publisher's own number stayed under a point's name: " << many_properties.dump();
   // 6 on the first event, 2 on the second, 2 on the third.
   EXPECT_EQ(LastSensorValue("c3d.event_property_points_dropped"), 10.0);
 }

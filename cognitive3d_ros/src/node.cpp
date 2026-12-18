@@ -2777,6 +2777,20 @@ void Cognitive3DNode::AddEventPropertyPoints(const cognitive3d_ros_msgs::msg::Ev
                              .c_str());
   };
 
+  // The three keys of every name given are that point's from here, whether or not it can be read,
+  // is paired or is past the bound: a publisher's own number left under one of them would be read
+  // as the scene's axes.
+  for (const std::string& name : message.property_point_names) {
+    if (name.empty() || InSdkNamespace(name + ".")) continue;
+    const std::string keys[] = {name + ".x_meters", name + ".y_meters", name + ".z_meters"};
+    properties->erase(std::remove_if(properties->begin(), properties->end(),
+                                     [&keys](const auto& kv) {
+                                       return std::find(std::begin(keys), std::end(keys),
+                                                        kv.first) != std::end(keys);
+                                     }),
+                      properties->end());
+  }
+
   // Which name goes with which point is the whole meaning, and two lists of different lengths
   // do not say.
   if (named != given) {
@@ -2811,18 +2825,10 @@ void Cognitive3DNode::AddEventPropertyPoints(const cognitive3d_ros_msgs::msg::Ev
       continue;
     }
     if (!names.insert(name).second) {
-      dropped(1, "property point '" + name + "' is named twice, and the first one is kept");
+      dropped(1, "property point '" + name + "' is named twice on this event, and only the "
+                     "first is read");
       continue;
     }
-    // The three keys are this point's from here, whether or not it can be read: a publisher's own
-    // number left under one of them would be read as the scene's axes.
-    const std::string keys[] = {name + ".x_meters", name + ".y_meters", name + ".z_meters"};
-    properties->erase(std::remove_if(properties->begin(), properties->end(),
-                                     [&keys](const auto& kv) {
-                                       return std::find(std::begin(keys), std::end(keys),
-                                                        kv.first) != std::end(keys);
-                                     }),
-                      properties->end());
     if (frame.empty()) {
       dropped(1, "property point '" + name + "' names no frame in its header to read it in");
       continue;
@@ -2847,9 +2853,9 @@ void Cognitive3DNode::AddEventPropertyPoints(const cognitive3d_ros_msgs::msg::Ev
     }
     // Through the one conversion the event's own position takes, so the two are in one space.
     const c3d::Vec3 scene = ConvertPosition(in_reference, runner_->convention());
-    properties->emplace_back(keys[0], scene.x);
-    properties->emplace_back(keys[1], scene.y);
-    properties->emplace_back(keys[2], scene.z);
+    properties->emplace_back(name + ".x_meters", scene.x);
+    properties->emplace_back(name + ".y_meters", scene.y);
+    properties->emplace_back(name + ".z_meters", scene.z);
   }
 }
 

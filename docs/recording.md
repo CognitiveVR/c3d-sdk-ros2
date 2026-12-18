@@ -375,7 +375,7 @@ ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
 - The three property names belong to the point. A property of one of those names in
   `properties_json` is removed, whether or not the point could be read.
 - A point is left out, and the event recorded without it, when its name is empty, is `c3d` or
-  begins `c3d.`, or was already used on this event (the first is kept), when its header names no
+  begins `c3d.`, or was already used on this event (only the first is read), when its header names no
   frame, when the frame does not resolve or its transform has stopped
   advancing, or when it is not a finite number. Every point is left out when the two lists differ
   in length, and so is each one past the eighth. Each point left out is counted in

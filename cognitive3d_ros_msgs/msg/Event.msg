@@ -79,13 +79,16 @@ geometry_msgs/Point point
 # when the node receives the event; the header's stamp is not read.
 #
 # A point is left out, and the event recorded without it, when its name is
-# empty, is `c3d` or begins `c3d.`, or was already used on this event (the first
-# is kept), when its header names no frame, when the frame does not resolve or
+# empty, is `c3d` or begins `c3d.`, or was already used on this event (only the
+# first is read), when its header names no frame, when the frame does not resolve or
 # its transform has stopped advancing, or when the point is not finite. So is
 # every point when the two lists differ in length, and each one past the
 # eighth. Every point left out is counted in the session's
 # `c3d.event_property_points_dropped` and warned about. The three property names
 # belong to the point: a property of one of those names in `properties_json` is
-# removed, whether or not the point could be read.
+# removed, whether or not the point could be read. The check for a transform
+# that has stopped covers at most 32 moving frames at once, and a property
+# point's frame never takes the place of one an event is placed at: with the 32
+# in use, it is read without the check.
 string[] property_point_names
 geometry_msgs/PointStamped[] property_points
