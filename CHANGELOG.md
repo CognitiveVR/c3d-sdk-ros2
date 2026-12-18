@@ -8,6 +8,37 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
+### Added
+
+- The `~/set_session_properties` service (`cognitive3d_ros_msgs/srv/SetSessionProperties`) sets
+  session properties on the running session, for what is known only once it is under way. Its
+  `properties_json` is read as `~/start_session`'s is; a request that is refused sets nothing; and
+  the properties belong to that session alone. See
+  [Setting properties on a running session](docs/sessions.md#setting-properties-on-a-running-session).
+- The direction of travel, beside the speeds that drop it. A velocity command topic also records
+  `cmd.linear_x_meters_per_second`, the command's linear x with its sign, so a command to back up is
+  negative; an odometry topic also records `odom.linear_x_meters_per_second`. Both record the
+  sideways component, `cmd.linear_y_meters_per_second` and `odom.linear_y_meters_per_second`, from
+  the first recorded sample whose y is not zero. `cmd.linear_meters_per_second` and `odom.speed` are
+  unchanged, and still never negative. See [Velocity commands](docs/recording.md#velocity-commands).
+- `cognitive3d_ros_msgs/msg/Event` has two optional fields, `property_point_names` and
+  `property_points`: places an event is about, each given in a tf frame of its own and recorded as
+  the properties `<name>.x_meters`, `<name>.y_meters` and `<name>.z_meters` in the scene's axes,
+  where a number written into `properties_json` stays in its publisher's. A point that cannot be
+  read is left out, counted in the new `c3d.event_property_points_dropped` series and warned about;
+  the event is recorded either way. See the BREAKING entry under Changed, and
+  [Positions in an event's properties](docs/recording.md#positions-in-an-events-properties).
+
+### Changed
+
+- **BREAKING:** `cognitive3d_ros_msgs/msg/Event` has a new definition and type hash (the optional
+  `property_point_names` and `property_points` fields), so none of the events of a publisher built
+  against an earlier release arrive: on Jazzy it does not connect to this node, and on Humble,
+  which matches by type name alone, each of its messages fails to deserialize. Migrate: install the
+  `cognitive3d_ros_msgs`, `cognitive3d_ros` and `cognitive3d_ros_nav2` debs from one release
+  together, and rebuild every compiled publisher of `Event` against the new `cognitive3d_ros_msgs`.
+  A publisher that sets neither field records exactly what it did.
+
 ## [3.0.0] - 2026-12-09
 
 A major release: `cognitive3d_ros_msgs/msg/Event` has a new definition and type hash, so every

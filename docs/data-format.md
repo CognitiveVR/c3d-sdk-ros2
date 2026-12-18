@@ -173,8 +173,9 @@ Some properties are present only when a feature is on:
 | `c3d.multiplayer.lobbyId` | `lobby_id` is set | The lobby id, trimmed. Empty after a mid-session clear. See [Multiplayer lobbies](sessions.md#multiplayer-lobbies) |
 | `c3d.replay.gaze.showVector` | `replay_gaze_show_vector` is `false`, or was set back to `true` mid-session | A boolean. `false`: Session Replay does not draw the session's gaze ray, though a viewer can still turn it on. See [Hiding the gaze ray in Session Replay](sessions.md#hiding-the-gaze-ray-in-session-replay) |
 
-Your own `session_properties` and the `properties_json` of `~/start_session` are stored beside
-these, typed as numbers, booleans or strings.
+Your own `session_properties`, the `properties_json` of `~/start_session` and what
+`~/set_session_properties` sets on a running session are stored beside these, typed as numbers,
+booleans or strings.
 
 ### Described sensors
 

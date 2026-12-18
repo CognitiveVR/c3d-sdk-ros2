@@ -24,6 +24,8 @@
 #include "c3d/wall_clock.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <set>
 #include <cctype>
 #include <chrono>
 #include <cstdarg>
@@ -98,6 +100,9 @@ bool NamesARemoteVariable(const std::string& key) {
 constexpr const char* kSdkPropertyPrefix = "c3d.";
 
 bool InSdkNamespace(const std::string& key) { return key.rfind(kSdkPropertyPrefix, 0) == 0; }
+
+// How many of an event's `property_points` are read. Past it they are left out and counted.
+constexpr std::size_t kMaxEventPropertyPoints = 8;
 
 // Whether a consumer-supplied session property would replace one the SDK owns. The arms are the
 // consumer's to supply while the node fetches none itself.
@@ -1813,6 +1818,14 @@ LifecycleNodeInterface::CallbackReturn Cognitive3DNode::on_configure(
         OnEndSessionRequest(request, response);
       },
       ServiceQos(), callback_group_);
+  set_session_properties_srv_ =
+      create_service<cognitive3d_ros_msgs::srv::SetSessionProperties>(
+          "~/set_session_properties",
+          [this](const std::shared_ptr<cognitive3d_ros_msgs::srv::SetSessionProperties::Request>
+                     request,
+                 std::shared_ptr<cognitive3d_ros_msgs::srv::SetSessionProperties::Response>
+                     response) { OnSetSessionPropertiesRequest(request, response); },
+          ServiceQos(), callback_group_);
 
   // Named on every run, because a missing translator has no other symptom than a topic whose
   // report line reads `no-xlat` -- which is also what an allowlisted topic nobody wrote a
@@ -2160,6 +2173,8 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
   warned_event_property_keys_.clear();
   event_position_requests_ = 0;
   event_position_fallbacks_ = 0;
+  event_property_points_requested_ = 0;
+  event_property_points_dropped_ = 0;
   // Per session like every translator: the `seq` each sensor stamps its records
   // with counts from the session start, and a counter carried across a boundary
   // would put session N+1's first frame at seq 400.
@@ -2737,9 +2752,111 @@ void Cognitive3DNode::OnEvent(const cognitive3d_ros_msgs::msg::Event::SharedPtr 
     position = c3d::Vec3{};
     properties.emplace_back("c3d.position_unknown", true);
   }
+  AddEventPropertyPoints(*message, &properties);
   runner_->RecordEventAt(wire_time, message->name, position, properties,
                          message->dynamic_object_id);
   ++events_recorded_;
+}
+
+void Cognitive3DNode::AddEventPropertyPoints(const cognitive3d_ros_msgs::msg::Event& message,
+                                             c3d::Properties* properties) {
+  const std::size_t named = message.property_point_names.size();
+  const std::size_t given = message.property_points.size();
+  if (named == 0 && given == 0) return;
+  event_property_points_requested_ += std::max(named, given);
+
+  // At most every 10 seconds, whatever the reason: the count is in the session either way.
+  const auto dropped = [this, &message](std::size_t count, const std::string& why) {
+    event_property_points_dropped_ += count;
+    RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 10000, "%s",
+                         Printf("event '%s': %s; the event is recorded without %s (%llu point(s) "
+                                "left out this session, counted in "
+                                "c3d.event_property_points_dropped)",
+                                message.name.c_str(), why.c_str(), count == 1 ? "it" : "them",
+                                static_cast<unsigned long long>(event_property_points_dropped_))
+                             .c_str());
+  };
+
+  // The three keys of every name given are that point's from here, whether or not it can be read,
+  // is paired or is past the bound: a publisher's own number left under one of them would be read
+  // as the scene's axes.
+  for (const std::string& name : message.property_point_names) {
+    if (name.empty() || InSdkNamespace(name + ".")) continue;
+    const std::string keys[] = {name + ".x_meters", name + ".y_meters", name + ".z_meters"};
+    properties->erase(std::remove_if(properties->begin(), properties->end(),
+                                     [&keys](const auto& kv) {
+                                       return std::find(std::begin(keys), std::end(keys),
+                                                        kv.first) != std::end(keys);
+                                     }),
+                      properties->end());
+  }
+
+  // Which name goes with which point is the whole meaning, and two lists of different lengths
+  // do not say.
+  if (named != given) {
+    dropped(std::max(named, given),
+            "property_point_names has " + std::to_string(named) + " entr" +
+                (named == 1 ? "y" : "ies") + " and property_points has " + std::to_string(given));
+    return;
+  }
+  // Bounded, as everything a publisher can lengthen is: each point is a tf lookup inside the
+  // node's one callback group, and three properties on the wire.
+  const std::size_t taken = std::min(named, kMaxEventPropertyPoints);
+  if (named > taken) {
+    dropped(named - taken, "it carries " + std::to_string(named) + " property points, more than " +
+                               std::to_string(kMaxEventPropertyPoints));
+  }
+
+  const rclcpp::Time now = get_clock()->now();
+  std::set<std::string> names;
+  for (std::size_t i = 0; i < taken; ++i) {
+    const std::string& name = message.property_point_names[i];
+    const std::string& frame = message.property_points[i].header.frame_id;
+    const auto& point = message.property_points[i].point;
+    if (name.empty()) {
+      dropped(1, "property point " + std::to_string(i) + " has no name");
+      continue;
+    }
+    // The keys it would be recorded under are tested, not the name: a point named `c3d` alone is
+    // `c3d.x_meters`.
+    if (InSdkNamespace(name + ".")) {
+      dropped(1, "property point '" + name + "' is named in c3d., where event properties are "
+                     "the SDK's");
+      continue;
+    }
+    if (!names.insert(name).second) {
+      dropped(1, "property point '" + name + "' is named twice on this event, and only the "
+                     "first is read");
+      continue;
+    }
+    if (frame.empty()) {
+      dropped(1, "property point '" + name + "' names no frame in its header to read it in");
+      continue;
+    }
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) {
+      dropped(1, "property point '" + name + "' in '" + frame + "' is not a finite number");
+      continue;
+    }
+    c3d::Vec3 in_reference;
+    double stale_for_s = 0.0;
+    if (pose_sampler_ == nullptr ||
+        !pose_sampler_->LookupEventPoint(frame, c3d::Vec3{point.x, point.y, point.z}, now,
+                                         &in_reference, &stale_for_s,
+                                         /*may_forget=*/false)) {
+      dropped(1, stale_for_s > 0.0
+                     ? Printf("the frame '%s' of property point '%s' has had no new transform "
+                              "for %.1fs, more than event_frame_stale_after_s",
+                              frame.c_str(), name.c_str(), stale_for_s)
+                     : "the frame '" + frame + "' of property point '" + name +
+                           "' does not resolve in the session's reference frame");
+      continue;
+    }
+    // Through the one conversion the event's own position takes, so the two are in one space.
+    const c3d::Vec3 scene = ConvertPosition(in_reference, runner_->convention());
+    properties->emplace_back(name + ".x_meters", scene.x);
+    properties->emplace_back(name + ".y_meters", scene.y);
+    properties->emplace_back(name + ".z_meters", scene.z);
+  }
 }
 
 bool Cognitive3DNode::PlaceEventAtFrame(const std::string& event_name, bool from_diagnostics,
@@ -2789,6 +2906,49 @@ bool Cognitive3DNode::PlaceEventAtFrame(const std::string& event_name, bool from
                      static_cast<unsigned long long>(event_position_fallbacks_))
                   .c_str());
   return false;
+}
+
+void Cognitive3DNode::OnSetSessionPropertiesRequest(
+    const std::shared_ptr<cognitive3d_ros_msgs::srv::SetSessionProperties::Request> request,
+    std::shared_ptr<cognitive3d_ros_msgs::srv::SetSessionProperties::Response> response) {
+  response->ok = false;
+  if (runner_ == nullptr || !runner_->active() || runner_->session() == nullptr) {
+    response->message = "no session is running, so nothing was set: start one first, with "
+                        "~/start_session or by activating the node with auto_start_session";
+    return;
+  }
+  response->session_id = runner_->session()->session_id();
+
+  // All of it or none of it: a request applied up to its first refused key would leave the
+  // caller to work out which half of what it sent the session now carries.
+  std::string error;
+  c3d::Properties requested;
+  if (!c3d::ParsePropertiesJson(request->properties_json, &requested, &error)) {
+    response->message = "properties_json was rejected, so nothing was set: " + error;
+    RCLCPP_WARN(get_logger(), "~/set_session_properties: %s", response->message.c_str());
+    return;
+  }
+  if (requested.empty()) {
+    response->message = "properties_json names no property, so nothing was set: send a flat JSON "
+                        "object such as {\"goals_reached\":3}";
+    return;
+  }
+  const bool fetches_arms = RemoteVariablesFetchEnabled();
+  for (const auto& kv : requested) {
+    if (!NamesAnSdkSessionProperty(kv.first, fetches_arms)) continue;
+    response->message = SdkKeyRefusal("properties_json", kv.first) + ", so nothing was set";
+    RCLCPP_WARN(get_logger(), "~/set_session_properties: %s", response->message.c_str());
+    return;
+  }
+
+  // Set on the session and nowhere else. The request `~/start_session` remembers is what a
+  // restart after a backward clock jump reproduces, and what a run turned out to be is not a
+  // fact about the run that follows it.
+  for (const auto& kv : requested) runner_->session()->SetProperty(kv.first, kv.second);
+  response->ok = true;
+  RCLCPP_INFO(get_logger(), "session %s: %zu propert%s set by ~/set_session_properties",
+              response->session_id.c_str(), requested.size(),
+              requested.size() == 1 ? "y" : "ies");
 }
 
 void Cognitive3DNode::OnEndSessionRequest(
@@ -3710,6 +3870,10 @@ void Cognitive3DNode::RecordSelfTelemetry(double wire_time) {
   if (event_position_requests_ > 0) {
     session->RecordSensor("c3d.event_position_fallbacks", wire_time,
                           static_cast<double>(event_position_fallbacks_));
+  }
+  if (event_property_points_requested_ > 0) {
+    session->RecordSensor("c3d.event_property_points_dropped", wire_time,
+                          static_cast<double>(event_property_points_dropped_));
   }
   if (pose_sampler_) {
     session->RecordSensor("c3d.localisation_jumps", wire_time,

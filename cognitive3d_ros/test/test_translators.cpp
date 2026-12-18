@@ -528,6 +528,35 @@ TEST_F(TranslatorTest, OdometryRecordsSpeedNotPose) {
   EXPECT_TRUE(transport_->BodyContains("odom.yaw_rate"));
 }
 
+// `odom.speed` is a magnitude, so a robot backing up reads as one driving forward. The twist is in
+// the robot's own frame: its x, signed, is which.
+TEST_F(TranslatorTest, OdometryRecordsTheSignedForwardSpeedAndLinearYOnceMeasured) {
+  OdometryTranslator t;
+  nav_msgs::msg::Odometry msg;
+  msg.twist.twist.linear.x = -0.2;
+  t.Translate(Serialize(msg), Ctx("/odom", 1000.0), *runner_);
+  Flush();
+  {
+    const auto series = SensorSeriesIn(*transport_);
+    ASSERT_EQ(series.count("odom.speed"), 1u);
+    EXPECT_EQ(series.at("odom.speed"), (std::vector<double>{0.2}));
+    ASSERT_EQ(series.count("odom.linear_x_meters_per_second"), 1u);
+    EXPECT_EQ(series.at("odom.linear_x_meters_per_second"), (std::vector<double>{-0.2}))
+        << "a robot backing up lost its sign";
+    EXPECT_EQ(series.count("odom.linear_y_meters_per_second"), 0u);
+  }
+  msg.twist.twist.linear.y = 0.1;
+  t.Translate(Serialize(msg), Ctx("/odom", 1002.0), *runner_);
+  msg.twist.twist.linear.y = 0.0;
+  t.Translate(Serialize(msg), Ctx("/odom", 1004.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  EXPECT_EQ(series.at("odom.linear_x_meters_per_second"),
+            (std::vector<double>{-0.2, -0.2, -0.2}));
+  ASSERT_EQ(series.count("odom.linear_y_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("odom.linear_y_meters_per_second"), (std::vector<double>{0.1, 0.0}));
+}
+
 // ---------------------------------------------------------------------------
 // Velocity commands
 // ---------------------------------------------------------------------------
@@ -549,6 +578,42 @@ TEST_F(TranslatorTest, ATwistRecordsTheCommandedSpeedInThePlaneAndTheSignedYawRa
   EXPECT_EQ(series.at("cmd.linear_meters_per_second"), (std::vector<double>{5.0}));
   ASSERT_EQ(series.count("cmd.angular_radians_per_second"), 1u);
   EXPECT_EQ(series.at("cmd.angular_radians_per_second"), (std::vector<double>{-0.75}));
+  // The direction the speed drops is beside it, each component with its own sign.
+  ASSERT_EQ(series.count("cmd.linear_x_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_x_meters_per_second"), (std::vector<double>{-3.0}));
+  ASSERT_EQ(series.count("cmd.linear_y_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_y_meters_per_second"), (std::vector<double>{4.0}));
+}
+
+// A base that cannot move sideways is commanded a y of exactly zero, and a series of zeros beside
+// its command would say nothing. Once a topic has commanded a y, a later zero there is a value.
+TEST_F(TranslatorTest, AReversingCommandIsNegativeAndLinearYIsRecordedOnceCommanded) {
+  TwistTranslator t;
+  geometry_msgs::msg::Twist back;
+  back.linear.x = -0.25;
+  t.Translate(Serialize(back), Ctx("/cmd_vel", 1000.0, 1.0), *runner_);
+  Flush();
+  {
+    const auto series = SensorSeriesIn(*transport_);
+    ASSERT_EQ(series.count("cmd.linear_meters_per_second"), 1u);
+    EXPECT_EQ(series.at("cmd.linear_meters_per_second"), (std::vector<double>{0.25}));
+    ASSERT_EQ(series.count("cmd.linear_x_meters_per_second"), 1u);
+    EXPECT_EQ(series.at("cmd.linear_x_meters_per_second"), (std::vector<double>{-0.25}))
+        << "a reversing command lost its sign";
+    EXPECT_EQ(series.count("cmd.linear_y_meters_per_second"), 0u)
+        << "a y of zero was recorded for a topic that never commanded one";
+  }
+  geometry_msgs::msg::Twist strafe;
+  strafe.linear.y = -0.5;
+  t.Translate(Serialize(strafe), Ctx("/cmd_vel", 1002.0, 1.0), *runner_);
+  t.Translate(Serialize(back), Ctx("/cmd_vel", 1004.0, 1.0), *runner_);
+  Flush();
+  const auto series = SensorSeriesIn(*transport_);
+  EXPECT_EQ(series.at("cmd.linear_x_meters_per_second"),
+            (std::vector<double>{-0.25, 0.0, -0.25}));
+  ASSERT_EQ(series.count("cmd.linear_y_meters_per_second"), 1u);
+  EXPECT_EQ(series.at("cmd.linear_y_meters_per_second"), (std::vector<double>{-0.5, 0.0}))
+      << "a zero y after a commanded one is a value, and must be recorded";
 }
 
 TEST_F(TranslatorTest, ATwistStampedRecordsWhatATwistDoes) {

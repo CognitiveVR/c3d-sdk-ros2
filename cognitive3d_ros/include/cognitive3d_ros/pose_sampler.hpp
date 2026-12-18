@@ -347,8 +347,14 @@ class PoseSampler {
   // clock); the caller places the event at the robot instead. For the last, `stale_for_s` says for
   // how long the stamp has stood still; it is 0 on every other answer. Each call is also an
   // observation of the frame for the next (see ObserveEventFrames), which is why it is not const.
+  //
+  // `may_forget` false is for a point that is not an event's own place, such as an event's
+  // property point: its frame is watched while the list has room, and with the list full it is
+  // placed unwatched rather than forgetting a frame an event is placed at. A publisher can name
+  // eight such frames on every event, and a frame forgotten is judged fresh the next time.
   bool LookupEventPoint(const std::string& frame, const c3d::Vec3& point, const rclcpp::Time& now,
-                        c3d::Vec3* position, double* stale_for_s = nullptr);
+                        c3d::Vec3* position, double* stale_for_s = nullptr,
+                        bool may_forget = true);
 
   // Looks up, again, every frame an event has been placed at, so that a frame whose broadcaster
   // stops between two events is seen to stop. The node calls it on every pose sample tick, with

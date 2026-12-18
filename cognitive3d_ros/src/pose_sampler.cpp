@@ -376,7 +376,7 @@ double PoseSampler::ObserveStamp(WatchedEventFrame* watch, const std::string& re
 
 bool PoseSampler::LookupEventPoint(const std::string& frame, const c3d::Vec3& point,
                                    const rclcpp::Time& now, c3d::Vec3* position,
-                                   double* stale_for_s) {
+                                   double* stale_for_s, bool may_forget) {
   if (stale_for_s != nullptr) *stale_for_s = 0.0;
   if (!buffer_ || frame.empty()) return false;
   // A NaN in the point would make the whole position NaN, which the wire cannot carry.
@@ -399,16 +399,22 @@ bool PoseSampler::LookupEventPoint(const std::string& frame, const c3d::Vec3& po
       const std::int64_t now_ns = now.nanoseconds();
       auto watch = std::find_if(event_frames_.begin(), event_frames_.end(),
                                 [&frame](const WatchedEventFrame& w) { return w.frame == frame; });
-      if (watch == event_frames_.end()) {
+      if (watch == event_frames_.end() &&
+          (may_forget || event_frames_.size() < kMaxWatchedEventFrames)) {
         // First seen: nothing to compare the stamp with yet, so it passes and is watched from here.
         AddEventFrameWatch(frame, reference, stamp_ns, now_ns);
         watch = event_frames_.end() - 1;
       }
-      watch->last_named = ++event_frames_named_;
-      const double still_for_s = ObserveStamp(&*watch, reference, stamp_ns, now_ns);
-      if (still_for_s > config_.event_frame_stale_after_s) {
-        if (stale_for_s != nullptr) *stale_for_s = still_for_s;
-        return false;
+      // Unwatched only with the list full and nothing to be forgotten for it: placed as first seen.
+      if (watch != event_frames_.end()) {
+        // Only an event's own place makes a frame the newest: one a property point names must
+        // not outlast the frames events are placed at.
+        if (may_forget) watch->last_named = ++event_frames_named_;
+        const double still_for_s = ObserveStamp(&*watch, reference, stamp_ns, now_ns);
+        if (still_for_s > config_.event_frame_stale_after_s) {
+          if (stale_for_s != nullptr) *stale_for_s = still_for_s;
+          return false;
+        }
       }
     }
     const c3d::Vec3 origin = ToVec3(transform.transform.translation);

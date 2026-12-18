@@ -28,6 +28,7 @@ class OdometryTranslator : public ITranslator {
   double last_x_ = 0.0;
   double last_y_ = 0.0;
   double distance_travelled_ = 0.0;
+  bool sideways_ = false;
 };
 
 }  // namespace cognitive3d_ros
