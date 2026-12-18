@@ -186,7 +186,7 @@ A topic of any other type is subscribed and counted, its line in the periodic re
 
 | message type | records |
 | -- | -- |
-| `nav_msgs/msg/Odometry` | `odom.speed` (meters per second, never negative), `odom.linear_x_meters_per_second` (the robot's forward speed, negative when it backs up), `odom.linear_y_meters_per_second` (its sideways speed, positive to the left, recorded from the first sample that is not zero), `odom.yaw_rate` (radians per second), `odom.distance_travelled` (meters, summed from the pose; a step of 10 meters or more is taken as a reset, not motion) |
+| `nav_msgs/msg/Odometry` | `odom.speed` (meters per second, never negative), `odom.linear_x_meters_per_second` (the robot's forward speed, negative when it backs up), `odom.linear_y_meters_per_second` (its sideways speed, positive to the left, recorded from the first sample where it is not zero), `odom.yaw_rate` (radians per second), `odom.distance_travelled` (meters, summed from the pose; a step of 10 meters or more is taken as a reset, not motion) |
 | `sensor_msgs/msg/Imu` | `imu.roll_degrees`, `imu.pitch_degrees`, `imu.yaw_rate_degrees_per_second`, `imu.acceleration_meters_per_second_squared` (the magnitude, gravity included). An estimate whose covariance marks it absent (REP-145) is skipped, not recorded as zero. The IMU never feeds the pose timeline. |
 | `sensor_msgs/msg/JointState` | `joints.count`, `joints.effort_rms`, `joints.effort_max`, `joints.velocity_max` |
 | `sensor_msgs/msg/LaserScan` | `scan.range_min_meters` and `scan.range_mean_meters` over valid returns, and `scan.valid_fraction`. The ranges themselves are recorded only by a lidar stream. |
@@ -222,9 +222,11 @@ The direction is recorded beside the speed. `cmd.linear_x_meters_per_second` is 
 x with its sign, so a command to back up is negative, and `odom.linear_x_meters_per_second` is the
 same for what the robot did: an odometry twist is in the robot's own frame, where x is forward.
 `cmd.linear_y_meters_per_second` and `odom.linear_y_meters_per_second` are the sideways components,
-positive to the left. Each is recorded from the first message on its topic whose y is not zero, and
-on every sample after it for the rest of the session, so a base that cannot move sideways records no
-series of zeros. A second command topic qualifies these names as it does the others.
+positive to the left. Each is recorded from the first sample whose y is not zero, and on every
+sample after it for the rest of the session, so a base that cannot move sideways records no series
+of zeros. A message the rate drops is not a sample, and starts nothing. For commands that is decided
+for each command topic, and a second command topic qualifies these names as it does the others; every
+odometry topic records the one `odom.*` set, so a y on any of them starts the series for all.
 
 Allowlist the topic the base obeys, the last one in the chain, when you want one command to compare
 with the odometry. A second command topic records under its own name. The first command topic a
@@ -366,11 +368,15 @@ ros2 topic pub --once /cognitive3d/events cognitive3d_ros_msgs/msg/Event \
   axes: the space the event's own position and the pose timeline are in.
 - Each point is read in the tf frame its own header names, looked up as `frame_id` is: in the
   session's reference frame, at the latest transform tf has when the node receives the event, and
-  held to `event_frame_stale_after_s`. The header's stamp is not read.
+  held to `event_frame_stale_after_s`. The header's stamp is not read. The node watches at most 32
+  moving frames for that check, and a property point's frame never takes the place of one an event
+  is placed at: with the 32 in use, it is read without the check.
 - The event itself is placed as before: where the robot is, or at its own `frame_id` and `point`.
-- A property of the same name in `properties_json` is replaced.
-- A point is left out, and the event recorded without it, when its name is empty or in `c3d.`, when
-  its header names no frame, when the frame does not resolve or its transform has stopped
+- The three property names belong to the point. A property of one of those names in
+  `properties_json` is removed, whether or not the point could be read.
+- A point is left out, and the event recorded without it, when its name is empty, is `c3d` or
+  begins `c3d.`, or was already used on this event (the first is kept), when its header names no
+  frame, when the frame does not resolve or its transform has stopped
   advancing, or when it is not a finite number. Every point is left out when the two lists differ
   in length, and so is each one past the eighth. Each point left out is counted in
   `c3d.event_property_points_dropped`, recorded once any event in the session has carried a
@@ -595,7 +601,7 @@ counts in none of the restart series.
 | `c3d.events_suppressed` | events discarded by the rate cap | this session |
 | `c3d.event_properties_dropped` | event properties dropped because their key was in `c3d.` | this session |
 | `c3d.event_position_fallbacks` | published events placed where the robot is because their `frame_id` did not resolve or its transform had stopped advancing for longer than `event_frame_stale_after_s`, their `point` was not a finite number, or they gave a `point` without a `frame_id`, and diagnostics events placed where the robot is because the frame `diagnostics_frames` gives them could not be placed for the same reasons; only once an event in the session sets `frame_id` or `point`, or is placed by `diagnostics_frames` | this session |
-| `c3d.event_property_points_dropped` | property points left out of published events because their name was empty or in `c3d.`, their header named no frame, the frame did not resolve or its transform had stopped advancing for longer than `event_frame_stale_after_s`, the point was not a finite number, the two lists differed in length, or the event carried more than eight; only once an event in the session carries a property point | this session |
+| `c3d.event_property_points_dropped` | property points left out of published events because their name was empty, in `c3d.` or used twice on one event, their header named no frame, the frame did not resolve or its transform had stopped advancing for longer than `event_frame_stale_after_s`, the point was not a finite number, the two lists differed in length, or the event carried more than eight; only once an event in the session carries a property point | this session |
 | `c3d.gaze_frame_failures` | samples whose `gaze_frame` did not resolve; only with `gaze_frame` set | this session |
 | `c3d.pose.samples`, `c3d.pose.held_frames` | with `pose.enabled` only: [pose stream](pose.md) samples, and joint values held for a frame tf could not look up | this session |
 | `c3d.camera.<name>.*`, `c3d.lidar.<name>.*` | per camera and lidar: frames or scans, bytes, pose failures, refusals and drops; see [Camera and lidar](camera-and-lidar.md) | this session, except the three series below |

@@ -980,13 +980,19 @@ TEST_F(EventPropertyPointTest, APointThatCannotBeHonouredIsLeftOutCountedAndTheE
   SpinFor(1.0);
 
   const double nan = std::numeric_limits<double>::quiet_NaN();
-  // Four left out, one kept beside them: a frame that does not resolve, a name of the SDK's, no
-  // frame, and a point that is no number.
-  PublishWith("test.mixed", {{"lost", "plam", 1.0, 0.0, 0.0},
-                             {"c3d.mine", "map", 1.0, 0.0, 0.0},
-                             {"nowhere", "", 1.0, 0.0, 0.0},
-                             {"broken", "map", nan, 0.0, 0.0},
-                             {"kept", "map", 1.0, 0.0, 0.0}});
+  // Six left out, one kept beside them: a frame that does not resolve, two names of the SDK's
+  // (`c3d` alone would be recorded as `c3d.x_meters`), no frame, a point that is no number, and a
+  // name used twice. The publisher's own `lost.x_meters` goes with the point it belonged to: left
+  // in, it would be read as the scene's axes.
+  PublishWith("test.mixed",
+              {{"lost", "plam", 1.0, 0.0, 0.0},
+               {"c3d.mine", "map", 1.0, 0.0, 0.0},
+               {"c3d", "map", 1.0, 0.0, 0.0},
+               {"nowhere", "", 1.0, 0.0, 0.0},
+               {"broken", "map", nan, 0.0, 0.0},
+               {"kept", "map", 1.0, 0.0, 0.0},
+               {"kept", "map", 9.0, 0.0, 0.0}},
+              R"({"lost.x_meters":5.0,"attempt":1})");
   // Two points and one name: which name goes with which point is not said, so neither is read.
   PublishWith("test.unpaired", {{"first", "map", 1.0, 0.0, 0.0}, {"second", "map", 2.0, 0.0, 0.0}},
               R"({"attempt":3})", /*names_to_send=*/1);
@@ -1001,7 +1007,8 @@ TEST_F(EventPropertyPointTest, APointThatCannotBeHonouredIsLeftOutCountedAndTheE
 
   const auto mixed = PropertiesOf("test.mixed");
   ExpectProperty(mixed, "kept.z_meters", 1.0);
-  for (const char* name : {"lost", "c3d.mine", "nowhere", "broken"}) {
+  ExpectProperty(mixed, "attempt", 1.0);
+  for (const char* name : {"lost", "c3d.mine", "c3d", "nowhere", "broken"}) {
     EXPECT_FALSE(mixed.contains(std::string(name) + ".x_meters")) << mixed.dump();
   }
   const auto unpaired = PropertiesOf("test.unpaired");
@@ -1010,8 +1017,8 @@ TEST_F(EventPropertyPointTest, APointThatCannotBeHonouredIsLeftOutCountedAndTheE
   const auto many_properties = PropertiesOf("test.many");
   ExpectProperty(many_properties, "p7.z_meters", 7.0);
   EXPECT_FALSE(many_properties.contains("p8.z_meters")) << many_properties.dump();
-  // 4 on the first event, 2 on the second, 2 on the third.
-  EXPECT_EQ(LastSensorValue("c3d.event_property_points_dropped"), 8.0);
+  // 6 on the first event, 2 on the second, 2 on the third.
+  EXPECT_EQ(LastSensorValue("c3d.event_property_points_dropped"), 10.0);
 }
 
 // A session whose events carry no property points records no series for them.

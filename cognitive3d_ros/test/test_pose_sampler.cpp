@@ -1256,6 +1256,52 @@ TEST_F(PoseSamplerTest, TheWatchedEventFramesAreCappedForgettingTheOneNamedLonge
   EXPECT_EQ(sampler.watched_event_frames(), PoseSampler::kMaxWatchedEventFrames);
 }
 
+// A point that is not an event's own place, such as an event's property point, is watched while
+// there is room and never forgets a frame for it: a publisher can name eight on every event, and a
+// frame forgotten is judged fresh the next time an event is placed at it.
+TEST_F(PoseSamplerTest, APointThatMayNotForgetLeavesTheWatchedEventFramesAlone) {
+  SetChain(100.0, Qxyzw(0, 0, 0, 1));
+  constexpr std::size_t kFrames = PoseSampler::kMaxWatchedEventFrames + 8;
+  for (std::size_t i = 0; i < kFrames; ++i) {
+    buffer_->setTransform(MakeTf("base_link", "f" + std::to_string(i), 0.1, 0.0, 0.0, 0.0),
+                          "test", /*is_static=*/true);
+  }
+  PoseSampler sampler(buffer_, PoseSamplerConfig{});
+  ASSERT_TRUE(sampler.Sample(1000.0, *runner_, nullptr));
+  c3d::Vec3 position{};
+  double stale_for_s = -1.0;
+  const rclcpp::Time start(100, 0, RCL_SYSTEM_TIME);
+  const rclcpp::Time later(110, 0, RCL_SYSTEM_TIME);
+  // One short of full: the first such point is watched, and found stale later like any other.
+  for (std::size_t i = 0; i + 1 < PoseSampler::kMaxWatchedEventFrames; ++i) {
+    ASSERT_TRUE(sampler.LookupEventPoint("f" + std::to_string(i), c3d::Vec3{}, start, &position));
+  }
+  const std::string watched = "f" + std::to_string(PoseSampler::kMaxWatchedEventFrames - 1);
+  ASSERT_TRUE(sampler.LookupEventPoint(watched, c3d::Vec3{}, start, &position, nullptr,
+                                       /*may_forget=*/false));
+  EXPECT_EQ(sampler.watched_event_frames(), PoseSampler::kMaxWatchedEventFrames);
+  // Full: eight more are placed, and nothing is forgotten for them.
+  for (std::size_t i = PoseSampler::kMaxWatchedEventFrames; i < kFrames; ++i) {
+    ASSERT_TRUE(sampler.LookupEventPoint("f" + std::to_string(i), c3d::Vec3{}, start, &position,
+                                         nullptr, /*may_forget=*/false));
+  }
+  EXPECT_EQ(sampler.watched_event_frames(), PoseSampler::kMaxWatchedEventFrames);
+  // 10 s later with the chain still at 100 s: every frame an event was placed at is still stale,
+  // f0, the one named longest ago, included.
+  EXPECT_FALSE(sampler.LookupEventPoint("f0", c3d::Vec3{}, later, &position, &stale_for_s));
+  EXPECT_NEAR(stale_for_s, 10.0, 1e-6);
+  EXPECT_FALSE(sampler.LookupEventPoint(watched, c3d::Vec3{}, later, &position, &stale_for_s,
+                                        /*may_forget=*/false));
+  EXPECT_NEAR(stale_for_s, 10.0, 1e-6);
+  // The frame an event's own place adds is the one that forgets, and what it forgets is the frame
+  // only a point named: no event was ever placed there.
+  ASSERT_TRUE(sampler.LookupEventPoint("f" + std::to_string(kFrames - 1), c3d::Vec3{}, later,
+                                       &position));
+  EXPECT_FALSE(sampler.LookupEventPoint("f0", c3d::Vec3{}, later, &position, &stale_for_s));
+  EXPECT_TRUE(sampler.LookupEventPoint(watched, c3d::Vec3{}, later, &position, &stale_for_s,
+                                       /*may_forget=*/false));
+}
+
 // A point that is not a number is no place: refused, so the caller falls back and counts it, rather
 // than a NaN position reaching the session.
 TEST_F(PoseSamplerTest, AnEventPointThatIsNotFiniteIsRefused) {

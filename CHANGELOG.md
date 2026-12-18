@@ -19,7 +19,7 @@ marks as provisional may change in a minor release, and its entry here says how 
   `cmd.linear_x_meters_per_second`, the command's linear x with its sign, so a command to back up is
   negative; an odometry topic also records `odom.linear_x_meters_per_second`. Both record the
   sideways component, `cmd.linear_y_meters_per_second` and `odom.linear_y_meters_per_second`, from
-  the first message whose y is not zero. `cmd.linear_meters_per_second` and `odom.speed` are
+  the first recorded sample whose y is not zero. `cmd.linear_meters_per_second` and `odom.speed` are
   unchanged, and still never negative. See [Velocity commands](docs/recording.md#velocity-commands).
 - `cognitive3d_ros_msgs/msg/Event` has two optional fields, `property_point_names` and
   `property_points`: places an event is about, each given in a tf frame of its own and recorded as
@@ -32,8 +32,9 @@ marks as provisional may change in a minor release, and its entry here says how 
 ### Changed
 
 - **BREAKING:** `cognitive3d_ros_msgs/msg/Event` has a new definition and type hash (the optional
-  `property_point_names` and `property_points` fields), so a publisher built against an earlier
-  release does not connect to this node, and none of its events arrive. Migrate: install the
+  `property_point_names` and `property_points` fields), so none of the events of a publisher built
+  against an earlier release arrive: on Jazzy it does not connect to this node, and on Humble,
+  which matches by type name alone, each of its messages fails to deserialize. Migrate: install the
   `cognitive3d_ros_msgs`, `cognitive3d_ros` and `cognitive3d_ros_nav2` debs from one release
   together, and rebuild every compiled publisher of `Event` against the new `cognitive3d_ros_msgs`.
   A publisher that sets neither field records exactly what it did.
