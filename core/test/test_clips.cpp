@@ -6,11 +6,13 @@
 #include <kj/io.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <regex>
@@ -618,14 +620,15 @@ TEST_F(ClipSessionTest, APartSentAgainAfterA500IsTheSameBytes) {
   HttpResponse failure;
   failure.status = 500;
   failure.saw_request_time_header = true;
-  bool failed = false;
-  std::mutex mu;
-  transport_->SetResponder([&](const FakeTransport::Request& r) -> std::optional<HttpResponse> {
-    std::lock_guard<std::mutex> lock(mu);
-    if (failed || r.url.find("/v0/capnp/clips/") == std::string::npos) return std::nullopt;
-    failed = true;
-    return failure;
-  });
+  // The session's worker outlives this body, so the responder owns everything it touches.
+  auto failed = std::make_shared<std::atomic<bool>>(false);
+  transport_->SetResponder(
+      [failure, failed](const FakeTransport::Request& r) -> std::optional<HttpResponse> {
+        if (r.url.find("/v0/capnp/clips/") == std::string::npos || failed->exchange(true)) {
+          return std::nullopt;
+        }
+        return failure;
+      });
   Build();
   const std::uint64_t start = NowMs() - 10000;
   std::string error;
