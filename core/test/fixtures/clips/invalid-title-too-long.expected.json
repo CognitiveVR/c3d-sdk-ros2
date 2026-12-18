@@ -1,0 +1,6 @@
+{
+  "description" : "A 121-character title.",
+  "status" : 400,
+  "field" : "clips[0].title",
+  "message" : "clips[0].title: a 121-character value is longer than 120 characters"
+}

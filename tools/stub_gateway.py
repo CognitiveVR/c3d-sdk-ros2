@@ -5,7 +5,7 @@ client checks for, and writes every payload to disk so a test can assert on what
 would actually have been transmitted.
 
 A JSON stream lands as one `<NNNNNN>-<stream>.json` carrying the parsed body. The
-camera and lidar routes send packed Cap'n Proto, so those land as TWO files: the
+camera, lidar and clips routes send packed Cap'n Proto, so those land as TWO files: the
 bytes as `<NNNNNN>-<stream>.bin`, and the same metadata record beside it naming
 the body file and its size. `uv run tools/capnp_dump.py <file>.bin` decodes one.
 
@@ -145,7 +145,8 @@ class Handler(BaseHTTPRequestHandler):
             # is short by one with nothing on disk to explain it.
             self.send_error(400, "expected /v<n>/<stream>/<scene>")
             return
-        stream = segments[1]
+        # /v0/capnp/clips/<scene> names its stream one segment later than the other routes.
+        stream = segments[2] if segments[1] == "capnp" and len(segments) > 2 else segments[1]
         with LOCK:
             COUNT["n"] += 1
             index = COUNT["n"]

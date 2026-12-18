@@ -12,7 +12,7 @@ records nothing until it is configured and activated.
 
 | transition | what the node does |
 | -- | -- |
-| configure | Reads every parameter, and refuses with a message naming each problem when one is missing or invalid. Opens the spool, closes any session an earlier process left open (see [Shutdown and crashes](#shutdown-and-crashes)), starts uploading what the spool holds, and creates `~/start_session` and `~/end_session`. Subscribes to nothing. |
+| configure | Reads every parameter, and refuses with a message naming each problem when one is missing or invalid. Opens the spool, closes any session an earlier process left open (see [Shutdown and crashes](#shutdown-and-crashes)), starts uploading what the spool holds, and creates `~/start_session`, `~/end_session` and the [clip services](clips.md). Subscribes to nothing. |
 | activate | Opens a session when `auto_start_session` is true, then creates every subscription: the allowlisted topics, the cameras and lidars, the tf listener and `~/events`. Pose sampling starts at `sample_rate_hz`. An activation that fails part-way, refused or thrown, is undone whole: the node stays inactive with nothing subscribed, and a session it had opened ends with the reason `activation_failed`. |
 | deactivate | Ends the open session, and destroys every subscription and timer. |
 | cleanup | Ends any open session, gives the uploads a last 2 seconds, stops uploading and releases the spool. |

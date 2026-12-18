@@ -1,0 +1,6 @@
+{
+  "description" : "A 65-character id.",
+  "status" : 400,
+  "field" : "clips[0].id",
+  "message" : "clips[0].id: a 65-character value is longer than 64 characters"
+}

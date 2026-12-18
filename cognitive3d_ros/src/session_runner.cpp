@@ -1,5 +1,6 @@
 #include "cognitive3d_ros/session_runner.hpp"
 
+#include <cmath>
 #include <utility>
 
 #include "c3d/version.hpp"
@@ -56,6 +57,53 @@ void SessionRunner::RecordEventAt(double t, const std::string& name,
   if (!session_) return;
   session_->RecordEvent(name, t, ConvertPosition(ros_position, convention_), properties,
                         dynamic_id);
+}
+
+namespace {
+
+std::uint64_t WireMilliseconds(double t) {
+  return t > 0.0 ? static_cast<std::uint64_t>(std::llround(t * 1000.0)) : 0;
+}
+
+bool NoSession(std::string* error) {
+  if (error != nullptr) *error = "no session is open";
+  return false;
+}
+
+}  // namespace
+
+bool SessionRunner::StartClip(double t, c3d::ClipDetails details, std::string* id,
+                              std::string* error) {
+  if (!session_) return NoSession(error);
+  if (details.start_position) {
+    details.start_position = ConvertPosition(*details.start_position, convention_);
+  }
+  if (details.end_position) {
+    details.end_position = ConvertPosition(*details.end_position, convention_);
+  }
+  return session_->StartClip(WireMilliseconds(t), details, id, error);
+}
+
+bool SessionRunner::EndClip(const std::string& id, double t,
+                            const std::optional<c3d::Vec3>& ros_end_position,
+                            std::string* error) {
+  if (!session_) return NoSession(error);
+  std::optional<c3d::Vec3> end_position;
+  if (ros_end_position) end_position = ConvertPosition(*ros_end_position, convention_);
+  return session_->EndClip(id, WireMilliseconds(t), end_position, error);
+}
+
+bool SessionRunner::RecordClip(double start, double end, c3d::ClipDetails details,
+                               std::string* id, std::string* error) {
+  if (!session_) return NoSession(error);
+  if (details.start_position) {
+    details.start_position = ConvertPosition(*details.start_position, convention_);
+  }
+  if (details.end_position) {
+    details.end_position = ConvertPosition(*details.end_position, convention_);
+  }
+  return session_->RecordClip(WireMilliseconds(start), WireMilliseconds(end), details, id,
+                              error);
 }
 
 bool RecordCappedEvent(SessionRunner& runner, EventRateLimiter* limiter,

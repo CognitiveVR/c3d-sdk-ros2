@@ -66,14 +66,14 @@ struct EnvelopeContext {
 // The `part` counter base of a JSON stream, as the Unity SDK's own source sends it: gaze 0,
 // dynamics 0, events 1, sensors 1. The camera and lidar payloads carry no part: each is
 // numbered by its own sensor's seq, so this answers nothing for them. The pose payload does
-// carry one, numbered from 1 by the pose upload queue.
+// carry one, numbered from 1 by the pose upload queue, and the clips payload one numbered from 1.
 std::uint64_t PartBase(Stream stream);
 
 // Sensors are the odd one out on two counts: the device id key is "name" rather
 // than "userid", and formatversion is "2.0" where every other JSON stream sends
 // "1.0". Both verified in Unity SharedCore.cs. The camera and lidar payloads are
 // "2.0" as well, the version their schemas' header names. The pose envelope is "1.0":
-// its version is the envelope's, and each pose block carries its own.
+// its version is the envelope's, and each pose block carries its own. The clips payload is "1.0".
 const char* FormatVersion(Stream stream);
 
 std::string SerializeGaze(const EnvelopeContext& ctx,
@@ -87,19 +87,23 @@ std::string SerializeDynamics(const EnvelopeContext& ctx,
                               const std::vector<ManifestEntry>& manifest,
                               const std::vector<DynamicSnapshot>& snapshots);
 
-// The JSON streams are scene-keyed: `/v0/<stream>/<sceneId>?version=<n>`. The two binary ones are
+// Whether a stream's URL names the scene and its version, which the chunk must then record.
+bool IsSceneKeyed(Stream stream);
+
+// The JSON streams are scene-keyed: `/v0/<stream>/<sceneId>?version=<n>`, and so is the clips
+// stream, at `/v0/capnp/clips/<sceneId>?version=<n>`. The other binary ones are
 // SESSION-keyed -- `/v0/camera` with no scene id in the path at all -- because
 // everything identifying the upload is read out of the Cap'n Proto body.
-// `scene_id` and `scene_version` are ignored for those two rather than refused:
+// `scene_id` and `scene_version` are ignored for those rather than refused:
 // one call site builds every chunk's url.
 std::string BuildUrl(const std::string& protocol, const std::string& gateway,
                      const std::string& network_version, Stream stream,
                      const std::string& scene_id, const std::string& scene_version);
 
 // What a chunk's recorded URL says that an upload needs back: the host it was recorded for,
-// lowercased, and for a JSON stream the scene id and version. Either output may be null. False
-// when `url` is not the shape BuildUrl writes. An upload never sends to the recorded URL itself;
-// it rebuilds one from the current configuration.
+// lowercased, and for a scene-keyed stream the scene id and version. Either output may be null.
+// False when `url` is not the shape BuildUrl writes. An upload never sends to the recorded URL
+// itself; it rebuilds one from the current configuration.
 bool ParseChunkUrl(const std::string& url, std::string* host, std::string* scene_id,
                    std::string* scene_version);
 

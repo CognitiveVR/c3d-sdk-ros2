@@ -3,9 +3,9 @@
 # requires-python = ">=3.10"
 # dependencies = ["pycapnp", "zstandard"]
 # ///
-"""Decode camera, camera stills, lidar and pose payload captures into one JSON document.
+"""Decode camera, camera stills, lidar, pose and clips payload captures into one JSON document.
 
-The four binary streams are packed Cap'n Proto bodies (docs/data-format.md), so a capture of
+The five binary streams are packed Cap'n Proto bodies (docs/data-format.md), so a capture of
 one is the only captured stream that `json.load` cannot read. A pose capture's blocks are decoded
 too, from the platform's pose block format, into times, joint values and events.
 This turns any number of them into a single document on stdout, `{"files": [...]}` with one
@@ -44,7 +44,8 @@ SCHEMA_DIR = Path(__file__).resolve().parent.parent / 'core' / 'capnp'
 # with the same seven fields, ordinal for ordinal (camera and lidar with the same eleven), so a body
 # gives no discriminator to sniff.
 STREAM_SUFFIXES = (('-camera.bin', 'camera'), ('-lidar.bin', 'lidar'),
-                   ('-cameraStills.bin', 'cameraStills'), ('-pose.bin', 'pose'))
+                   ('-cameraStills.bin', 'cameraStills'), ('-pose.bin', 'pose'),
+                   ('-clips.bin', 'clips'))
 STREAMS = tuple(stream for _, stream in STREAM_SUFFIXES)
 
 # A pose block: a 4-byte prefix (magic, format version, codec, flags), then the body, whose header
@@ -101,9 +102,10 @@ def resolve_stream(name, override=None):
     stream = stream_for_filename(name)
     if stream is None:
         raise ValueError(
-            f'{name}: cannot tell whether this is a camera, a camera stills, a lidar or a pose '
-            f'capture. A capture is named "...-camera.bin", "...-cameraStills.bin", "...-lidar.bin" '
-            f'or "...-pose.bin"; pass --stream to decode anything else.')
+            f'{name}: cannot tell whether this is a camera, a camera stills, a lidar, a pose or '
+            f'a clips capture. A capture is named "...-camera.bin", "...-cameraStills.bin", '
+            f'"...-lidar.bin", "...-pose.bin" or "...-clips.bin"; pass --stream to decode '
+            f'anything else.')
     return stream
 
 
@@ -481,6 +483,16 @@ def load_pose_schema(schema_dir):
     return capnp.load(str(schema_dir / 'pose_payload.capnp'), imports=[str(schema_dir), bundled])
 
 
+def load_session_schema(schema_dir):
+    """The clips payload's schema module. Needs pycapnp, like load_schemas."""
+    import capnp
+    capnp.remove_import_hook()
+    bundled = os.path.dirname(os.path.dirname(os.path.abspath(capnp.__file__)))
+    schema_dir = Path(schema_dir)
+    return capnp.load(str(schema_dir / 'session_payload.capnp'),
+                      imports=[str(schema_dir), bundled])
+
+
 def load_schemas(schema_dir):
     """The camera, lidar and camera stills schema modules. The only function here that needs
     pycapnp."""
@@ -755,12 +767,47 @@ def describe_pose(payload):
             'manifests': manifests, 'blocks': blocks}
 
 
+def vec3_json(vec):
+    return [vec.x, vec.y, vec.z]
+
+
+def describe_clips(payload):
+    header = payload.header
+    clips = []
+    for clip in payload.clips:
+        clips.append({
+            'id': clip.id,
+            'startMs': clip.startMs,
+            'endMs': clip.endMs,
+            # Unset, not "": the platform refuses an empty title.
+            'title': clip.title if clip._has('title') else None,
+            'tags': list(clip.tags),
+            'start': vec3_json(clip.start) if clip._has('start') else None,
+            'end': vec3_json(clip.end) if clip._has('end') else None,
+            'properties': properties_json(clip.properties),
+        })
+    return {
+        'header': {
+            'formatVersion': header.formatVersion,
+            'sessionId': header.sessionId,
+            'userId': header.userId,
+            'sessionStartMs': header.sessionStartMs,
+            'part': header.part,
+        },
+        'clips': clips,
+    }
+
+
 def decode_file(path, stream, schemas, extract_dir=None, scan_ranges=False,
-                extract_stills_dir=None, pose_schema=None):
+                extract_stills_dir=None, pose_schema=None, session_schema=None):
     camera, lidar, stills = schemas
     raw = Path(path).read_bytes()
     entry = {'file': str(path), 'stream': stream, 'bytes': len(raw)}
-    if stream == 'pose':
+    if stream == 'clips':
+        payload = session_schema.ClipsPayload.from_bytes_packed(
+            raw, traversal_limit_in_words=TRAVERSAL_LIMIT_WORDS)
+        entry.update(describe_clips(payload))
+    elif stream == 'pose':
         payload = pose_schema.PosePayload.from_bytes_packed(
             raw, traversal_limit_in_words=TRAVERSAL_LIMIT_WORDS)
         entry.update(describe_pose(payload))
@@ -781,8 +828,8 @@ def decode_file(path, stream, schemas, extract_dir=None, scan_ranges=False,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description='Decode camera, camera stills, lidar and pose payload captures into one JSON '
-                    'document.')
+        description='Decode camera, camera stills, lidar, pose and clips payload captures into one '
+                    'JSON document.')
     parser.add_argument('--stream', choices=STREAMS,
                         help='decode every file as this stream instead of reading its name')
     parser.add_argument('--schema-dir', default=str(SCHEMA_DIR),
@@ -810,8 +857,9 @@ def main(argv=None):
         os.makedirs(args.extract_stills, exist_ok=True)
     schemas = load_schemas(args.schema_dir)
     pose_schema = load_pose_schema(args.schema_dir) if 'pose' in streams else None
+    session_schema = load_session_schema(args.schema_dir) if 'clips' in streams else None
     decoded = [decode_file(name, stream, schemas, args.extract_h264, args.scan_ranges,
-                           args.extract_stills, pose_schema)
+                           args.extract_stills, pose_schema, session_schema)
                for name, stream in zip(args.files, streams)]
     json.dump({'files': decoded}, sys.stdout, indent=args.indent)
     sys.stdout.write('\n')

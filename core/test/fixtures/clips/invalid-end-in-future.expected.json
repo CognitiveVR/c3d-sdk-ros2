@@ -1,0 +1,6 @@
+{
+  "description" : "A clip that ends on 2100-01-01, more than 24 hours after the gateway's clock.",
+  "status" : 400,
+  "field" : "clips[0].endMs",
+  "message" : "clips[0].endMs: 4102444800000 is more than 24 hours after the gateway's clock"
+}

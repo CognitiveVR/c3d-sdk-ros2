@@ -8,6 +8,20 @@ marks as provisional may change in a minor release, and its entry here says how 
 
 ## [Unreleased]
 
+### Added
+
+- Clips: titled, tagged stretches of a session that Session Replay lists and plays. A node starts
+  one with the new `~/start_clip` service and ends it with `~/end_clip`, or sends a finished one in
+  one call with `~/send_clip`. A clip has an id (a generated UUID unless the caller gives one),
+  start and end times, an optional title, tags, start and end positions in the scene, and
+  properties. The node checks every limit the platform sets before it sends, and refuses a clip it
+  would refuse, naming the field. A clip still open when the session ends is ended there. Clips
+  upload as their own stream to `POST /v0/capnp/clips/{sceneId}`, in parts numbered from 1, and a
+  part sent again after a failure keeps its clips' ids, so the platform stores each once. The
+  services are new in `cognitive3d_ros_msgs` (`StartClip`, `EndClip`, `SendClip`); no existing
+  interface changed. In `core/`, `c3d::Session` gains `StartClip`, `EndClip` and `RecordClip`, and
+  `c3d/clip.hpp` holds the limits and `c3d::ClipProblem`. See [Clips](docs/clips.md).
+
 ### Fixed
 
 - A publisher on `~/events` built against another version of `cognitive3d_ros_msgs` is no longer

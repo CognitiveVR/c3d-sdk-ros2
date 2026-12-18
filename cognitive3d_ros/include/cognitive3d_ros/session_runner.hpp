@@ -93,6 +93,15 @@ class SessionRunner {
   void RecordEventAt(double t, const std::string& name, const c3d::Vec3& ros_position,
                      const c3d::Properties& properties, const std::string& dynamic_id);
 
+  // Clips, which carry positions too: `details`' positions and `ros_end_position` arrive in ROS
+  // axes and are converted here. Times are wire seconds. Each returns Session's answer, and
+  // without a session refuses with "no session is open".
+  bool StartClip(double t, c3d::ClipDetails details, std::string* id, std::string* error);
+  bool EndClip(const std::string& id, double t, const std::optional<c3d::Vec3>& ros_end_position,
+               std::string* error);
+  bool RecordClip(double start, double end, c3d::ClipDetails details, std::string* id,
+                  std::string* error);
+
   // The binary streams. Same rule as above: the pose arrives in ROS axes and the
   // convention is applied here, in one place, by `ScenePose` -- or, for a
   // LaserScan alone, by `ScanPlanePose`.

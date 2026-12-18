@@ -1,0 +1,29 @@
+# Send a clip that has already finished, in one call: the Cognitive3D node's
+# `~/send_clip` service. The same clip StartClip and EndClip make, with both
+# times given and no positions. See StartClip for the rules each field follows.
+
+# Optional. Empty generates a UUID.
+string clip_id
+
+# Optional. Empty sends no title.
+string title
+string[] tags
+string properties_json
+
+# Required. When the clip started, on the caller's ROS clock. A stamp more than
+# an hour old or more than a second ahead is refused.
+builtin_interfaces/Time start_stamp
+
+# Optional. When the clip ended, on the caller's ROS clock. Zero, the default,
+# means when the node receives the request. At least 500 milliseconds after
+# `start_stamp`.
+builtin_interfaces/Time end_stamp
+---
+# True when the clip was queued to send.
+bool ok
+
+# The clip's id: the one requested, or the one generated. Empty on a refusal.
+string clip_id
+
+# Empty on success; otherwise why the clip was refused.
+string message

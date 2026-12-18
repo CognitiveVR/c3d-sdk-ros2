@@ -322,6 +322,7 @@ class StreamFromFilename(unittest.TestCase):
         self.assertEqual(dump.stream_for_filename('000042-lidar.bin'), 'lidar')
         self.assertEqual(dump.stream_for_filename('000043-cameraStills.bin'), 'cameraStills')
         self.assertEqual(dump.stream_for_filename('000044-pose.bin'), 'pose')
+        self.assertEqual(dump.stream_for_filename('000045-clips.bin'), 'clips')
         self.assertEqual(dump.resolve_stream('000043-cameraStills.bin'), 'cameraStills')
         self.assertEqual(dump.resolve_stream('000001-camera.bin'), 'camera')
         self.assertEqual(dump.resolve_stream('000042-lidar.bin'), 'lidar')
@@ -962,6 +963,33 @@ class RoundTripThroughTheSchemas(unittest.TestCase):
         self.assertEqual(entry['stills'][0]['extracted'], str(target / written[0]))
         self.assertEqual((target / written[0]).read_bytes(),
                          (self.FIXTURES / 'still.jpg').read_bytes())
+
+    CLIP_FIXTURES = MODULE_PATH.parent.parent / 'core' / 'test' / 'fixtures' / 'clips'
+
+    def test_the_platforms_clips_fixture_decodes_with_every_field(self):
+        capture = self.directory / '000010-clips.bin'
+        capture.write_bytes((self.CLIP_FIXTURES / 'valid-full.bin').read_bytes())
+        entry = self.run_cli([str(capture)])['files'][0]
+        self.assertEqual(entry['stream'], 'clips')
+        self.assertEqual(entry['header']['formatVersion'], '1.0')
+        self.assertGreaterEqual(entry['header']['part'], 1)
+        full, required_only = entry['clips']
+        self.assertIsInstance(full['title'], str)
+        self.assertTrue(full['tags'])
+        self.assertEqual(len(full['start']), 3)
+        self.assertEqual(len(full['end']), 3)
+        self.assertEqual({type(value) for value in full['properties'].values()},
+                         {str, float, bool})
+        self.assertIsNone(required_only['title'])
+
+    def test_an_unset_title_and_positions_read_as_none(self):
+        capture = self.directory / '000011-clips.bin'
+        capture.write_bytes((self.CLIP_FIXTURES / 'valid-minimal.bin').read_bytes())
+        clip = self.run_cli([str(capture)])['files'][0]['clips'][0]
+        self.assertIsNone(clip['title'])
+        self.assertIsNone(clip['start'])
+        self.assertIsNone(clip['end'])
+        self.assertEqual(clip['tags'], [])
 
 
 if __name__ == '__main__':

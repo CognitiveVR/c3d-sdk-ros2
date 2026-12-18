@@ -1,0 +1,27 @@
+# End a clip that `~/start_clip` started: the Cognitive3D node's `~/end_clip`
+# service. The clip is sent once it ends.
+#
+# A refused end leaves the clip open, so the caller can end it again: an end
+# less than 500 milliseconds after the start is refused, for one.
+
+# Required. The id `~/start_clip` returned.
+string clip_id
+
+# Optional. When the clip ends, on the caller's ROS clock. Zero, the default,
+# means when the node receives the request. As in StartClip, a stamp more than
+# an hour old or more than a second ahead is refused.
+builtin_interfaces/Time stamp
+
+# Optional. Where the clip ends, read as StartClip's `frame_id` and `point` are.
+string frame_id
+geometry_msgs/Point point
+---
+# True when the clip was ended and queued to send.
+bool ok
+
+# The clip that was ended.
+string clip_id
+
+# On a refusal, why. On success, empty, or a note when the end was placed at
+# the robot instead of the frame.
+string message

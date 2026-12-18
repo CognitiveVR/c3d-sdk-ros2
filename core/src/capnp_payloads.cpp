@@ -11,6 +11,7 @@
 #include "camera_still_payload.capnp.h"
 #include "lidar_payload.capnp.h"
 #include "pose_payload.capnp.h"
+#include "session_payload.capnp.h"
 
 namespace c3d {
 namespace {
@@ -112,6 +113,28 @@ void WriteProperties(capnp::List<cvr::capnp::pose::Property>::Builder list, cons
       case PropertyValue::Kind::kBool: out.setBool(value.as_bool()); break;
     }
   }
+}
+
+// The session schema's Property, whose number is a Float32.
+void WriteSessionProperties(capnp::List<cvr::capnp::session::Property>::Builder list,
+                            const Properties& properties) {
+  for (unsigned int i = 0; i < properties.size(); ++i) {
+    auto out = list[i];
+    out.setKey(Str(properties[i].first));
+    const PropertyValue& value = properties[i].second;
+    switch (value.kind()) {
+      case PropertyValue::Kind::kString: out.setStr(Str(value.as_string())); break;
+      case PropertyValue::Kind::kDouble: out.setNum(static_cast<float>(value.as_double())); break;
+      case PropertyValue::Kind::kInt: out.setNum(static_cast<float>(value.as_int())); break;
+      case PropertyValue::Kind::kBool: out.setBool(value.as_bool()); break;
+    }
+  }
+}
+
+void WriteVec3(cvr::capnp::session::Vec3::Builder out, const Vec3& v) {
+  out.setX(static_cast<float>(v.x));
+  out.setY(static_cast<float>(v.y));
+  out.setZ(static_cast<float>(v.z));
 }
 
 std::string Pack(capnp::MessageBuilder& message) {
@@ -306,6 +329,39 @@ std::string SerializePosePayload(const BinaryEnvelope& envelope, std::uint32_t p
     out.setResetBefore(block.reset_before);
     out.setData(Bytes(block.data));
     out.setSeq(static_cast<std::uint32_t>(block.seq));
+  }
+  return Pack(message);
+}
+
+std::string SerializeClips(const ClipsEnvelope& envelope, const std::vector<Clip>& clips) {
+  capnp::MallocMessageBuilder message;
+  auto payload = message.initRoot<cvr::capnp::session::ClipsPayload>();
+  auto header = payload.initHeader();
+  header.setFormatVersion(Str(envelope.format_version));
+  header.setSessionId(Str(envelope.session_id));
+  header.setUserId(Str(envelope.user_id));
+  header.setSessionStartMs(envelope.session_start_ms);
+  header.setPart(envelope.part);
+  auto list = payload.initClips(static_cast<unsigned int>(clips.size()));
+  for (unsigned int i = 0; i < clips.size(); ++i) {
+    const Clip& clip = clips[i];
+    auto out = list[i];
+    out.setId(Str(clip.id));
+    out.setStartMs(clip.start_epoch_milliseconds);
+    out.setEndMs(clip.end_epoch_milliseconds);
+    // Optional Text and structs are written only when set: unset is "not sent", and a set ""
+    // would be refused.
+    if (clip.title) out.setTitle(Str(*clip.title));
+    if (!clip.tags.empty()) {
+      auto tags = out.initTags(static_cast<unsigned int>(clip.tags.size()));
+      for (unsigned int j = 0; j < clip.tags.size(); ++j) tags.set(j, Str(clip.tags[j]));
+    }
+    if (clip.start_position) WriteVec3(out.initStart(), *clip.start_position);
+    if (clip.end_position) WriteVec3(out.initEnd(), *clip.end_position);
+    if (!clip.properties.empty()) {
+      WriteSessionProperties(
+          out.initProperties(static_cast<unsigned int>(clip.properties.size())), clip.properties);
+    }
   }
   return Pack(message);
 }

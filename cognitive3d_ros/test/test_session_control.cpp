@@ -76,12 +76,18 @@
 #include "hidden_type_support.hpp"
 #include "throttled_http_server.hpp"
 #include "cognitive3d_ros_msgs/msg/event.hpp"
+#include "cognitive3d_ros_msgs/srv/end_clip.hpp"
 #include "cognitive3d_ros_msgs/srv/end_session.hpp"
+#include "cognitive3d_ros_msgs/srv/send_clip.hpp"
+#include "cognitive3d_ros_msgs/srv/start_clip.hpp"
 #include "cognitive3d_ros_msgs/srv/start_session.hpp"
 
 namespace fs = std::filesystem;
 using cognitive3d_ros_msgs::msg::Event;
+using cognitive3d_ros_msgs::srv::EndClip;
 using cognitive3d_ros_msgs::srv::EndSession;
+using cognitive3d_ros_msgs::srv::SendClip;
+using cognitive3d_ros_msgs::srv::StartClip;
 using cognitive3d_ros_msgs::srv::StartSession;
 
 namespace {
@@ -643,6 +649,197 @@ TEST_F(SessionControlTest, AMalformedPropertiesBlobDoesNotCostTheEvent) {
 
 // An event placed at a frame of the publisher's own: `frame_id`, and `point` in it. rep103 sends raw
 // ROS axes, so the stored point IS the assertion, with no convention arithmetic in between.
+// ---------------------------------------------------------------------------
+// Clips: the three services, refused whole or recorded, and what reaches the spool.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+class ClipServiceTest : public SessionControlTest {
+ protected:
+  void SetUp() override {
+    SessionControlTest::SetUp();
+    start_clip_ = client_node_->create_client<StartClip>("/cognitive3d/start_clip");
+    end_clip_ = client_node_->create_client<EndClip>("/cognitive3d/end_clip");
+    send_clip_ = client_node_->create_client<SendClip>("/cognitive3d/send_clip");
+    ASSERT_TRUE(start_clip_->wait_for_service(std::chrono::seconds(5)));
+    ASSERT_TRUE(end_clip_->wait_for_service(std::chrono::seconds(5)));
+    ASSERT_TRUE(send_clip_->wait_for_service(std::chrono::seconds(5)));
+  }
+
+  template <typename Service>
+  typename Service::Response::SharedPtr Call(
+      const typename rclcpp::Client<Service>::SharedPtr& client,
+      std::shared_ptr<typename Service::Request> request) {
+    auto future = client->async_send_request(request);
+    if (executor_.spin_until_future_complete(future, std::chrono::seconds(10)) !=
+        rclcpp::FutureReturnCode::SUCCESS) {
+      return nullptr;
+    }
+    return future.get();
+  }
+
+  StartClip::Response::SharedPtr StartAClip(const std::string& id, const std::string& title = "",
+                                            const std::string& properties_json = "") {
+    auto request = std::make_shared<StartClip::Request>();
+    request->clip_id = id;
+    request->title = title;
+    request->properties_json = properties_json;
+    return Call<StartClip>(start_clip_, request);
+  }
+
+  EndClip::Response::SharedPtr EndAClip(const std::string& id) {
+    auto request = std::make_shared<EndClip::Request>();
+    request->clip_id = id;
+    return Call<EndClip>(end_clip_, request);
+  }
+
+  builtin_interfaces::msg::Time SecondsAgo(double seconds) {
+    return rclcpp::Time(client_node_->now().nanoseconds() -
+                        static_cast<std::int64_t>(seconds * 1e9));
+  }
+
+  // The clips chunks in the spool, by their url.
+  std::vector<std::string> ClipChunkUrls() {
+    std::vector<std::string> urls;
+    std::error_code ec;
+    for (const auto& entry : fs::recursive_directory_iterator(dir_, ec)) {
+      if (!entry.is_regular_file()) continue;
+      std::ifstream in(entry.path(), std::ios::binary);
+      const std::string text((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+      try {
+        const auto envelope = nlohmann::json::parse(text);
+        if (envelope.value("stream", "") == "clips") urls.push_back(envelope.value("url", ""));
+      } catch (const nlohmann::json::exception&) {
+      }
+    }
+    return urls;
+  }
+
+  rclcpp::Client<StartClip>::SharedPtr start_clip_;
+  rclcpp::Client<EndClip>::SharedPtr end_clip_;
+  rclcpp::Client<SendClip>::SharedPtr send_clip_;
+};
+
+}  // namespace
+
+TEST_F(ClipServiceTest, EveryClipServiceRefusesWithNoSessionRunning) {
+  auto started = StartAClip("");
+  ASSERT_NE(started, nullptr);
+  EXPECT_FALSE(started->ok);
+  EXPECT_TRUE(started->clip_id.empty());
+  EXPECT_NE(started->message.find("no session is running"), std::string::npos)
+      << started->message;
+  auto ended = EndAClip("anything");
+  ASSERT_NE(ended, nullptr);
+  EXPECT_FALSE(ended->ok);
+  auto request = std::make_shared<SendClip::Request>();
+  request->start_stamp = SecondsAgo(5.0);
+  auto sent = Call<SendClip>(send_clip_, request);
+  ASSERT_NE(sent, nullptr);
+  EXPECT_FALSE(sent->ok);
+}
+
+TEST_F(ClipServiceTest, StartedEndedAndSentClipsReachTheClipsRoute) {
+  auto session = Start("clips");
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->ok) << session->message;
+
+  auto started = StartAClip("", "Pick from bin 3", R"({"attempt":2,"bin":"3"})");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  EXPECT_EQ(started->clip_id.size(), 36u) << "a generated UUID: " << started->clip_id;
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  auto ended = EndAClip(started->clip_id);
+  ASSERT_NE(ended, nullptr);
+  EXPECT_TRUE(ended->ok) << ended->message;
+  EXPECT_EQ(ended->clip_id, started->clip_id);
+
+  auto request = std::make_shared<SendClip::Request>();
+  request->clip_id = "dock-1";
+  request->title = "Dock";
+  request->tags = {"dock", "charging"};
+  request->start_stamp = SecondsAgo(10.0);
+  request->end_stamp = SecondsAgo(4.0);
+  auto sent = Call<SendClip>(send_clip_, request);
+  ASSERT_NE(sent, nullptr);
+  EXPECT_TRUE(sent->ok) << sent->message;
+  EXPECT_EQ(sent->clip_id, "dock-1");
+
+  auto again = Call<SendClip>(send_clip_, request);
+  ASSERT_NE(again, nullptr);
+  EXPECT_FALSE(again->ok) << "an id names one clip for the whole session";
+  EXPECT_NE(again->message.find("already a clip of this session"), std::string::npos)
+      << again->message;
+
+  auto session_ended = End("done");
+  ASSERT_NE(session_ended, nullptr);
+  ASSERT_TRUE(session_ended->ok);
+  const auto urls = ClipChunkUrls();
+  ASSERT_EQ(urls.size(), 1u) << "both clips in one part, sent at the session's end";
+  EXPECT_EQ(urls[0], std::string("http://127.0.0.1:1/v0/capnp/clips/") + kSceneId + "?version=1");
+}
+
+TEST_F(ClipServiceTest, ARefusedClipSaysWhyAndRecordsNothing) {
+  auto session = Start("refusals");
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->ok) << session->message;
+
+  auto blank = StartAClip("", "   ");
+  ASSERT_NE(blank, nullptr);
+  EXPECT_FALSE(blank->ok);
+  EXPECT_EQ(blank->message, "title: must not be blank; leave it unset when there is none");
+
+  auto reserved = StartAClip("", "", R"({"c3d.sessionname":"x"})");
+  ASSERT_NE(reserved, nullptr);
+  EXPECT_FALSE(reserved->ok);
+  EXPECT_NE(reserved->message.find("c3d."), std::string::npos) << reserved->message;
+
+  auto malformed = StartAClip("", "", "{not json");
+  ASSERT_NE(malformed, nullptr);
+  EXPECT_FALSE(malformed->ok);
+  EXPECT_EQ(malformed->message.rfind("properties_json: ", 0), 0u) << malformed->message;
+
+  auto bad_id = StartAClip("clip 7");
+  ASSERT_NE(bad_id, nullptr);
+  EXPECT_FALSE(bad_id->ok);
+  EXPECT_EQ(bad_id->message, "id: 'clip 7' has a character outside A-Z a-z 0-9 . _ : -");
+
+  auto old = std::make_shared<SendClip::Request>();
+  old->start_stamp = SecondsAgo(7200.0);
+  auto refused_old = Call<SendClip>(send_clip_, old);
+  ASSERT_NE(refused_old, nullptr);
+  EXPECT_FALSE(refused_old->ok);
+  EXPECT_NE(refused_old->message.find("more than an hour old"), std::string::npos)
+      << refused_old->message;
+
+  auto no_start = Call<SendClip>(send_clip_, std::make_shared<SendClip::Request>());
+  ASSERT_NE(no_start, nullptr);
+  EXPECT_FALSE(no_start->ok);
+  EXPECT_EQ(no_start->message, "start_stamp is required");
+
+  auto open = StartAClip("short");
+  ASSERT_NE(open, nullptr);
+  ASSERT_TRUE(open->ok) << open->message;
+  auto too_soon = EndAClip("short");
+  ASSERT_NE(too_soon, nullptr);
+  EXPECT_FALSE(too_soon->ok) << "an end within 500 milliseconds of the start";
+  EXPECT_NE(too_soon->message.find("less than 500 ms after startMs"), std::string::npos)
+      << too_soon->message;
+
+  auto unknown = EndAClip("never-started");
+  ASSERT_NE(unknown, nullptr);
+  EXPECT_FALSE(unknown->ok);
+
+  // The session's end closes "short" there, now long enough.
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  auto session_ended = End("done");
+  ASSERT_NE(session_ended, nullptr);
+  ASSERT_TRUE(session_ended->ok);
+  EXPECT_EQ(ClipChunkUrls().size(), 1u) << "the clip open at the session's end, ended there";
+}
+
 class EventPositionTest : public SessionControlTest {
  protected:
   // No rate cap, so six events published at once all arrive, and no remote variables fetch, whose

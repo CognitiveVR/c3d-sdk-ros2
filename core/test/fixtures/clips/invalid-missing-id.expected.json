@@ -1,0 +1,6 @@
+{
+  "description" : "A clip without an id.",
+  "status" : 400,
+  "field" : "clips[0].id",
+  "message" : "clips[0].id: must not be empty"
+}

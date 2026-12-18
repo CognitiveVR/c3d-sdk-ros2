@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "c3d/clip.hpp"
 #include "c3d/config.hpp"
 #include "c3d/logger.hpp"
 #include "c3d/media.hpp"
@@ -116,6 +117,12 @@ struct Stats {
   // in microseconds on the steady clock. The platform requires every closed block encoded and
   // queued within 1 s on the target device.
   std::int64_t pose_encode_lag_max_us = 0;
+
+  // Clips ended, by EndClip, RecordClip or the session's end, and queued for a part.
+  std::uint64_t clips_recorded = 0;
+  // Clips still open when their session ended that could not be closed there: those the end came
+  // less than kMinClipDurationMilliseconds after. Their records are in records_dropped too.
+  std::uint64_t clips_discarded_at_session_end = 0;
 };
 
 // A Cognitive3D session.
@@ -259,6 +266,41 @@ class Session {
   bool RecordCameraStill(const std::string& camera_id, std::uint64_t time_ms,
                          const std::string& frame_id, const Pose& pose, const CameraFov& fov,
                          std::string jpeg);
+
+  // ---- Clips ------------------------------------------------------------------
+  // Named, tagged time ranges on the session, sent to the platform's clips route and shown in
+  // Session Replay with the clips people make there (c3d/clip.hpp). A clip goes on the wire only
+  // once it has ended, whole: StartClip holds it until EndClip, or RecordClip sends one that has
+  // already ended. Times are epoch WALL-CLOCK milliseconds, as the binary streams' are, never ROS
+  // time.
+  //
+  // Memory-only like every Record*: ended clips are batched and sent as parts of the clips stream,
+  // numbered from 1, at the auto-send interval, at Flush and at End. End closes every clip still
+  // open at the session's end time; one that would be shorter than kMinClipDurationMilliseconds
+  // there is discarded with a warning and counted in Stats::clips_discarded_at_session_end.
+  //
+  // A session that sends only clips is never processed, and its clips never show. Every session
+  // this class opens sends events (its start and end), so this one always has them.
+  //
+  // Each call is refused whole, with nothing recorded and the reason in *error_out, while no
+  // session is open, for a clip ClipProblem refuses, for an id used before in this session, and
+  // past kMaxClipsPerSession clips started or recorded in it. The id, generated or given, goes to
+  // *id_out.
+
+  // Starts a clip at `start_epoch_milliseconds`. `details.end_position`, when set, is the clip's
+  // end position unless EndClip gives another.
+  bool StartClip(std::uint64_t start_epoch_milliseconds, const ClipDetails& details = {},
+                 std::string* id_out = nullptr, std::string* error_out = nullptr);
+  // Ends the open clip `id` at `end_epoch_milliseconds`, at least kMinClipDurationMilliseconds
+  // after its start, and queues it to be sent. Refused, leaving the clip open, for an id that is
+  // not open in this session and for an end ClipProblem refuses.
+  bool EndClip(const std::string& id, std::uint64_t end_epoch_milliseconds,
+               const std::optional<Vec3>& end_position = std::nullopt,
+               std::string* error_out = nullptr);
+  // Queues a clip that has already ended, in one call.
+  bool RecordClip(std::uint64_t start_epoch_milliseconds, std::uint64_t end_epoch_milliseconds,
+                  const ClipDetails& details = {}, std::string* id_out = nullptr,
+                  std::string* error_out = nullptr);
 
   // ---- The pose stream ------------------------------------------------------
   // Rigged objects, each a manifest of joints and samples of every joint, encoded into blocks

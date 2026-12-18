@@ -1,0 +1,6 @@
+{
+  "description" : "A clip with 51 properties.",
+  "status" : 400,
+  "field" : "clips[0].properties",
+  "message" : "clips[0].properties: 51 entries, more than 50"
+}

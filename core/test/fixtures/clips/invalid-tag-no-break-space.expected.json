@@ -1,0 +1,6 @@
+{
+  "description" : "A tag ending in a no-break space (U+00A0): it would look like the tag without it, so it counts as whitespace.",
+  "status" : 400,
+  "field" : "clips[0].tags[0]",
+  "message" : "clips[0].tags[0]: must not start or end with whitespace"
+}

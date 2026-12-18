@@ -1176,6 +1176,7 @@ from rclpy.duration import Duration
 from geometry_msgs.msg import TransformStamped
 from tf2_msgs.msg import TFMessage
 from cognitive3d_ros_msgs.msg import Event
+from cognitive3d_ros_msgs.srv import EndClip, SendClip, StartClip
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 
 rclpy.init()
@@ -1213,6 +1214,18 @@ def broadcast_for(seconds, stopping):
         rclpy.spin_once(node, timeout_sec=0.05)
 
 
+def call(service_type, name, request):
+    client = node.create_client(service_type, name)
+    if not client.wait_for_service(timeout_sec=10.0):
+        print(f'{name}: no service', flush=True)
+        return None
+    future = client.call_async(request)
+    rclpy.spin_until_future_complete(node, future, timeout_sec=10.0)
+    response = future.result()
+    print(f'{name}: {response}', flush=True)
+    return response
+
+
 def publish(name, frame_id, point):
     event = Event()
     event.name = name
@@ -1225,6 +1238,10 @@ def publish(name, frame_id, point):
 point = tuple(float(v) for v in os.environ['EVENT_POINT'].split(','))
 broadcast_for(1.5, stopping=True)
 publish('test.at_frame', os.environ['EVENT_FRAME'], point)
+clip = StartClip.Request(title='Pick at the fixture', tags=['pick', 'fixture'],
+                         properties_json='{"attempt":1}', frame_id=os.environ['EVENT_FRAME'])
+clip.point.x, clip.point.y, clip.point.z = point
+started = call(StartClip, '/cognitive3d/start_clip', clip)
 publish('test.unknown_frame', 'no_such_frame', point)
 publish('test.nan_point', os.environ['EVENT_FRAME'], (float('nan'), 0.0, 0.0))
 publish('test.stopping_frame_live', 'stopping_fixture', (0.0, 0.0, 0.0))
@@ -1239,6 +1256,13 @@ print('stopping_fixture stops', flush=True)
 broadcast_for(6.5, stopping=False)
 publish('test.stopped_frame', 'stopping_fixture', (0.0, 0.0, 0.0))
 publish('test.lagging_frame_later', 'lagging_fixture', (0.0, 0.0, 0.0))
+if started is not None and started.ok:
+    call(EndClip, '/cognitive3d/end_clip', EndClip.Request(clip_id=started.clip_id))
+now = node.get_clock().now()
+call(SendClip, '/cognitive3d/send_clip',
+     SendClip.Request(clip_id='test.sent_clip', title='Sent whole',
+                      start_stamp=(now - Duration(seconds=3.0)).to_msg(),
+                      end_stamp=(now - Duration(seconds=1.0)).to_msg()))
 broadcast_for(2.0, stopping=False)
 node.destroy_node()
 rclpy.shutdown()
@@ -1390,6 +1414,41 @@ if 'arm/elbow' in diagnostic:
     nearest = min((math.dist(p, q) for q in robot), default=math.inf)
     check(nearest < 0.1, f'the elbow status, at a frame that does not resolve, falls back to where '
           f'the robot was: {p}, {nearest:.3f} m from the pose timeline')
+
+# The clips: one started at the frame and ended at the robot through the services, one sent whole.
+import subprocess
+clip_records = [json.load(open(path)) for path in sorted(glob.glob(os.path.join(capture, '*-clips.json')))]
+check(len(clip_records) == 1 and
+      clip_records[0]['path'] == '/v0/capnp/clips/a1b2c3d4-0000-4000-8000-000000000015?version=3' and
+      clip_records[0]['content_type'] == 'application/octet-stream',
+      f'one clips part, on the clips route for the scene: '
+      f'{[(r["path"], r["content_type"]) for r in clip_records]}')
+clip_parts = json.loads(subprocess.check_output(
+    [sys.executable, '/src/tools/capnp_dump.py',
+     *[os.path.join(capture, r['body_file']) for r in clip_records]]))['files']
+clips = {c['id']: c for part in clip_parts for c in part['clips']}
+check([part['header']['part'] for part in clip_parts] == [1] and
+      all(part['header']['userId'] == 'sim-robot-01' for part in clip_parts),
+      f'the clips part is part 1, from the device: {[part["header"] for part in clip_parts]}')
+picked = [c for c in clips.values() if c['title'] == 'Pick at the fixture']
+sent = clips.get('test.sent_clip')
+check(len(clips) == 2 and len(picked) == 1 and sent is not None,
+      f'both clips were sent: {sorted(clips)}')
+if picked:
+    c = picked[0]
+    check(len(c['id']) == 36 and c['tags'] == ['pick', 'fixture'] and
+          c['properties'] == {'attempt': 1.0},
+          f'the started clip has a generated id, its tags and its property: {c}')
+    check(c['start'] is not None and max(abs(a - b) for a, b in zip(c['start'], want)) < 1e-3,
+          f'the started clip starts at the frame, as the event there is: {c["start"]}')
+    nearest = min((math.dist(c['end'], q) for q in robot), default=math.inf) if c['end'] else math.inf
+    check(nearest < 0.1, f'the clip ended with no frame ends where the robot was: {c["end"]}')
+    check(c['endMs'] - c['startMs'] > 6000,
+          f'the clip spans the 6.5 s between its start and end: {c["endMs"] - c["startMs"]} ms')
+if sent is not None:
+    check(abs(sent['endMs'] - sent['startMs'] - 2000) < 50 and sent['start'] is None and
+          sent['end'] is None and sent['tags'] == [],
+          f'the clip sent whole spans its two stamps, 2 s, with no positions: {sent}')
 
 fallbacks = [s for body in bodies('sensors') for series in body.get('data', [])
              if series['name'] == 'c3d.event_position_fallbacks' for s in series['data']]

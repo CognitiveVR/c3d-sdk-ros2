@@ -1,0 +1,6 @@
+{
+  "description" : "An id with a space, which is outside A-Z a-z 0-9 . _ : -.",
+  "status" : 400,
+  "field" : "clips[0].id",
+  "message" : "clips[0].id: 'clip 7' has a character outside A-Z a-z 0-9 . _ : -"
+}

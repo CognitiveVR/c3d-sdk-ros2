@@ -5,7 +5,7 @@
   <version>3.0.0</version>
   <description>
     Service and message definitions for the Cognitive3D ROS 2 SDK. The services
-    that start and end a session and the message that records an event, for a
+    that start and end a session and its clips, and the message that records an event, for a
     process other than the telemetry node. Kept in their own package so a
     mission or task node can depend on the interfaces without pulling in the
     SDK, its libcurl link or its tf2 subscriptions.
