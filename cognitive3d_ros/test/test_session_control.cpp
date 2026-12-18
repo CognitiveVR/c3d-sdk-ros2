@@ -828,6 +828,14 @@ TEST_F(ClipServiceTest, ARefusedClipSaysWhyAndRecordsNothing) {
   EXPECT_NE(too_soon->message.find("less than 500 ms after startMs"), std::string::npos)
       << too_soon->message;
 
+  auto pointless = std::make_shared<StartClip::Request>();
+  pointless->point.x = 1.0;
+  auto placed_at_robot = Call<StartClip>(start_clip_, pointless);
+  ASSERT_NE(placed_at_robot, nullptr);
+  EXPECT_TRUE(placed_at_robot->ok) << placed_at_robot->message;
+  EXPECT_NE(placed_at_robot->message.find("without a frame_id"), std::string::npos)
+      << placed_at_robot->message;
+
   auto unknown = EndAClip("never-started");
   ASSERT_NE(unknown, nullptr);
   EXPECT_FALSE(unknown->ok);
@@ -837,7 +845,7 @@ TEST_F(ClipServiceTest, ARefusedClipSaysWhyAndRecordsNothing) {
   auto session_ended = End("done");
   ASSERT_NE(session_ended, nullptr);
   ASSERT_TRUE(session_ended->ok);
-  EXPECT_EQ(ClipChunkUrls().size(), 1u) << "the clip open at the session's end, ended there";
+  EXPECT_EQ(ClipChunkUrls().size(), 1u) << "the clips open at the session's end, ended there";
 }
 
 class EventPositionTest : public SessionControlTest {

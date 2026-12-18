@@ -276,8 +276,9 @@ class Session {
   //
   // Memory-only like every Record*: ended clips are batched and sent as parts of the clips stream,
   // numbered from 1, at the auto-send interval, at Flush and at End. End closes every clip still
-  // open at the session's end time; one that would be shorter than kMinClipDurationMilliseconds
-  // there is discarded with a warning and counted in Stats::clips_discarded_at_session_end.
+  // open at the session's end time; one ClipProblem refuses with that end, such as one shorter than
+  // kMinClipDurationMilliseconds or one ending more than a day after the wall clock, is discarded
+  // with a warning and counted in Stats::clips_discarded_at_session_end.
   //
   // A session that sends only clips is never processed, and its clips never show. Every session
   // this class opens sends events (its start and end), so this one always has them.

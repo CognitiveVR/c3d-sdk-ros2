@@ -2417,7 +2417,7 @@ void Session::End(const std::string& reason, std::optional<double> end_time) {
     const std::uint64_t now_ms = WallNowMilliseconds();
     for (Clip& clip : impl_->open_clips) {
       clip.end_epoch_milliseconds = end_ms;
-      const std::string problem = ClipProblem(clip, std::max(now_ms, end_ms));
+      const std::string problem = ClipProblem(clip, now_ms);
       if (problem.empty()) {
         impl_->QueueClipLocked(std::move(clip));
       } else {
@@ -2847,8 +2847,14 @@ bool Session::StartClip(std::uint64_t start_epoch_milliseconds, const ClipDetail
   // can never be sent is refused when it starts rather than when it ends.
   Clip clip = ClipOf(details, start_epoch_milliseconds,
                      start_epoch_milliseconds + kMinClipDurationMilliseconds);
-  const std::string problem =
-      ClipProblem(clip, std::max(WallNowMilliseconds(), start_epoch_milliseconds));
+  const std::uint64_t now_ms = WallNowMilliseconds();
+  std::string problem = ClipProblem(clip, std::max(now_ms, start_epoch_milliseconds));
+  if (problem.empty() &&
+      clip.end_epoch_milliseconds > now_ms + kMaxClipEndAheadMilliseconds) {
+    problem = "startMs: " + std::to_string(start_epoch_milliseconds) +
+              " is too far after the gateway's clock for any end to follow it: an end may be at "
+              "most 24 hours after the gateway's clock";
+  }
   if (!problem.empty()) return Refuse(problem, error_out);
   clip.end_epoch_milliseconds = 0;
   std::lock_guard<std::mutex> lock(impl_->mu);

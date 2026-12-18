@@ -42,10 +42,11 @@ ros2 service call /cognitive3d/end_clip cognitive3d_ros_msgs/srv/EndClip \
 clip's end. Every response has `ok`, the `clip_id` and a `message`.
 
 The node holds a started clip until it ends, then sends it whole: the platform has no open clip.
-A clip still open when the session ends is ended at the session's end. One that would be shorter
-than 500 milliseconds there is discarded, with a warning naming it. Clips are kept in memory until
-their part is cut, every 10 seconds and at the session's end, then spooled like every other
-record. A clip still in memory when the process dies is lost, an open one included.
+A clip still open when the session ends is ended at the session's end. One the platform would
+refuse with that end, such as one shorter than 500 milliseconds, is discarded, with a warning
+naming it. Clips are kept in memory until their part is cut, every 10 seconds and at the
+session's end, then spooled like every other record. A clip still in memory when the process dies
+is lost, an open one included.
 
 ## Sending a finished clip
 
@@ -66,8 +67,9 @@ taken as now. A clip ends at least 500 milliseconds after it starts.
 
 A position is converted to the scene's axes like every other position the node records. With a
 `frame_id`, it is looked up in the session's reference frame at tf's latest transform, as an
-event's `frame_id` is. A frame that does not resolve places the position where the robot is, and
-the response's `message` says so. Before the robot's first pose, a clip has no position there.
+event's `frame_id` is. A frame that does not resolve, or a point without a frame, places the
+position where the robot is, and the response's `message` says so. Before the robot's first pose,
+a clip has no position there.
 
 ## Refusals
 

@@ -2912,6 +2912,9 @@ std::optional<c3d::Vec3> Cognitive3DNode::ClipPosition(const std::string& frame,
   if (!frame.empty()) {
     *note = "frame_id '" + frame + "' with that point could not be placed; the robot's position "
             "was used instead";
+  } else if (point.x != 0.0 || point.y != 0.0 || point.z != 0.0) {
+    *note = "a point without a frame_id has nothing to be read in; the robot's position was used "
+            "instead";
   }
   if (pose_sampler_ != nullptr && pose_sampler_->last_body_position(&position)) return position;
   return std::nullopt;

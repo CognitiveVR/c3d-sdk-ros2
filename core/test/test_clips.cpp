@@ -562,6 +562,28 @@ TEST_F(ClipSessionTest, EndClosesEveryOpenClipAtTheSessionsEnd) {
   EXPECT_EQ(error, "no session is open");
 }
 
+TEST_F(ClipSessionTest, NothingTheGatewayWouldRefuseForItsClockIsStartedOrSent) {
+  Build();
+  const std::uint64_t now = NowMs();
+  const std::uint64_t day = kMaxClipEndAheadMilliseconds;
+  std::string error;
+  EXPECT_FALSE(session_->StartClip(now + 2 * day, {}, nullptr, &error));
+  EXPECT_EQ(error.rfind("startMs: ", 0), 0u) << error;
+  EXPECT_FALSE(session_->StartClip(now * 1000, {}, nullptr, &error))
+      << "microseconds, not milliseconds";
+
+  ClipDetails details;
+  details.id = "open";
+  ASSERT_TRUE(session_->StartClip(now - 1000, details, nullptr, &error)) << error;
+  const double end_time = static_cast<double>(now + 2 * day) / 1000.0;
+  session_->End("normal", end_time);
+  session_->PumpUploads();
+  EXPECT_EQ(session_->stats().clips_discarded_at_session_end, 1u)
+      << "an end two days ahead of the clock is one the gateway refuses";
+  EXPECT_EQ(logger_->Warnings("clip 'open'"), 1);
+  EXPECT_TRUE(ClipRequests().empty());
+}
+
 TEST_F(ClipSessionTest, ANewSessionNumbersFromOneAndMayReuseAnId) {
   Build();
   const std::uint64_t start = NowMs() - 10000;

@@ -4,10 +4,10 @@
 # a clip that has already finished with `~/send_clip`.
 #
 # The node holds a started clip until it ends, then sends it whole. A clip still
-# open when the session ends is ended there. One shorter than 500 milliseconds
-# by then is discarded, with a warning, and counted in the node's statistics.
-# Clips are kept in memory until they end: a clip open when the process dies is
-# lost.
+# open when the session ends is ended there. One the platform would refuse with
+# that end, such as one shorter than 500 milliseconds, is discarded with a
+# warning. Clips are kept in memory until they are spooled, every 10 seconds and
+# at the session's end: a clip still in memory when the process dies is lost.
 #
 # The platform turns a session's clips into clips only when the session has gaze
 # or events too: a session that sends nothing but clips is never processed.
@@ -39,8 +39,8 @@ builtin_interfaces/Time stamp
 # Optional. Where the clip starts. Empty `frame_id`, the default, is where the
 # robot is when the node receives the request. A frame, with `point` in meters
 # in it, places the start there instead, looked up as an event's `frame_id` is.
-# A frame that does not resolve places the start where the robot is, and the
-# response's message says so. Before the robot's first pose the clip has no
+# A frame that does not resolve, or a point without a frame, places the start
+# where the robot is, and the response's message says so. Before the robot's first pose the clip has no
 # start position.
 string frame_id
 geometry_msgs/Point point
