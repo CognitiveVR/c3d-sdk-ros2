@@ -44,6 +44,7 @@ Stream StreamFromName(const std::string& n) {
   if (n == "lidar") return Stream::kLidar;
   if (n == "cameraStills") return Stream::kCameraStills;
   if (n == "pose") return Stream::kPose;
+  if (n == "clips") return Stream::kClips;
   return Stream::kEvents;
 }
 
@@ -52,7 +53,8 @@ Stream StreamFromName(const std::string& n) {
 // events chunk, evicted and sent as one.
 bool IsSentStream(const std::string& n) {
   for (Stream s : {Stream::kGaze, Stream::kEvents, Stream::kSensors, Stream::kDynamics,
-                   Stream::kCamera, Stream::kLidar, Stream::kCameraStills, Stream::kPose}) {
+                   Stream::kCamera, Stream::kLidar, Stream::kCameraStills, Stream::kPose,
+                   Stream::kClips}) {
     if (n == StreamName(s)) return true;
   }
   return false;

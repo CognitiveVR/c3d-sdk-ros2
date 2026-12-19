@@ -146,6 +146,17 @@ class TestCapturedRecord(unittest.TestCase):
         self.assertEqual(record['content_type'], 'application/json')
         self.assertEqual(record['body']['part'], 7)
 
+    def test_the_clips_route_is_named_by_its_stream_not_its_capnp_prefix(self):
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{self.port}/v0/capnp/clips/scene-1?version=2',
+            data=b'\x00\x01binary', headers={'Content-Type': 'application/octet-stream'})
+        urllib.request.urlopen(request).read()
+        record = json.loads(next(self.directory.glob('*-clips.json')).read_text())
+        self.assertEqual(record['stream'], 'clips')
+        self.assertEqual(record['version'], '2')
+        self.assertEqual((self.directory / record['body_file']).read_bytes(), b'\x00\x01binary')
+        self.assertTrue(record['body_file'].endswith('-clips.bin'))
+
     def test_every_concurrent_post_gets_its_own_file(self):
         """`ThreadingHTTPServer` serves each request on its own thread, and `COUNT['n'] += 1` is a
         read-modify-write. CPython's GIL makes the window narrow enough that this test does not

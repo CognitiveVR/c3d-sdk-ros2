@@ -31,6 +31,7 @@ add_executable(c3d_core_tests
   test_pose_vectors.cpp
   test_pose_queue.cpp
   test_pose_session.cpp
+  test_clips.cpp
 )
 # capnp and zstd directly, not only through c3d_core: these tests decode what the
 # encoder wrote rather than asking the encoder to decode it, which is the only
@@ -50,6 +51,7 @@ set(C3D_POSE_VECTORS "" CACHE PATH "a directory of pose conformance vectors")
 target_compile_definitions(c3d_core_tests PRIVATE
   C3D_ENVIRONMENT_CASES="${CMAKE_CURRENT_SOURCE_DIR}/environment_cases.json"
   C3D_CAMERA_STILL_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/camera_stills"
+  C3D_CLIP_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/clips"
   C3D_H264_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/h264"
   C3D_POSE_VECTORS_DEFAULT="${C3D_POSE_VECTORS}")
 # A hung test fails at the timeout instead of holding the run; the slowest takes about 13 s.

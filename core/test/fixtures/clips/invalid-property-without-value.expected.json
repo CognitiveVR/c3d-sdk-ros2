@@ -1,0 +1,6 @@
+{
+  "description" : "A clip property with a key and no value.",
+  "status" : 400,
+  "field" : "clips[0].properties[0]",
+  "message" : "clips[0].properties[0]: 'dynamicId' has no value set"
+}

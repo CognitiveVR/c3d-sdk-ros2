@@ -1,0 +1,4 @@
+{
+  "description" : "The header and one clip with only its required fields: id, startMs and endMs.",
+  "status" : 200
+}

@@ -1,0 +1,6 @@
+{
+  "description" : "A title set to \"\": leave it unset for an untitled clip.",
+  "status" : 400,
+  "field" : "clips[0].title",
+  "message" : "clips[0].title: must not be empty; leave it unset when there is none"
+}

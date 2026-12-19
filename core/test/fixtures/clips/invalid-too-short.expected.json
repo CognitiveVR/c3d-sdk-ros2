@@ -1,0 +1,6 @@
+{
+  "description" : "A clip that ends 400 ms after it starts; the least is 500 ms.",
+  "status" : 400,
+  "field" : "clips[0].endMs",
+  "message" : "clips[0].endMs: 1700000001400 is less than 500 ms after startMs 1700000001000"
+}

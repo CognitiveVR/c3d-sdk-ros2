@@ -1,0 +1,6 @@
+{
+  "description" : "A 41-character tag.",
+  "status" : 400,
+  "field" : "clips[0].tags[3]",
+  "message" : "clips[0].tags[3]: a 41-character value is longer than 40 characters"
+}

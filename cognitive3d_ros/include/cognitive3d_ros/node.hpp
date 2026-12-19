@@ -25,7 +25,10 @@
 #include "c3d/remote_variables.hpp"
 #include "c3d/transport.hpp"
 #include "cognitive3d_ros_msgs/msg/event.hpp"
+#include "cognitive3d_ros_msgs/srv/end_clip.hpp"
 #include "cognitive3d_ros_msgs/srv/end_session.hpp"
+#include "cognitive3d_ros_msgs/srv/send_clip.hpp"
+#include "cognitive3d_ros_msgs/srv/start_clip.hpp"
 #include "cognitive3d_ros_msgs/srv/start_session.hpp"
 
 #include "cognitive3d_ros/action_discovery.hpp"
@@ -327,6 +330,25 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   void OnEndSessionRequest(
       const std::shared_ptr<cognitive3d_ros_msgs::srv::EndSession::Request> request,
       std::shared_ptr<cognitive3d_ros_msgs::srv::EndSession::Response> response);
+  // The clip services. Each refuses whole, nothing recorded, with the reason in the response.
+  void OnStartClipRequest(
+      const std::shared_ptr<cognitive3d_ros_msgs::srv::StartClip::Request> request,
+      std::shared_ptr<cognitive3d_ros_msgs::srv::StartClip::Response> response);
+  void OnEndClipRequest(const std::shared_ptr<cognitive3d_ros_msgs::srv::EndClip::Request> request,
+                        std::shared_ptr<cognitive3d_ros_msgs::srv::EndClip::Response> response);
+  void OnSendClipRequest(
+      const std::shared_ptr<cognitive3d_ros_msgs::srv::SendClip::Request> request,
+      std::shared_ptr<cognitive3d_ros_msgs::srv::SendClip::Response> response);
+  // A clip's stamp in wire seconds: now when it is zero, otherwise placed as a header stamp is.
+  // False, with the reason, for a stamp more than an hour old or more than a second ahead, which
+  // HeaderStampToWireTime would quietly take as now.
+  bool ClipStampToWire(const builtin_interfaces::msg::Time& stamp, const char* field,
+                       double* wire, std::string* error) const;
+  // Where a clip starts or ends: at `point` in `frame` when a frame is given and resolves,
+  // otherwise where the robot is, or unset before its first pose. `note` says when a frame was
+  // given and the robot's position used instead.
+  std::optional<c3d::Vec3> ClipPosition(const std::string& frame,
+                                        const geometry_msgs::msg::Point& point, std::string* note);
   // Applies `session_name` (falling back through the parameter to the session id,
   // so a session can never inherit the previous one's name) and the
   // `session_properties` parameter. Returns the name it settled on.
@@ -433,6 +455,9 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
 
   rclcpp::Service<cognitive3d_ros_msgs::srv::StartSession>::SharedPtr start_session_srv_;
   rclcpp::Service<cognitive3d_ros_msgs::srv::EndSession>::SharedPtr end_session_srv_;
+  rclcpp::Service<cognitive3d_ros_msgs::srv::StartClip>::SharedPtr start_clip_srv_;
+  rclcpp::Service<cognitive3d_ros_msgs::srv::EndClip>::SharedPtr end_clip_srv_;
+  rclcpp::Service<cognitive3d_ros_msgs::srv::SendClip>::SharedPtr send_clip_srv_;
   rclcpp::Subscription<cognitive3d_ros_msgs::msg::Event>::SharedPtr event_sub_;
   // Humble only: `~/events` again, taken as bytes, for OnEventBytes. A second subscription rather
   // than reading the bytes in `event_sub_`, because Cyclone DDS's own take reads an older

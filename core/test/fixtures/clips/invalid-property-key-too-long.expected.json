@@ -1,0 +1,6 @@
+{
+  "description" : "A property key of 129 bytes.",
+  "status" : 400,
+  "field" : "clips[0].properties[0].key",
+  "message" : "clips[0].properties[0].key: a 129-byte value is longer than 128 bytes"
+}

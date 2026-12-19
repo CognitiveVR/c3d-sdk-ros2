@@ -1,0 +1,6 @@
+{
+  "description" : "A clip with 21 tags.",
+  "status" : 400,
+  "field" : "clips[0].tags",
+  "message" : "clips[0].tags: 21 entries, more than 20"
+}

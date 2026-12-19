@@ -1817,6 +1817,27 @@ LifecycleNodeInterface::CallbackReturn Cognitive3DNode::on_configure(
         OnEndSessionRequest(request, response);
       },
       ServiceQos(), callback_group_);
+  start_clip_srv_ = create_service<cognitive3d_ros_msgs::srv::StartClip>(
+      "~/start_clip",
+      [this](const std::shared_ptr<cognitive3d_ros_msgs::srv::StartClip::Request> request,
+             std::shared_ptr<cognitive3d_ros_msgs::srv::StartClip::Response> response) {
+        OnStartClipRequest(request, response);
+      },
+      ServiceQos(), callback_group_);
+  end_clip_srv_ = create_service<cognitive3d_ros_msgs::srv::EndClip>(
+      "~/end_clip",
+      [this](const std::shared_ptr<cognitive3d_ros_msgs::srv::EndClip::Request> request,
+             std::shared_ptr<cognitive3d_ros_msgs::srv::EndClip::Response> response) {
+        OnEndClipRequest(request, response);
+      },
+      ServiceQos(), callback_group_);
+  send_clip_srv_ = create_service<cognitive3d_ros_msgs::srv::SendClip>(
+      "~/send_clip",
+      [this](const std::shared_ptr<cognitive3d_ros_msgs::srv::SendClip::Request> request,
+             std::shared_ptr<cognitive3d_ros_msgs::srv::SendClip::Response> response) {
+        OnSendClipRequest(request, response);
+      },
+      ServiceQos(), callback_group_);
 
   // Named on every run, because a missing translator has no other symptom than a topic whose
   // report line reads `no-xlat` -- which is also what an allowlisted topic nobody wrote a
@@ -2821,6 +2842,168 @@ void Cognitive3DNode::OnEndSessionRequest(
   response->ok = true;
   RCLCPP_INFO(get_logger(), "session %s ended (%s)", response->session_id.c_str(),
               request->reason.c_str());
+}
+
+namespace {
+
+bool StampIsZero(const builtin_interfaces::msg::Time& stamp) {
+  return stamp.sec == 0 && stamp.nanosec == 0;
+}
+
+double StampSeconds(const builtin_interfaces::msg::Time& stamp) {
+  return static_cast<double>(stamp.sec) + static_cast<double>(stamp.nanosec) * 1e-9;
+}
+
+// The details every clip service shares, or false with the reason.
+bool ClipDetailsFromRequest(const std::string& clip_id, const std::string& title,
+                            const std::vector<std::string>& tags,
+                            const std::string& properties_json, c3d::ClipDetails* details,
+                            std::string* error) {
+  details->id = clip_id;
+  if (!title.empty()) details->title = title;
+  details->tags = tags;
+  std::string parse_error;
+  if (!c3d::ParsePropertiesJson(properties_json, &details->properties, &parse_error)) {
+    *error = "properties_json: " + parse_error;
+    return false;
+  }
+  for (const auto& property : details->properties) {
+    if (InSdkNamespace(property.first)) {
+      *error = "properties_json: '" + property.first + "' is in the c3d. namespace, which is the "
+               "SDK's";
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool Cognitive3DNode::ClipStampToWire(const builtin_interfaces::msg::Time& stamp,
+                                      const char* field, double* wire,
+                                      std::string* error) const {
+  if (StampIsZero(stamp) || !clock_policy_) {
+    *wire = WireNow();
+    return true;
+  }
+  const double ros_now = clock_policy_->RosTime();
+  const double age = ros_now - StampSeconds(stamp);
+  if (ros_now > 0.0 && (age > 3600.0 || age < -1.0)) {
+    *error = Printf("%s: %.3f s %s the node's ROS clock; a stamp more than an hour old or more "
+                    "than a second ahead is refused (zero means now)",
+                    field, std::fabs(age), age > 0.0 ? "behind" : "ahead of");
+    return false;
+  }
+  *wire = clock_policy_->HeaderStampToWireTime(StampSeconds(stamp));
+  return true;
+}
+
+std::optional<c3d::Vec3> Cognitive3DNode::ClipPosition(const std::string& frame,
+                                                       const geometry_msgs::msg::Point& point,
+                                                       std::string* note) {
+  c3d::Vec3 position;
+  if (!frame.empty() && pose_sampler_ != nullptr) {
+    if (std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z) &&
+        pose_sampler_->LookupEventPoint(frame, c3d::Vec3{point.x, point.y, point.z},
+                                        get_clock()->now(), &position)) {
+      return position;
+    }
+  }
+  if (!frame.empty()) {
+    *note = "frame_id '" + frame + "' with that point could not be placed; the robot's position "
+            "was used instead";
+  } else if (point.x != 0.0 || point.y != 0.0 || point.z != 0.0) {
+    *note = "a point without a frame_id has nothing to be read in; the robot's position was used "
+            "instead";
+  }
+  if (pose_sampler_ != nullptr && pose_sampler_->last_body_position(&position)) return position;
+  return std::nullopt;
+}
+
+void Cognitive3DNode::OnStartClipRequest(
+    const std::shared_ptr<cognitive3d_ros_msgs::srv::StartClip::Request> request,
+    std::shared_ptr<cognitive3d_ros_msgs::srv::StartClip::Response> response) {
+  response->ok = false;
+  if (runner_ == nullptr || !runner_->active()) {
+    response->message = "no session is running; call ~/start_session first";
+    return;
+  }
+  c3d::ClipDetails details;
+  double start = 0.0;
+  if (!ClipDetailsFromRequest(request->clip_id, request->title, request->tags,
+                              request->properties_json, &details, &response->message) ||
+      !ClipStampToWire(request->stamp, "stamp", &start, &response->message)) {
+    RCLCPP_WARN(get_logger(), "clip not started: %s", response->message.c_str());
+    return;
+  }
+  std::string note;
+  details.start_position = ClipPosition(request->frame_id, request->point, &note);
+  std::string id;
+  if (!runner_->StartClip(start, details, &id, &response->message)) {
+    RCLCPP_WARN(get_logger(), "clip not started: %s", response->message.c_str());
+    return;
+  }
+  response->ok = true;
+  response->clip_id = id;
+  response->message = note;
+}
+
+void Cognitive3DNode::OnEndClipRequest(
+    const std::shared_ptr<cognitive3d_ros_msgs::srv::EndClip::Request> request,
+    std::shared_ptr<cognitive3d_ros_msgs::srv::EndClip::Response> response) {
+  response->ok = false;
+  response->clip_id = request->clip_id;
+  if (runner_ == nullptr || !runner_->active()) {
+    response->message = "no session is running";
+    return;
+  }
+  double end = 0.0;
+  if (!ClipStampToWire(request->stamp, "stamp", &end, &response->message)) {
+    RCLCPP_WARN(get_logger(), "clip '%s' not ended: %s", request->clip_id.c_str(),
+                response->message.c_str());
+    return;
+  }
+  std::string note;
+  const std::optional<c3d::Vec3> end_position =
+      ClipPosition(request->frame_id, request->point, &note);
+  if (!runner_->EndClip(request->clip_id, end, end_position, &response->message)) {
+    RCLCPP_WARN(get_logger(), "clip '%s' not ended: %s", request->clip_id.c_str(),
+                response->message.c_str());
+    return;
+  }
+  response->ok = true;
+  response->message = note;
+}
+
+void Cognitive3DNode::OnSendClipRequest(
+    const std::shared_ptr<cognitive3d_ros_msgs::srv::SendClip::Request> request,
+    std::shared_ptr<cognitive3d_ros_msgs::srv::SendClip::Response> response) {
+  response->ok = false;
+  if (runner_ == nullptr || !runner_->active()) {
+    response->message = "no session is running; call ~/start_session first";
+    return;
+  }
+  if (StampIsZero(request->start_stamp)) {
+    response->message = "start_stamp is required";
+    return;
+  }
+  c3d::ClipDetails details;
+  double start = 0.0;
+  double end = 0.0;
+  if (!ClipDetailsFromRequest(request->clip_id, request->title, request->tags,
+                              request->properties_json, &details, &response->message) ||
+      !ClipStampToWire(request->start_stamp, "start_stamp", &start, &response->message) ||
+      !ClipStampToWire(request->end_stamp, "end_stamp", &end, &response->message)) {
+    RCLCPP_WARN(get_logger(), "clip not sent: %s", response->message.c_str());
+    return;
+  }
+  std::string id;
+  if (!runner_->RecordClip(start, end, details, &id, &response->message)) {
+    RCLCPP_WARN(get_logger(), "clip not sent: %s", response->message.c_str());
+    return;
+  }
+  response->ok = true;
+  response->clip_id = id;
 }
 
 std::optional<double> Cognitive3DNode::SessionEndOnWire() const {

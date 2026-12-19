@@ -1,0 +1,6 @@
+{
+  "description" : "A clip start in epoch seconds.",
+  "status" : 400,
+  "field" : "clips[0].startMs",
+  "message" : "clips[0].startMs: 1700000001 is before 2017-07-14 UTC in epoch milliseconds (an unset field, seconds instead of milliseconds, or a clock that is not the wall clock)"
+}

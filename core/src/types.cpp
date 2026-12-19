@@ -23,13 +23,14 @@ const char* StreamName(Stream s) {
     case Stream::kLidar: return "lidar";
     case Stream::kCameraStills: return "cameraStills";
     case Stream::kPose: return "pose";
+    case Stream::kClips: return "clips";
   }
   return "events";
 }
 
 bool IsBinaryStream(Stream s) {
   return s == Stream::kCamera || s == Stream::kLidar || s == Stream::kCameraStills ||
-         s == Stream::kPose;
+         s == Stream::kPose || s == Stream::kClips;
 }
 
 int StreamPriority(Stream s) {
@@ -50,6 +51,8 @@ int StreamPriority(Stream s) {
     case Stream::kCameraStills: return 0;
     // A rig's pose is the spatial timeline gaze is, joint by joint: gaze's tier.
     case Stream::kPose: return 1;
+    // A clip is a few hundred bytes that someone chose to mark: the events' tier.
+    case Stream::kClips: return 3;
   }
   return 1;
 }

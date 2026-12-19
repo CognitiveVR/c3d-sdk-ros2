@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "c3d/clip.hpp"
 #include "c3d/scan_block.hpp"
 #include "c3d/sensor_blocks.hpp"
 #include "c3d/types.hpp"
@@ -71,5 +72,19 @@ std::string SerializePosePayload(const BinaryEnvelope& envelope, std::uint32_t p
                                  const std::vector<PoseManifestRecord>& manifests,
                                  const std::vector<pose::QueuedBlock>& blocks,
                                  std::int64_t start_us, std::int64_t end_us);
+
+// The header of a clips part: the session schema's SessionHeader, less what a clips part never
+// sends (hmdType, lobbyId, session properties and the Android plugin's flag).
+struct ClipsEnvelope {
+  std::string format_version;
+  std::string session_id;
+  std::string user_id;
+  std::uint64_t session_start_ms = 0;
+  std::uint32_t part = 0;
+};
+
+// A ClipsPayload of `clips`, each written as it is: ClipProblem has held each to the gateway's
+// rules already.
+std::string SerializeClips(const ClipsEnvelope& envelope, const std::vector<Clip>& clips);
 
 }  // namespace c3d

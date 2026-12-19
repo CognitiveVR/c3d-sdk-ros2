@@ -78,6 +78,7 @@ std::uint64_t PartBase(Stream stream) {
     case Stream::kCameraStills:
       break;
     case Stream::kPose:
+    case Stream::kClips:
       return 1;
   }
   return 0;
@@ -92,12 +93,16 @@ const char* FormatVersion(Stream stream) {
   return "1.0";
 }
 
+bool IsSceneKeyed(Stream stream) { return !IsBinaryStream(stream) || stream == Stream::kClips; }
+
 std::string BuildUrl(const std::string& protocol, const std::string& gateway,
                      const std::string& network_version, Stream stream,
                      const std::string& scene_id, const std::string& scene_version) {
   std::ostringstream os;
-  os << protocol << "://" << gateway << "/v" << network_version << "/" << StreamName(stream);
-  if (!IsBinaryStream(stream)) os << "/" << scene_id << "?version=" << scene_version;
+  os << protocol << "://" << gateway << "/v" << network_version << "/";
+  if (stream == Stream::kClips) os << "capnp/";
+  os << StreamName(stream);
+  if (IsSceneKeyed(stream)) os << "/" << scene_id << "?version=" << scene_version;
   return os.str();
 }
 
@@ -128,7 +133,9 @@ bool ParseChunkUrl(const std::string& url, std::string* host, std::string* scene
 
   std::string scene;
   std::string version;
-  if (segments.size() >= 3) scene = segments[2];
+  // `/v0/capnp/<stream>/<sceneId>` puts the scene one segment further along.
+  const std::size_t scene_at = segments[1] == "capnp" ? 3 : 2;
+  if (segments.size() > scene_at) scene = segments[scene_at];
   if (query_start != std::string::npos) {
     const std::string query = url.substr(query_start + 1);
     const std::size_t key = query.find("version=");

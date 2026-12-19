@@ -62,6 +62,31 @@ constexpr double kPruneIntervalS = 1.0;
 // robot's clock has already passed, would otherwise retry at every worker tick.
 constexpr double kMaxRetryAfterS = 3600.0;
 
+// The most a clips part is cut at, by an estimate of its unpacked size (ClipWireBytes): far below
+// the gateway's 16 MiB per body, so a part is never refused for its size.
+constexpr std::size_t kClipPartBytes = 4u * 1024 * 1024;
+
+// An estimate, from above, of what a clip takes in an unpacked ClipsPayload: its struct and each
+// text, list and position, every one rounded up to whole 8-byte words.
+std::size_t ClipWireBytes(const Clip& clip) {
+  auto text = [](const std::string& t) { return 8 + (t.size() + 1 + 7) / 8 * 8; };
+  std::size_t bytes = 80 + text(clip.id);
+  if (clip.title) bytes += text(*clip.title);
+  for (const std::string& tag : clip.tags) bytes += text(tag);
+  bytes += 2 * 24;
+  for (const auto& property : clip.properties) {
+    bytes += 24 + text(property.first);
+    if (property.second.kind() == PropertyValue::Kind::kString) {
+      bytes += text(property.second.as_string());
+    }
+  }
+  return bytes;
+}
+
+std::uint64_t WallNowMilliseconds() {
+  return static_cast<std::uint64_t>(std::llround(EpochSeconds() * 1000.0));
+}
+
 // The wall-clock span the platform takes a still's time in: 2017-07-14 to 2100-01-01 UTC, in
 // epoch milliseconds.
 constexpr std::uint64_t kEarliestStillMs = 1500000000000ull;
@@ -253,6 +278,15 @@ struct Session::Impl {
   // and recomputing it per part would let two parts of one session disagree about
   // when the session started.
   std::uint64_t session_start_ms = 0;
+
+  // ---- Clips, all guarded by `mu` and cleared by Begin --------------------------
+  // Started and not yet ended, in start order.
+  std::vector<Clip> open_clips;
+  // Ended, waiting for the next clips part, and ClipWireBytes of them all.
+  std::vector<Clip> clips;
+  std::size_t clips_bytes = 0;
+  // Every id started or recorded this session: an id names one clip forever.
+  std::set<std::string> clip_ids;
 
   // ---- The pose stream ------------------------------------------------------
   // SetPoseManifest and RecordPoseSample hand their arguments to the worker through
@@ -541,6 +575,26 @@ struct Session::Impl {
     }
   }
 
+  // Why a new clip with `id` cannot be recorded now, or "". Caller holds `mu`.
+  std::string NewClipRefusalLocked(const std::string& id) const {
+    if (!active) return "no session is open";
+    if (clip_ids.count(id) != 0) {
+      return "id: '" + id + "' is already a clip of this session; an id names one clip forever";
+    }
+    if (clip_ids.size() >= kMaxClipsPerSession) {
+      return "this session already has " + std::to_string(kMaxClipsPerSession) +
+             " clips, the most the platform turns into clips";
+    }
+    return "";
+  }
+
+  // Queues an ended clip for the next clips part. Caller holds `mu`.
+  void QueueClipLocked(Clip clip) {
+    clips_bytes += ClipWireBytes(clip);
+    clips.push_back(std::move(clip));
+    ++stats.clips_recorded;
+  }
+
   // Moves every batch that is due out of the session, allocating each part its
   // number, and takes a ticket for writing them. `force` takes every JSON batch,
   // due or not; `close_binary` closes every open video chunk, scan block and cloud
@@ -592,6 +646,31 @@ struct Session::Impl {
           [ctx, records = std::move(series)] { return SerializeSensors(ctx, records); });
       sensors.clear();
       sensor_sample_count = 0;
+    }
+
+    if (!clips.empty() && (force || clips_bytes >= kClipPartBytes)) {
+      std::size_t taken = 0;
+      while (taken < clips.size()) {
+        std::vector<Clip> part_clips;
+        std::size_t part_bytes = 0;
+        while (taken < clips.size() && part_clips.size() < kMaxClipsPerPart &&
+               (part_clips.empty() || part_bytes + ClipWireBytes(clips[taken]) <= kClipPartBytes)) {
+          part_bytes += ClipWireBytes(clips[taken]);
+          part_clips.push_back(std::move(clips[taken++]));
+        }
+        ClipsEnvelope envelope;
+        envelope.format_version = FormatVersion(Stream::kClips);
+        envelope.session_id = session_id;
+        envelope.user_id = cfg.device_id;
+        envelope.session_start_ms = session_start_ms;
+        envelope.part = static_cast<std::uint32_t>(MakeContext(Stream::kClips).part);
+        const std::size_t n = part_clips.size();
+        add(Stream::kClips, n, [envelope, records = std::move(part_clips)] {
+          return SerializeClips(envelope, records);
+        });
+      }
+      clips.clear();
+      clips_bytes = 0;
     }
 
     const std::size_t dyn_total = dynamics.size() + manifest_pending.size();
@@ -1124,7 +1203,7 @@ struct Session::Impl {
       reason = host;
       why = "it was recorded for " + host + " and this process sends to " + current +
             ". The application key goes only where the current configuration names";
-    } else if (!IsBinaryStream(chunk.stream) &&
+    } else if (IsSceneKeyed(chunk.stream) &&
                (chunk.scene_id.empty() || !SceneVersionNumber(chunk.scene_version, nullptr))) {
       reason = "(no scene)";
       why = "it names no scene version to send it under";
@@ -2226,7 +2305,8 @@ bool Session::Begin() {
     // each of their payloads is numbered by its own sensor's sequence. The pose stream's
     // queue numbers its parts itself, and a new queue is made below.
     impl_->part.clear();
-    for (Stream s : {Stream::kGaze, Stream::kEvents, Stream::kSensors, Stream::kDynamics}) {
+    for (Stream s : {Stream::kGaze, Stream::kEvents, Stream::kSensors, Stream::kDynamics,
+                     Stream::kClips}) {
       impl_->part[s] = PartBase(s);
     }
     // Milliseconds, from the same timestamp the session id embeds, so the binary
@@ -2245,6 +2325,10 @@ bool Session::Begin() {
     impl_->camera_too_large_said.clear();
     impl_->pose_inbox.clear();
     impl_->pose_shapes.clear();
+    impl_->open_clips.clear();
+    impl_->clips.clear();
+    impl_->clips_bytes = 0;
+    impl_->clip_ids.clear();
 
     // Do not clear known_properties: anything the caller set before Begin is
     // legitimate session metadata. Re-mark the whole set as pending so a new
@@ -2310,6 +2394,7 @@ void Session::End(const std::string& reason, std::optional<double> end_time) {
   impl_->PoseWork(Impl::PoseStage::kFlushRest);
   Impl::PendingBatch batch;
   std::string id;
+  std::vector<std::string> discarded_clips;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     if (!impl_->active) return;
@@ -2327,6 +2412,21 @@ void Session::End(const std::string& reason, std::optional<double> end_time) {
       end.properties.emplace_back("sessionlength",
                                   SteadySeconds() - impl_->session_started_steady);
     }
+    // Every clip still open ends with the session.
+    const std::uint64_t end_ms = static_cast<std::uint64_t>(std::llround(end.t * 1000.0));
+    const std::uint64_t now_ms = WallNowMilliseconds();
+    for (Clip& clip : impl_->open_clips) {
+      clip.end_epoch_milliseconds = end_ms;
+      const std::string problem = ClipProblem(clip, now_ms);
+      if (problem.empty()) {
+        impl_->QueueClipLocked(std::move(clip));
+      } else {
+        ++impl_->stats.clips_discarded_at_session_end;
+        ++impl_->stats.records_dropped;
+        discarded_clips.push_back("clip '" + clip.id + "' (" + problem + ")");
+      }
+    }
+    impl_->open_clips.clear();
     impl_->events.push_back(std::move(end));
 
     // The whole set rides the session's last gaze part as well as its first, so a session
@@ -2369,6 +2469,10 @@ void Session::End(const std::string& reason, std::optional<double> end_time) {
   if (!end_spooled) {
     impl_->log->Error("the end of session " + id +
                       " could not be spooled; its marker is left open for recovery to close");
+  }
+  for (const std::string& clip : discarded_clips) {
+    impl_->log->Warn("session " + id + " ended with " + clip +
+                     " still open, and its end cannot close it there; the clip is discarded");
   }
   impl_->log->Info("session " + id + " ended (" + reason + ")");
   impl_->cv.notify_all();
@@ -2712,6 +2816,89 @@ bool Session::RecordCameraStill(const std::string& camera_id, std::uint64_t time
                      "recorded with none (0 x 0) until it is");
   }
   return appended;
+}
+
+namespace {
+
+bool Refuse(const std::string& problem, std::string* error_out) {
+  if (error_out) *error_out = problem;
+  return false;
+}
+
+Clip ClipOf(const ClipDetails& details, std::uint64_t start_epoch_milliseconds,
+            std::uint64_t end_epoch_milliseconds) {
+  Clip clip;
+  clip.id = details.id.empty() ? NewClipId() : details.id;
+  clip.start_epoch_milliseconds = start_epoch_milliseconds;
+  clip.end_epoch_milliseconds = end_epoch_milliseconds;
+  clip.title = details.title;
+  clip.tags = details.tags;
+  clip.start_position = details.start_position;
+  clip.end_position = details.end_position;
+  clip.properties = details.properties;
+  return clip;
+}
+
+}  // namespace
+
+bool Session::StartClip(std::uint64_t start_epoch_milliseconds, const ClipDetails& details,
+                        std::string* id_out, std::string* error_out) {
+  // Everything but the end is checked now, against a stand-in end the rules accept, so a clip that
+  // can never be sent is refused when it starts rather than when it ends.
+  Clip clip = ClipOf(details, start_epoch_milliseconds,
+                     start_epoch_milliseconds + kMinClipDurationMilliseconds);
+  const std::uint64_t now_ms = WallNowMilliseconds();
+  std::string problem = ClipProblem(clip, std::max(now_ms, start_epoch_milliseconds));
+  if (problem.empty() &&
+      clip.end_epoch_milliseconds > now_ms + kMaxClipEndAheadMilliseconds) {
+    problem = "startMs: " + std::to_string(start_epoch_milliseconds) +
+              " is too far after the gateway's clock for any end to follow it: an end may be at "
+              "most 24 hours after the gateway's clock";
+  }
+  if (!problem.empty()) return Refuse(problem, error_out);
+  clip.end_epoch_milliseconds = 0;
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  const std::string refusal = impl_->NewClipRefusalLocked(clip.id);
+  if (!refusal.empty()) return Refuse(refusal, error_out);
+  impl_->clip_ids.insert(clip.id);
+  if (id_out) *id_out = clip.id;
+  impl_->open_clips.push_back(std::move(clip));
+  return true;
+}
+
+bool Session::EndClip(const std::string& id, std::uint64_t end_epoch_milliseconds,
+                      const std::optional<Vec3>& end_position, std::string* error_out) {
+  const std::uint64_t now_ms = WallNowMilliseconds();
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->active) return Refuse("no session is open", error_out);
+  auto open = std::find_if(impl_->open_clips.begin(), impl_->open_clips.end(),
+                           [&](const Clip& clip) { return clip.id == id; });
+  if (open == impl_->open_clips.end()) {
+    return Refuse("id: '" + id + "' is not an open clip of this session", error_out);
+  }
+  Clip clip = *open;
+  clip.end_epoch_milliseconds = end_epoch_milliseconds;
+  if (end_position) clip.end_position = end_position;
+  const std::string problem = ClipProblem(clip, now_ms);
+  if (!problem.empty()) return Refuse(problem, error_out);
+  impl_->open_clips.erase(open);
+  impl_->QueueClipLocked(std::move(clip));
+  return true;
+}
+
+bool Session::RecordClip(std::uint64_t start_epoch_milliseconds,
+                         std::uint64_t end_epoch_milliseconds, const ClipDetails& details,
+                         std::string* id_out, std::string* error_out) {
+  Clip clip = ClipOf(details, start_epoch_milliseconds, end_epoch_milliseconds);
+  const std::string problem = ClipProblem(clip, WallNowMilliseconds());
+  if (!problem.empty()) return Refuse(problem, error_out);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  const std::string refusal = impl_->NewClipRefusalLocked(clip.id);
+  if (!refusal.empty()) return Refuse(refusal, error_out);
+  impl_->clip_ids.insert(clip.id);
+  if (id_out) *id_out = clip.id;
+  impl_->QueueClipLocked(std::move(clip));
+  return true;
 }
 
 bool Session::SetPoseManifests(const std::vector<pose::Manifest>& manifests,

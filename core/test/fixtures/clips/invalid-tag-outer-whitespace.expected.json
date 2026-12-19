@@ -1,0 +1,6 @@
+{
+  "description" : "A tag with a trailing space: send the title as people see it.",
+  "status" : 400,
+  "field" : "clips[0].tags[0]",
+  "message" : "clips[0].tags[0]: must not start or end with whitespace"
+}

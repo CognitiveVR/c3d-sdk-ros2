@@ -110,6 +110,23 @@ An event recorded before the node has a pose has its `point` at the origin and t
 `c3d.position_unknown` set to `true`. [Recording](recording.md) lists the events the node records
 and how to publish your own.
 
+## Clips
+
+A clip is a named, tagged stretch of the session, which Session Replay lists and plays
+([Clips](clips.md)). Clips upload as packed Cap'n Proto, a `ClipsPayload` per part from
+`core/capnp/session_payload.capnp`, numbered from 1 in each session. The part's `header` is a
+`SessionHeader` with `formatVersion` `"1.0"`, the session id, the device id as `userId`, the
+session's start in epoch milliseconds and the `part`. Each clip:
+
+| field | type | what |
+| -- | -- | -- |
+| `id` | text | 1 to 64 characters from `A-Z a-z 0-9 . _ : -`; a UUID unless the caller chose one. One clip per id per session |
+| `startMs`, `endMs` | uint64 | When the clip starts and ends, epoch milliseconds, at least 500 apart |
+| `title` | text | Up to 120 characters; not written when the clip has none |
+| `tags` | list of text | Up to 20 tag titles, each 1 to 40 characters |
+| `start`, `end` | Vec3 | Where the clip starts and ends, in scene coordinates; not written when unknown |
+| `properties` | list | Up to 50 named strings, numbers and booleans |
+
 ## Sensor series
 
 A sensor series is a name and a list of `[time, value]` pairs, with every value a number. A series
@@ -524,6 +541,7 @@ in `core/capnp/camera_payload.capnp`, `core/capnp/camera_still_payload.capnp`,
 `core/capnp/common_payload.capnp`, which holds the `Pose` all of them use. A camera object is a
 `CameraPayload` of `FrameMeta`. A batch of stills is a `CameraStillPayload` of `Still`. A lidar object is a
 `LidarPayload` holding a union of a `ScanBlock` of `ScanEntry` or a `CloudBlock` of `CloudEntry`. The
-pose stream's envelope is `core/capnp/pose_payload.capnp`, at `formatVersion` `"1.0"`. A `Pose` that
+pose stream's envelope is `core/capnp/pose_payload.capnp`, at `formatVersion` `"1.0"`, and a part
+of clips is a `ClipsPayload` of `Clip` from `core/capnp/session_payload.capnp`, at `"1.0"` too. A `Pose` that
 was never written reads as the identity rotation at the origin, because `qw` defaults to 1; a pose
 the node stores is always a real tf lookup.

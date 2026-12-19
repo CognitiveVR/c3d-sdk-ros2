@@ -1,0 +1,57 @@
+# Start a clip in the running Cognitive3D session: the Cognitive3D node's
+# `~/start_clip` service. A clip is a stretch of the session with a title and
+# tags, which Session Replay lists and plays. End it with `~/end_clip`, or send
+# a clip that has already finished with `~/send_clip`.
+#
+# The node holds a started clip until it ends, then sends it whole. A clip still
+# open when the session ends is ended there. One the platform would refuse with
+# that end, such as one shorter than 500 milliseconds, is discarded with a
+# warning. Clips are kept in memory until they are spooled, every 10 seconds and
+# at the session's end: a clip still in memory when the process dies is lost.
+#
+# The platform turns a session's clips into clips only when the session has gaze
+# or events too: a session that sends nothing but clips is never processed.
+
+# Optional. The clip's id: 1 to 64 characters from A-Z a-z 0-9 . _ : -. Empty,
+# the default, generates a UUID. An id names one clip for the whole session: once
+# a clip has started or been sent with it, another with the same id is refused.
+string clip_id
+
+# Optional. Up to 120 characters, never blank. Empty sends no title.
+string title
+
+# Optional. Up to 20 tags, each 1 to 40 characters, never blank and never
+# starting or ending with whitespace. A tag is a tag's title, stored as sent.
+string[] tags
+
+# Optional. A flat JSON object of up to 50 properties, each value keeping its
+# own JSON type, as in StartSession: a key of at most 128 bytes, a string of at
+# most 256 bytes, a number that fits a 32-bit float. Nested objects, arrays,
+# null and keys in the `c3d.` namespace are refused.
+string properties_json
+
+# Optional. When the clip starts, on the caller's ROS clock. Zero, the default,
+# means when the node receives the request. Placed on the wire the way an
+# event's stamp is; a stamp more than an hour old or more than a second ahead is
+# refused.
+builtin_interfaces/Time stamp
+
+# Optional. Where the clip starts. Empty `frame_id`, the default, is where the
+# robot is when the node receives the request. A frame, with `point` in meters
+# in it, places the start there instead, looked up as an event's `frame_id` is.
+# A frame that does not resolve, or a point without a frame, places the start
+# where the robot is, and the response's message says so. Before the robot's first pose the clip has no
+# start position.
+string frame_id
+geometry_msgs/Point point
+---
+# True when the clip was started.
+bool ok
+
+# The clip's id: the one requested, or the one generated. Pass it to
+# `~/end_clip`. Empty on a refusal.
+string clip_id
+
+# On a refusal, why, naming the field the platform would refuse. On success,
+# empty, or a note when the start was placed at the robot instead of the frame.
+string message

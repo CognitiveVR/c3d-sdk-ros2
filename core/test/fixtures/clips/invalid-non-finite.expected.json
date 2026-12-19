@@ -1,0 +1,6 @@
+{
+  "description" : "A NaN start position component.",
+  "status" : 400,
+  "field" : "clips[0].start.y",
+  "message" : "clips[0].start.y: NaN must be finite"
+}

@@ -10,6 +10,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   msg/Event.msg
   srv/StartSession.srv
   srv/EndSession.srv
+  srv/StartClip.srv
+  srv/EndClip.srv
+  srv/SendClip.srv
   DEPENDENCIES builtin_interfaces geometry_msgs
 )
 

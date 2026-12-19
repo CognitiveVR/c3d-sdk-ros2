@@ -1,0 +1,6 @@
+{
+  "description" : "A body that is not a packed ClipsPayload.",
+  "status" : 400,
+  "field" : "malformed payload",
+  "message" : "malformed payload: the request body is not a readable packed Cap'n Proto ClipsPayload"
+}

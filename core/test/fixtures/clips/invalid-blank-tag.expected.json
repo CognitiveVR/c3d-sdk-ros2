@@ -1,0 +1,6 @@
+{
+  "description" : "A tag of only whitespace.",
+  "status" : 400,
+  "field" : "clips[0].tags[1]",
+  "message" : "clips[0].tags[1]: must not be blank"
+}

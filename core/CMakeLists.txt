@@ -75,36 +75,42 @@ capnp_generate_cpp(C3D_CAPNP_SOURCES C3D_CAPNP_HEADERS
   capnp/camera_still_payload.capnp
   capnp/lidar_payload.capnp)
 
-# pose_payload.capnp and camera_still_payload.capnp each declare a `struct Property` in C++
-# namespace cvr::capnp, so their generated headers cannot share a translation unit. Java keeps
-# them apart by outer class; here the pose schema is compiled from a build-time copy whose one
-# `$Cxx.namespace` line says cvr::capnp::pose. The vendored file stays byte for byte the
-# platform's (CHECKSUMS), and nothing on the wire changes: Cap'n Proto sends no type names.
-set(C3D_POSE_CAPNP_DIR "${CMAKE_CURRENT_BINARY_DIR}/capnp-pose")
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/capnp/pose_payload.capnp" C3D_POSE_SCHEMA)
-string(REPLACE "$Cxx.namespace(\"cvr::capnp\");" "$Cxx.namespace(\"cvr::capnp::pose\");"
-       C3D_POSE_SCHEMA_RENAMED "${C3D_POSE_SCHEMA}")
-if(C3D_POSE_SCHEMA_RENAMED STREQUAL C3D_POSE_SCHEMA)
-  message(FATAL_ERROR "pose_payload.capnp no longer says $Cxx.namespace(\"cvr::capnp\"); "
-                      "see the comment above this check")
-endif()
-# Rewritten only when its content changes, so a reconfigure does not regenerate it.
-set(C3D_POSE_SCHEMA_COPY "")
-if(EXISTS "${C3D_POSE_CAPNP_DIR}/pose_payload.capnp")
-  file(READ "${C3D_POSE_CAPNP_DIR}/pose_payload.capnp" C3D_POSE_SCHEMA_COPY)
-endif()
-if(NOT C3D_POSE_SCHEMA_COPY STREQUAL C3D_POSE_SCHEMA_RENAMED)
-  file(WRITE "${C3D_POSE_CAPNP_DIR}/pose_payload.capnp" "${C3D_POSE_SCHEMA_RENAMED}")
-endif()
-# Its relative import of java.capnp resolves next to the copy.
-configure_file(capnp/java.capnp "${C3D_POSE_CAPNP_DIR}/java.capnp" COPYONLY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS capnp/pose_payload.capnp)
-set(CAPNPC_SRC_PREFIX "${C3D_POSE_CAPNP_DIR}")
-capnp_generate_cpp(C3D_POSE_CAPNP_SOURCES C3D_POSE_CAPNP_HEADERS
-  "${C3D_POSE_CAPNP_DIR}/pose_payload.capnp")
-set(CAPNPC_SRC_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/capnp")
-list(APPEND C3D_CAPNP_SOURCES ${C3D_POSE_CAPNP_SOURCES})
-list(APPEND C3D_CAPNP_HEADERS ${C3D_POSE_CAPNP_HEADERS})
+# pose_payload.capnp, session_payload.capnp and camera_still_payload.capnp each declare a
+# `struct Property` in C++ namespace cvr::capnp, so their generated headers cannot share a
+# translation unit. Java keeps them apart by outer class; here the pose and session schemas are
+# compiled from build-time copies whose one `$Cxx.namespace` line names a namespace of their own.
+# The vendored files stay byte for byte the platform's (CHECKSUMS), and nothing on the wire
+# changes: Cap'n Proto sends no type names.
+function(c3d_capnp_in_namespace schema namespace sources_var headers_var)
+  set(dir "${CMAKE_CURRENT_BINARY_DIR}/capnp-${namespace}")
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/capnp/${schema}" original)
+  string(REPLACE "$Cxx.namespace(\"cvr::capnp\");" "$Cxx.namespace(\"cvr::capnp::${namespace}\");"
+         renamed "${original}")
+  if(renamed STREQUAL original)
+    message(FATAL_ERROR "${schema} no longer says $Cxx.namespace(\"cvr::capnp\"); "
+                        "see the comment above c3d_capnp_in_namespace")
+  endif()
+  # Rewritten only when its content changes, so a reconfigure does not regenerate it.
+  set(copy "")
+  if(EXISTS "${dir}/${schema}")
+    file(READ "${dir}/${schema}" copy)
+  endif()
+  if(NOT copy STREQUAL renamed)
+    file(WRITE "${dir}/${schema}" "${renamed}")
+  endif()
+  # Its relative import of java.capnp resolves next to the copy.
+  configure_file(capnp/java.capnp "${dir}/java.capnp" COPYONLY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS capnp/${schema})
+  set(CAPNPC_SRC_PREFIX "${dir}")
+  capnp_generate_cpp(sources headers "${dir}/${schema}")
+  set(${sources_var} ${sources} PARENT_SCOPE)
+  set(${headers_var} ${headers} PARENT_SCOPE)
+endfunction()
+c3d_capnp_in_namespace(pose_payload.capnp pose C3D_POSE_CAPNP_SOURCES C3D_POSE_CAPNP_HEADERS)
+c3d_capnp_in_namespace(session_payload.capnp session C3D_SESSION_CAPNP_SOURCES
+                       C3D_SESSION_CAPNP_HEADERS)
+list(APPEND C3D_CAPNP_SOURCES ${C3D_POSE_CAPNP_SOURCES} ${C3D_SESSION_CAPNP_SOURCES})
+list(APPEND C3D_CAPNP_HEADERS ${C3D_POSE_CAPNP_HEADERS} ${C3D_SESSION_CAPNP_HEADERS})
 
 find_package(nlohmann_json 3.9 QUIET)
 if(NOT nlohmann_json_FOUND)
@@ -143,6 +149,7 @@ add_library(c3d_core STATIC
   src/pose_block.cpp
   src/pose_queue.cpp
   src/pose_manifest.cpp
+  src/clip.cpp
   ${C3D_CAPNP_SOURCES}
 )
 add_library(c3d::core ALIAS c3d_core)
