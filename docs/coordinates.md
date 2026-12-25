@@ -17,6 +17,9 @@ Without a pose the session has no spatial timeline. A sample that finds no trans
 `c3d.pose_failures`, and the node warns every 10 seconds. doctor's `robot pose` check says which
 frames resolve before you launch.
 
+When tf cannot say how high the robot is or how it is tilted, `pose_topic` reads the robot's pose
+from a topic instead ([A pose from a topic](#a-pose-from-a-topic)).
+
 The robot can also be drawn with a model of its own: the scene version's `body` ego, with the pose
 stream on ([The robot's model](pose.md#the-robots-model)), or a Dynamic Object with a mesh of its
 own, `robot_dynamic_object` ([Scenes](scenes.md#the-robot-as-a-dynamic-object)).
@@ -163,16 +166,56 @@ transform advances again. A static transform is never stale.
 AMCL builds `map` to `odom` from x, y and yaw alone, and composing two planar transforms stays
 planar. A robot that climbs a ramp is therefore recorded flat, and every verifier still passes,
 because each compares a session with itself. doctor's `pose channel` check reports how much height
-and tilt the frame in force carried, and whether its usual producer is planar.
+and tilt the frame in force carried, and whether its usual producer is planar. After a drive that
+climbed, [`verify_gaze_contract.py --require-nonplanar`](doctor-and-verification.md#check-the-gaze-contract)
+fails when the session never left the plane.
 
 To record height and tilt, sample a frame whose producer is 6-DOF: `robot_localization` with
-`two_d_mode: false` for `odom`, or a 6-DOF SLAM or localizer for `map`. Failing that, broadcast
-one: publish a 6-DOF estimate, from simulator ground truth, motion capture, or visual or
-lidar-inertial odometry, into tf as the transform to `robot_frame`, and set `reference_frame` to
-its parent frame. Two broadcasters of one child frame conflict in tf and the pose alternates
-between them, so stop the existing broadcaster of that transform (for `robot_localization`,
-`publish_tf: false`). Anchor the new frame at the scene's origin, not at the robot's start, or the
-height and tilt come out right on a path drawn in the wrong place.
+`two_d_mode: false` for `odom`, or a 6-DOF SLAM or localizer for `map`. When a 6-DOF estimate exists
+only as a topic, name it in `pose_topic`.
+
+### A pose from a topic
+
+`pose_topic` reads the robot's pose from a topic and leaves tf as it is, so Nav2 and everything else
+that reads tf is unaffected:
+
+```yaml
+pose_topic: "/ground_truth/odom"
+```
+
+It takes simulator ground truth, motion capture, visual or lidar-inertial odometry, or a 6-DOF
+localizer, as one of these types:
+
+| type | the pose is of |
+| -- | -- |
+| `geometry_msgs/msg/PoseStamped` | `pose_topic_frame`, or `robot_frame` when that is empty |
+| `geometry_msgs/msg/PoseWithCovarianceStamped` | `pose_topic_frame`, or `robot_frame` when that is empty |
+| `nav_msgs/msg/Odometry` | `pose_topic_frame`, or the message's `child_frame_id`, or `robot_frame` when both are empty |
+
+The order of precedence is short: with `pose_topic` set, the topic is the only source of the robot's
+pose, and `reference_frame` and `fallback_reference_frame` are not used. A topic that is silent or
+stops gives no pose, counted as a missing or [stale](#stale-transforms) transform is. The node does
+not go back to tf, because the path would then drop to the floor with nothing in the session to say
+so. The node logs which source it uses at configure, and the session records the topic as
+`c3d.ros.pose_topic`.
+
+- **Where the path is drawn.** The messages' `header.frame_id` takes the place of `reference_frame`:
+  its origin is drawn at the scene's origin. An estimate that starts at zero where the robot started
+  is therefore drawn at the scene's origin, as a path in `odom` is. Have its publisher anchor it at
+  the scene's origin.
+- **What tf still does.** It places everything else on the robot: `gaze_frame`, cameras, lidars, the
+  pose stream's joints and events at a frame of the robot. A frame that tf places by the topic's own
+  `header.frame_id`, such as a landmark under `map`, is placed by it and not through the robot.
+- **A pose of something else.** When the messages give the pose of a tracker or an IMU, set
+  `pose_topic_frame` to its tf frame, and tf carries the pose to `robot_frame`.
+- **Time.** The pose is placed at the message's `header.stamp`, and interpolated between two
+  messages. A stamp of zero counts as the time the message arrived.
+- **Refused messages.** A pose that is not finite, an orientation that is not a unit quaternion, and
+  a `header.frame_id` other than the first message's are skipped, warned about, and counted in
+  `c3d.pose_topic_refused`.
+
+doctor's `robot pose` check reads the topic, and its `pose channel` check says how much height and
+tilt it carried.
 
 ## The gaze channel
 

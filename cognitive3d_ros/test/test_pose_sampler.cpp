@@ -2547,6 +2547,301 @@ TEST_F(PoseSamplerTest, AChangeOfReferenceFrameRestartsTheStaleClock) {
   EXPECT_EQ(sampler.stale_transforms(), 0u);
 }
 
+// ---- pose_topic ----------------------------------------------------------------------------
+
+namespace {
+
+builtin_interfaces::msg::Time Stamp(double seconds) {
+  return MakeTf("", "", 0, 0, 0, seconds).header.stamp;
+}
+
+geometry_msgs::msg::PoseStamped MakePose(const std::string& frame, double x, double y, double z,
+                                         const geometry_msgs::msg::Quaternion& rotation,
+                                         double stamp_s) {
+  geometry_msgs::msg::PoseStamped message;
+  message.header.frame_id = frame;
+  message.header.stamp = Stamp(stamp_s);
+  message.pose.position.x = x;
+  message.pose.position.y = y;
+  message.pose.position.z = z;
+  message.pose.orientation = rotation;
+  return message;
+}
+
+nav_msgs::msg::Odometry MakeOdometry(const std::string& frame, const std::string& child, double x,
+                                     double y, double z,
+                                     const geometry_msgs::msg::Quaternion& rotation,
+                                     double stamp_s) {
+  const auto pose = MakePose(frame, x, y, z, rotation, stamp_s);
+  nav_msgs::msg::Odometry message;
+  message.header = pose.header;
+  message.child_frame_id = child;
+  message.pose.pose = pose.pose;
+  return message;
+}
+
+const geometry_msgs::msg::Quaternion kLevel = Qxyzw(0, 0, 0, 1);
+
+}  // namespace
+
+class PoseTopicTest : public PoseSamplerTest {
+ protected:
+  void Make(const std::string& posed_frame = "", PoseSamplerConfig config = PoseSamplerConfig{}) {
+    source_ = std::make_unique<PoseTopicSource>(buffer_, "/pose", posed_frame, config.robot_frame);
+    config.preferred_reference_frame = kPoseTopicFrame;
+    config.fallback_reference_frame = "";
+    sampler_ = std::make_unique<PoseSampler>(buffer_, config);
+    sampler_->set_pose_topic(source_.get());
+  }
+
+  template <typename Message>
+  void Take(const Message& message) {
+    ASSERT_TRUE(source_->Accept(message, kEventNow)) << source_->last_refusal();
+  }
+
+  std::unique_ptr<PoseTopicSource> source_;
+  std::unique_ptr<PoseSampler> sampler_;
+};
+
+// tf says the robot is on the floor at x = 1, as wheel odometry does on a ramp. The topic says
+// where it is.
+TEST_F(PoseTopicTest, HeightAndTiltReachTheGazeChannelWhateverTfSays) {
+  SetChain(100.0, kLevel);
+  Make();
+  Take(MakePose("map", 4.0, 2.0, 0.5, AxisAngle(0, 1, 0, -15.0), 100.0));
+
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  EXPECT_EQ(status, "map");
+  Flush();
+
+  const auto positions = GazePositions(*transport_);
+  ASSERT_EQ(positions.size(), 1u);
+  EXPECT_NEAR(positions[0].x, 4.0, 1e-4);
+  EXPECT_NEAR(positions[0].y, 2.0, 1e-4);
+  EXPECT_NEAR(positions[0].z, 0.5, 1e-4);
+  // Nose up 15 degrees: a pitch of -15 about +Y lifts +X.
+  const double pitch = 15.0 * M_PI / 180.0;
+  EXPECT_LT(WorstGazeRotationErrorDegrees(*transport_, V3{1, 0, 0},
+                                          V3{std::cos(pitch), 0.0, std::sin(pitch)}),
+            kGazeRotationToleranceDegrees);
+}
+
+TEST_F(PoseTopicTest, ARobotWithNoTfAtAllIsPosed) {
+  Make();
+  geometry_msgs::msg::PoseWithCovarianceStamped message;
+  message.header.frame_id = "/world";  // the tf1 spelling
+  message.header.stamp = Stamp(100.0);
+  message.pose.pose = MakePose("", 1.0, 2.0, 3.0, kLevel, 0.0).pose;
+  Take(message);
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  EXPECT_EQ(status, "world");
+  c3d::Vec3 body;
+  ASSERT_TRUE(sampler_->last_body_position(&body));
+  EXPECT_NEAR(body.z, 3.0, 1e-9);
+}
+
+// The pose of a tracker, or an odometry's child frame, carried to robot_frame through tf.
+TEST_F(PoseTopicTest, APoseOfAnotherFrameIsCarriedToTheRobotFrame) {
+  buffer_->setTransform(MakeTf("base_link", "tracker", 0.2, 0.0, 1.0, 100.0), "test", true);
+  const auto left = AxisAngle(0, 0, 1, 90.0);
+  const auto body_at = [this](double wire_time) {
+    std::string status;
+    EXPECT_TRUE(sampler_->Sample(wire_time, *runner_, &status)) << status;
+    c3d::Vec3 body;
+    sampler_->last_body_position(&body);
+    return body;
+  };
+
+  // Turned left, the tracker's 0.2 m ahead of the body is along +Y.
+  Make();
+  Take(MakeOdometry("odom", "tracker", 5.0, 5.0, 1.5, left, 100.0));
+  c3d::Vec3 body = body_at(1000.0);
+  EXPECT_NEAR(body.x, 5.0, 1e-9);
+  EXPECT_NEAR(body.y, 4.8, 1e-9);
+  EXPECT_NEAR(body.z, 0.5, 1e-9);
+
+  // `pose_topic_frame` wins over the message's own child frame.
+  Make("base_link");
+  Take(MakeOdometry("odom", "tracker", 5.0, 5.0, 1.5, left, 101.0));
+  body = body_at(1001.0);
+  EXPECT_NEAR(body.y, 5.0, 1e-9);
+  EXPECT_NEAR(body.z, 1.5, 1e-9);
+}
+
+TEST_F(PoseTopicTest, WhyThereIsNoPoseIsNamed) {
+  SetChain(100.0, kLevel);
+  Make();
+  std::string status;
+  EXPECT_FALSE(sampler_->Sample(1000.0, *runner_, &status));
+  EXPECT_EQ(status, "no pose received on '/pose'");
+  EXPECT_EQ(sampler_->lookup_failures(), 1u) << "tf resolves, and is not fallen back to";
+
+  EXPECT_FALSE(source_->Accept(MakePose("map", 0, 0, 0, Qxyzw(0, 0, 0, 0), 100.0), kEventNow));
+  EXPECT_FALSE(sampler_->Sample(1000.1, *runner_, &status));
+  EXPECT_NE(status.find("was refused: its orientation is not a rotation"), std::string::npos)
+      << status;
+
+  Take(MakeOdometry("odom", "chassis", 0, 0, 0, kLevel, 100.0));
+  EXPECT_FALSE(sampler_->Sample(1000.2, *runner_, &status));
+  EXPECT_NE(status.find("of frame 'chassis', which tf does not connect to 'base_link'"),
+            std::string::npos)
+      << status;
+}
+
+TEST_F(PoseTopicTest, AMessageThatIsNoPoseIsRefusedAndCounted) {
+  Make();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(source_->Accept(MakePose("map", 0, 0, nan, kLevel, 100.0), kEventNow));
+  EXPECT_EQ(source_->last_refusal(), "its position is not finite");
+  EXPECT_FALSE(source_->Accept(MakePose("map", 0, 0, 0, Qxyzw(nan, 0, 0, 1), 100.0), kEventNow));
+  EXPECT_FALSE(source_->Accept(MakePose("map", 0, 0, 0, Qxyzw(0, 0, 0, 0.5), 100.0), kEventNow));
+  EXPECT_FALSE(source_->Accept(MakePose("map", 0, 0, 0, kLevel, 0.0),
+                               rclcpp::Time(0, 0, RCL_ROS_TIME)))
+      << "a transform stamped zero is a static one, and never stale";
+  EXPECT_EQ(source_->accepted(), 0u);
+  EXPECT_EQ(source_->refused(), 4u);
+
+  // Two origins on one topic: the first one's is kept.
+  Take(MakePose("map", 1, 0, 0, kLevel, 100.0));
+  EXPECT_FALSE(source_->Accept(MakePose("odom", 9, 0, 0, kLevel, 101.0), kEventNow));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status));
+  c3d::Vec3 body;
+  sampler_->last_body_position(&body);
+  EXPECT_NEAR(body.x, 1.0, 1e-9);
+
+  source_->Reset();
+  Take(MakePose("odom", 9, 0, 0, kLevel, 101.0));
+  EXPECT_EQ(source_->reference_frame(), "odom");
+}
+
+TEST_F(PoseTopicTest, AMessageWithNoStampIsTakenAsMeasuredOnArrival) {
+  Make();
+  ASSERT_TRUE(source_->Accept(MakePose("map", 1, 0, 0, kLevel, 0.0),
+                              rclcpp::Time(100, 0, RCL_ROS_TIME)));
+  ASSERT_TRUE(source_->Accept(MakePose("map", 3, 0, 0, kLevel, 0.0),
+                              rclcpp::Time(102, 0, RCL_ROS_TIME)));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  c3d::Vec3 at;
+  ASSERT_TRUE(sampler_->LookupSensorPose("base_link", rclcpp::Time(101, 0, RCL_ROS_TIME), &at,
+                                         nullptr));
+  EXPECT_NEAR(at.x, 2.0, 1e-9);
+}
+
+TEST_F(PoseTopicTest, ATopicThatStopsIsStale) {
+  PoseSamplerConfig config;
+  config.stale_transform_after_s = 5.0;
+  Make("", config);
+  Take(MakePose("map", 1, 0, 0, kLevel, 100.0));
+  std::string status;
+  EXPECT_TRUE(sampler_->Sample(1000.0, *runner_, &status));
+  EXPECT_FALSE(sampler_->Sample(1006.0, *runner_, &status));
+  EXPECT_TRUE(sampler_->last_sample_stale());
+  EXPECT_NE(status.find("map -> base_link has not advanced"), std::string::npos) << status;
+  Take(MakePose("map", 2, 0, 0, kLevel, 106.0));
+  EXPECT_TRUE(sampler_->Sample(1006.1, *runner_, &status));
+}
+
+// 100 m from the origin, a quarter turn between two messages. The robot turned on the spot, so
+// halfway between them it is still on that spot. The pose inverted as one link puts it 29 m off.
+TEST_F(PoseTopicTest, BetweenTwoMessagesAFarAwayRobotTurnsOnTheSpot) {
+  buffer_->setTransform(MakeTf("base_link", "camera", 1.0, 0.0, 0.0, 100.0), "test", true);
+  Make();
+  Take(MakePose("map", 100.0, 0.0, 0.0, kLevel, 100.0));
+  Take(MakePose("map", 100.0, 0.0, 0.0, AxisAngle(0, 0, 1, 90.0), 101.0));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+
+  c3d::Vec3 camera;
+  c3d::Quat rotation;
+  ASSERT_TRUE(sampler_->LookupSensorPose("camera", rclcpp::Time(100, 500000000, RCL_SYSTEM_TIME),
+                                         &camera, &rotation));
+  EXPECT_NEAR(camera.x, 100.0 + std::sqrt(0.5), 1e-6);
+  EXPECT_NEAR(camera.y, std::sqrt(0.5), 1e-6);
+  EXPECT_NEAR(rotation.z, std::sin(M_PI / 8), 1e-6);
+}
+
+// tf's robot is at x = 1 on the floor and the topic's at (4, 2, 0.5). What hangs from the robot
+// goes with the topic; what stands in the topic's own frame stays where tf says it is.
+TEST_F(PoseTopicTest, AFrameFixedToTheSiteIsPosedInTheTopicsFrameDirectly) {
+  buffer_->setTransform(MakeTf("map", "odom", 0, 0, 0, 100.0), "test");
+  buffer_->setTransform(MakeTf("odom", "base_footprint", 1.0, 0.0, 0.0, 100.0), "test");
+  buffer_->setTransform(MakeTf("base_footprint", "base_link", 0, 0, 0.1, 100.0), "test", true);
+  buffer_->setTransform(MakeTf("base_footprint", "laser", 0.3, 0, 0.2, 100.0), "test", true);
+  buffer_->setTransform(MakeTf("map", "wall_camera", 7.0, 0.0, 2.0, 100.0), "test", true);
+  PoseSamplerConfig config;
+  config.watched_event_frames = {"map", "wall_camera", "laser"};
+  Make("", config);
+  Take(MakePose("map", 4.0, 2.0, 0.5, kLevel, 100.0));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+
+  // The laser alone is on a chain that can stop: the wall camera's is static, and `map` is the
+  // topic's own frame.
+  sampler_->ObserveEventFrames(kEventNow);
+  EXPECT_EQ(sampler_->watched_event_frames(), 1u);
+
+  const auto expect_at = [this](const std::string& frame, double x, double y, double z) {
+    c3d::Vec3 point;
+    ASSERT_TRUE(sampler_->LookupEventPoint(frame, c3d::Vec3{}, kEventNow, &point)) << frame;
+    EXPECT_NEAR(point.x, x, 1e-9) << frame;
+    EXPECT_NEAR(point.y, y, 1e-9) << frame;
+    EXPECT_NEAR(point.z, z, 1e-9) << frame;
+    c3d::Vec3 latest;
+    if (frame == "map") return;
+    ASSERT_TRUE(sampler_->LookupLatestSensorPose(frame, &latest, nullptr, nullptr)) << frame;
+    EXPECT_NEAR(latest.x, x, 1e-9) << frame;
+  };
+  expect_at("map", 0.0, 0.0, 0.0);
+  expect_at("wall_camera", 7.0, 0.0, 2.0);
+  expect_at("base_link", 4.0, 2.0, 0.5);
+  // Under base_link's parent, so not under robot_frame, and still on the robot.
+  expect_at("laser", 4.3, 2.0, 0.6);
+}
+
+// `map` above `odom`, and the topic in `odom`: the way from `dock` to the robot goes down through
+// the topic's frame.
+TEST_F(PoseTopicTest, AFrameAboveTheTopicsFrameIsPosedThroughIt) {
+  buffer_->setTransform(MakeTf("map", "odom", 10.0, 0, 0, 100.0), "test");
+  buffer_->setTransform(MakeTf("odom", "base_link", 1.0, 0, 0, 100.0), "test");
+  buffer_->setTransform(MakeTf("map", "dock", 12.0, 0, 0, 100.0), "test", true);
+  Make();
+  Take(MakeOdometry("odom", "base_link", 4.0, 0.0, 0.5, kLevel, 100.0));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  c3d::Vec3 dock;
+  ASSERT_TRUE(sampler_->LookupEventPoint("dock", c3d::Vec3{}, kEventNow, &dock));
+  EXPECT_NEAR(dock.x, 2.0, 1e-9);
+  EXPECT_NEAR(dock.z, 0.0, 1e-9);
+}
+
+TEST_F(PoseTopicTest, TheNodesOwnFramesReachNeitherTheRigNorTheTopology) {
+  buffer_->setTransform(MakeTf("base_link", "camera", 0.1, 0, 0, 100.0), "test", true);
+  Make();
+  Take(MakePose("map", 1.0, 0, 0, kLevel, 100.0));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  Take(MakePose("map", 9.0, 0, 0, kLevel, 100.5));
+  ASSERT_TRUE(sampler_->Sample(1000.5, *runner_, &status)) << status;
+  Flush();
+
+  std::vector<std::string> rig;
+  for (const auto& frame : RigFramesUnder(Tf2RigTransforms(buffer_).Frames(), "base_link", {})) {
+    rig.push_back(frame.name);
+  }
+  EXPECT_EQ(rig, (std::vector<std::string>{"base_link", "camera"}));
+
+  EXPECT_EQ(transport_->CountIn("cognitive3d_pose_topic"), 0);
+  EXPECT_EQ(transport_->CountIn("\"pose_topic\":\"/pose\""), 1);
+  EXPECT_EQ(transport_->CountIn("\"reference_frame\":\"map\""), 1);
+  const auto jumps = LocalisationJumpProperties(*transport_);
+  ASSERT_EQ(jumps.size(), 1u);
+  EXPECT_EQ(jumps[0]["frame"], "map");
+}
+
 TEST(StaleTransformBound, TenSamplePeriodsAndNeverUnderFiveSeconds) {
   EXPECT_DOUBLE_EQ(StaleTransformAfterSeconds(30.0), 5.0);
   EXPECT_DOUBLE_EQ(StaleTransformAfterSeconds(10.0), 5.0);

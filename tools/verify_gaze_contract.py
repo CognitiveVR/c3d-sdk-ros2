@@ -21,13 +21,18 @@ What it checks, on every sample:
            --minimum-forward-segments segments forward. A gaze frame that turns away from the path,
            such as a camera on a pan/tilt head, fails it.
 
+  Planar   whether the height, or the tilt of r, ever changes. Reported; FAILS the run only with
+           --require-nonplanar, for a drive known to climb or tilt. A flat floor and a pose source
+           that cannot carry height read the same.
+
 What a PASS does not prove. Every check compares the session with itself, so a session recorded
-under the wrong pose convention passes: only Session Replay shows a path off the floor plan.
+under the wrong pose convention passes: only Session Replay shows a path off the floor plan. So
+does a climb recorded by a planar pose source, unless --require-nonplanar was passed.
 
 Usage:
     ros2 run cognitive3d_ros verify_gaze_contract.py <session-id>
         --pose-convention unity|gltf_authored|rep103 [--project <id>]
-        [--require-level] [--require-heading]
+        [--require-level] [--require-heading] [--require-nonplanar]
 
 From a source checkout, `uv run tools/verify_gaze_contract.py` takes the same arguments.
 
@@ -125,6 +130,30 @@ AXES = {
     # this row ever needs to differ from unity's, the C++ gaze rule is wrong.
     'gltf_authored': {'forward': (0.0, 0.0, 1.0), 'up': (0.0, 1.0, 0.0), 'up_component': 1},
 }
+
+
+# Below these a session never left the plane. The wire rounds to five decimals, which moves a height
+# by 0.00001 m and a tilt by less than 0.002 degrees.
+PLANAR_HEIGHT_METERS = 0.0005
+PLANAR_TILT_DEGREES = 0.01
+
+
+def spans(readings: list[tuple[float, float]]) -> tuple[float, float]:
+    """(height span in meters, tilt span in degrees) over (height, tilt) readings.
+
+    A span, not a size: a camera pitched on a planar robot is tilted, by the same angle throughout.
+    """
+    heights, tilts = zip(*readings)
+    return max(heights) - min(heights), max(tilts) - min(tilts)
+
+
+def is_planar(height_span: float, tilt_span: float) -> bool:
+    return height_span < PLANAR_HEIGHT_METERS and tilt_span < PLANAR_TILT_DEGREES
+
+
+PLANAR_PROBLEM = ('the height and the tilt never change. On a flat floor that is correct. On a ramp '
+                  'the pose source is planar, as wheel odometry and AMCL are, and the climb was not '
+                  'recorded: set `pose_topic` to a pose with height and tilt')
 
 
 @dataclass(frozen=True)
@@ -268,6 +297,9 @@ def main(argv=None) -> int:
                              'segments reversing, or fewer than --minimum-forward-segments forward '
                              'segments. Only sound for a gaze frame that faces the way the robot '
                              'drives, such as a ground robot\'s body.')
+    parser.add_argument('--require-nonplanar', action='store_true',
+                        help='FAIL a session whose height and tilt never change. For a drive known '
+                             'to leave the plane, such as a ramp.')
     parser.add_argument('--max-heading-degrees', type=float, default=25.0,
                         help='p95 tolerated angle between r\'s forward axis and the path. Loose on '
                              'purpose: a real turn puts the chord off the instantaneous heading, and '
@@ -349,6 +381,17 @@ def main(argv=None) -> int:
                   'or rolled frame (see the session property `c3d.ros.gaze_frame`). If that '
                   'does not apply, re-run with --require-level to make it fatal.')
 
+    height_span, tilt_span = spans([(c.position[axes['up_component']], c.up_angle)
+                                    for c in checked])
+    print(f'  planar           : height changes by {height_span:.4f} m and tilt by '
+          f'{tilt_span:.4f} deg over the session   '
+          f'({"fatal" if args.require_nonplanar else "reported only"} when neither changes)')
+    if is_planar(height_span, tilt_span):
+        if args.require_nonplanar:
+            failures.append(PLANAR_PROBLEM)
+        else:
+            print(f'    NOTE {PLANAR_PROBLEM}')
+
     forward, reversing = heading_errors(checked, args.pose_convention, args.minimum_travel_meters)
     classified = len(forward) + len(reversing)
     reversing_share = len(reversing) / classified if classified else 0.0
@@ -390,7 +433,8 @@ def main(argv=None) -> int:
         return 1
     print(f'  PASS: {len(checked)} samples carry a usable position and rotation and no gaze point'
           f'{", level" if args.require_level else ""}'
-          f'{", facing the path" if args.require_heading else ""}')
+          f'{", facing the path" if args.require_heading else ""}'
+          f'{", not planar" if args.require_nonplanar else ""}')
     return 0
 
 

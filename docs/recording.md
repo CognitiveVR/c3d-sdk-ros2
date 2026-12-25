@@ -585,6 +585,7 @@ counts in none of the restart series.
 | `c3d.thread_exceptions` | exceptions caught on the session's own threads | since configure |
 | `c3d.camera_access_units_dropped` | encoded camera frames no video chunk could take: those after a chunk closed early, until the encoder's next keyframe, a keyframe larger than 9 MiB, and any that changed the image size, the tf frame or the stream's parameter sets without one. 0 on a healthy run | since configure |
 | `c3d.pose_failures` | pose samples with no transform, or a stale one | this session |
+| `c3d.pose_topic_refused` | messages on `pose_topic` that were no usable pose; only with `pose_topic` set | this session |
 | `c3d.stale_poses` | pose samples skipped because the transform stopped advancing | this session |
 | `c3d.localisation_jumps` | localization jumps | this session |
 | `c3d.events_suppressed` | events discarded by the rate cap | this session |

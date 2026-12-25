@@ -462,6 +462,9 @@ bool CarriesTilt(double qx, double qy);
 // really does carry tilt is visible even parked.
 struct PoseChannelFacts {
   std::string frame_in_force;  // the reference frame this run will actually sample against
+  // `pose_topic`, when the pose comes from it. The frame is then the one its messages are in, and
+  // its name says nothing about the producer.
+  std::string pose_topic;
   int samples = 0;             // transforms read during the observation window
   // Rotations that were not EXACTLY a pure yaw. Counted rather than thresholded, because that is
   // what separates the two cases: a planar producer builds its quaternion with roll and pitch of
@@ -473,6 +476,23 @@ struct PoseChannelFacts {
   double max_tilt_degrees = 0.0;
 };
 Check CheckPoseChannel(const PoseChannelFacts& facts);
+
+// `robot pose` when the pose comes from `pose_topic`: whether the topic gives one. Fatal when it
+// does not, as nothing is fallen back to.
+struct PoseTopicFacts {
+  std::string topic;
+  std::string type;  // empty when nothing publishes the topic
+  bool type_handled = false;
+  std::string handled_types;
+  std::uint64_t accepted = 0;
+  std::uint64_t refused = 0;
+  std::string last_refusal;
+  std::string reference_frame;  // the messages' frame_id
+  std::string posed_frame;      // the frame the poses are of
+  std::string robot_frame;
+  bool resolves = false;  // whether robot_frame can be posed from it
+};
+Check CheckPoseTopic(const PoseTopicFacts& facts);
 
 // The pose stream, the robot's tf tree as a rig, as doctor found it. Off by default, and then
 // one `ok` line saying so. On, it names the frames the rig would carry now and says that the

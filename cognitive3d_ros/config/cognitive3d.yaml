@@ -41,6 +41,12 @@
     fallback_reference_frame: "odom"
     reference_frame_grace_s: 5.0        # seconds to wait for reference_frame
     robot_frame: "base_link"
+    # A topic to read the robot's pose from instead of tf, when tf carries no height
+    # or tilt: PoseStamped, PoseWithCovarianceStamped or Odometry. While it is set,
+    # reference_frame and fallback_reference_frame are not used. pose_topic_frame is
+    # the tf frame it gives the pose of, when that is not robot_frame.
+    pose_topic: ""
+    pose_topic_frame: ""
     # A step or a turn in reference_frame larger than these, between poses about
     # 0.1 s apart, records robot.localisation_jump. Below 10 Hz the poses are
     # consecutive samples: raise them in proportion to the longer period.

@@ -26,9 +26,10 @@ another axis needs that parameter, and this check then measures the corrected re
 What a PASS does not establish:
 
   - Both checks compare the session with itself, so a planar pose source passes them: it renders
-    level and along its own path because nothing in it leaves the plane. `doctor`'s pose channel
-    check says whether the pose can carry height and tilt.
-  - Heights are never checked. Only rotations are read.
+    level and along its own path because nothing in it leaves the plane. A session whose height and
+    tilt never change is named as planar, and FAILS only with --require-nonplanar, for a drive known
+    to climb or tilt: on a flat floor it is correct.
+  - No height is compared with where the robot really was.
 
 What a FAIL does not establish:
 
@@ -52,7 +53,7 @@ from c3d_api import env as c3denv, http as c3dhttp
 # The sibling verifier's helper, not a second copy of it. An arbitrary non-unit quaternion does
 # not name a rotation, and `rotate` would SCALE rather than turn -- so a genuine 3 degree tilt
 # stored at norm 0.1 reads 0.03 and passes, as do [0,0,0,0] and all-NaN.
-from verify_gaze_contract import normalized_rotation
+from verify_gaze_contract import PLANAR_PROBLEM, is_planar, normalized_rotation, spans, vector3
 
 GLTF_UP = (0.0, 1.0, 0.0)
 MESH_FORWARD = (1.0, 0.0, 0.0)
@@ -210,6 +211,9 @@ def main(argv=None):
                              'backwards. Reversing is legitimate (undocking, Nav2 recovery) so it is '
                              'kept out of the angle threshold, but an inverted render makes nearly '
                              'every segment reverse, so it cannot be ungated (default 0.25)')
+    parser.add_argument('--require-nonplanar', action='store_true',
+                        help='FAIL a session in which no object\'s height or tilt ever changes. For '
+                             'a drive known to leave the plane, such as a ramp.')
     arguments = parser.parse_args(argv)
 
     environment = c3denv.require_environment()
@@ -223,6 +227,7 @@ def main(argv=None):
             'one that did, check the session id and the project)')
 
     tilts = []
+    readings = {}
     unusable = 0
     registrations = 0
     for row in rows:
@@ -233,7 +238,11 @@ def main(argv=None):
         if quaternion is None:
             unusable += 1
             continue
-        tilts.append(angle_degrees(rotate(render_rotation(quaternion), GLTF_UP), GLTF_UP))
+        tilt = angle_degrees(rotate(render_rotation(quaternion), GLTF_UP), GLTF_UP)
+        tilts.append(tilt)
+        position = vector3(row.get('p'))
+        if position is not None:
+            readings.setdefault(str(row.get('id', '')), []).append((position[1], tilt))
     measurements = len(rows) - registrations
     if measurements <= 0:
         raise SystemExit(f'FAIL {len(rows)} row(s), all of them object registrations rather than '
@@ -278,6 +287,17 @@ def main(argv=None):
         r = len(reversing)
         print(f'       reversing median {reversing[r // 2]:.3f}   worst {reversing[-1]:.3f} deg   '
               f'(reported, not thresholded: undocking and Nav2 recovery really do reverse)')
+
+    object_spans = [spans(of_object) for of_object in readings.values()]
+    height_span = max((height for height, _ in object_spans), default=0.0)
+    tilt_span = max((tilt for _, tilt in object_spans), default=0.0)
+    print(f'  3. PLANAR  height changes by {height_span:.4f} m and tilt by {tilt_span:.4f} deg over '
+          f'the session')
+    if is_planar(height_span, tilt_span):
+        if arguments.require_nonplanar:
+            failures.append(PLANAR_PROBLEM)
+        else:
+            print(f'       NOTE {PLANAR_PROBLEM}')
 
     # A HEADING CHECK THAT EXAMINED NOTHING IS NOT A PASS. Without this the tool would print
     # "HEADING skipped" and then "PASS ... and it faces its path", certifying the very defect

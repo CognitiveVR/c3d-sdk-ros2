@@ -154,6 +154,18 @@ class TheVerdict(unittest.TestCase):
     def test_a_correct_session_passes(self):
         self.assertEqual(self.run_main(drive(straight())), 0)
 
+    def test_a_planar_session_fails_only_when_nonplanar_is_required(self):
+        # A body frame above the origin the registration record names, which is no pose.
+        level = [(x, 0.0, 0.2) for x, _, _ in straight()]
+        self.assertEqual(self.run_main([REGISTRATION] + drive(level), '--require-nonplanar'), 1)
+        climb = [(x, 0.0, 0.05 * x) for x, _, _ in straight()]
+        self.assertEqual(self.run_main(drive(climb), '--require-nonplanar'), 0)
+
+    def test_two_planar_objects_at_different_heights_are_planar(self):
+        low = [dict(row, id='low') for row in drive(straight())]
+        high = [dict(row, id='high') for row in drive([(x, 0.0, 1.0) for x, _, _ in straight()])]
+        self.assertEqual(self.run_main(low + high, '--require-nonplanar'), 1)
+
     def test_a_backwards_session_fails(self):
         self.assertEqual(self.run_main(drive(straight(), orientation=yaw(180))), 1)
 

@@ -24,6 +24,7 @@ import threading
 import unittest
 
 import rclpy
+from geometry_msgs.msg import PoseStamped
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 
@@ -32,6 +33,8 @@ _NAV2 = "cognitive3d_ros_nav2"
 _TOPIC = "/doctor_report/joint_states"
 # Allowlisted, and published by nothing.
 _SILENT = "/doctor_report/line"
+# The robot's pose, climbing, on a graph with no tf.
+_POSE = "/doctor_report/pose"
 _SCENE = "a1b2c3d4-0000-4000-8000-000000000001"
 # Made of runs that no English word, check name or log line contains.
 _KEY = "Qx7Zk2Wv9Bj4Mn8Pr3Ty6Lg5"
@@ -157,6 +160,9 @@ class DoctorReport(unittest.TestCase):
             node.create_publisher(String, _TOPIC, QoSProfile(
                 depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=durability))
             cls.nodes.append(node)
+        cls.stop_climbing = threading.Event()
+        cls.climber = threading.Thread(target=cls.climb, args=(cls.nodes[0],))
+        cls.climber.start()
 
         cls.runs = {}
         cls.spool_modes = {}
@@ -166,7 +172,8 @@ class DoctorReport(unittest.TestCase):
         try:
             # Under http the gateway must name a capture stub, so not the data host's host.
             for protocol, data_host, lines in (
-                    ("https", f"127.0.0.1:{closed_port()}", '    protocol: "https"\n'),
+                    ("https", f"127.0.0.1:{closed_port()}", '    protocol: "https"\n'
+                     f'    pose_topic: "{_POSE}"\n'),
                     ("http", f"localhost:{closed_port()}",
                      f'    protocol: "http"\n    gateway: "127.0.0.1:{closed_port()}"\n')):
                 api = Listener()
@@ -194,7 +201,19 @@ class DoctorReport(unittest.TestCase):
             os.umask(umask)
 
     @classmethod
+    def climb(cls, node):
+        publisher = node.create_publisher(PoseStamped, _POSE, 10)
+        message = PoseStamped()
+        message.header.frame_id = "world"
+        while not cls.stop_climbing.wait(0.05):
+            message.header.stamp = node.get_clock().now().to_msg()
+            message.pose.position.z += 0.01
+            publisher.publish(message)
+
+    @classmethod
     def tearDownClass(cls):
+        cls.stop_climbing.set()
+        cls.climber.join()
         for node in cls.nodes:
             node.destroy_node()
         rclpy.shutdown()
@@ -221,6 +240,18 @@ class DoctorReport(unittest.TestCase):
         self.assertIn(f"{_TOPIC}: its publishers disagree on durability", detail)
         self.assertIn("/joint_state_broadcaster reliable/transient_local", detail)
         self.assertIn("/joint_state_publisher reliable/volatile", detail)
+
+    def test_the_robot_pose_is_read_from_the_pose_topic(self):
+        report, checks, _, _ = self.runs["https"]
+        self.assertEqual(checks.get("robot pose"),
+                         ("ok  ", f"from pose_topic {_POSE} (geometry_msgs/msg/PoseStamped): "
+                                  "base_link in world"), report)
+        label, detail = checks.get("pose channel", ("", report))
+        self.assertEqual(label, "ok  ", report)
+        self.assertIn(f"the pose from {_POSE} carries a third dimension", detail)
+        self.assertNotIn("cognitive3d_pose_topic", report)
+        # The other run sets no pose_topic, and there is no tf.
+        self.assertEqual(self.runs["http"][1].get("robot pose", ("", ""))[0], "FAIL")
 
     def test_a_sensor_is_checked_against_the_type_its_kind_reads(self):
         report, checks, _, _ = self.runs["https"]

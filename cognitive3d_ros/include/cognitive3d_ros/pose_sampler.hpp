@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "cognitive3d_ros/pose_topic.hpp"
 #include "cognitive3d_ros/session_runner.hpp"
 
 namespace cognitive3d_ros {
@@ -43,6 +44,8 @@ struct PoseSamplerConfig {
   // REP-105: map is absolute but jumps on relocalisation, odom is smooth but
   // drifts. We prefer map for position and fall back to odom, and we emit an
   // event when map jumps so a spatial aggregate can exclude the discontinuity.
+  // With `pose_topic` set the node puts kPoseTopicFrame here and leaves the
+  // fallback empty.
   std::string preferred_reference_frame = "map";
   std::string fallback_reference_frame = "odom";
   // How long the preferred frame may still be missing, once the fallback has
@@ -227,7 +230,14 @@ class PoseSampler {
   bool Sample(double wire_time, SessionRunner& runner, std::string* status_out);
   void Reset();
 
+  // Where the poses come from when it is a topic rather than tf, or null, the default. Not owned,
+  // and outlives this. The config's preferred reference frame is then kPoseTopicFrame.
+  void set_pose_topic(const PoseTopicSource* source) { pose_topic_ = source; }
+
   const std::string& active_reference_frame() const { return active_reference_frame_; }
+  // The active reference frame as it is shown and recorded: its name, or, with a pose topic, the
+  // frame the topic's messages are in (the topic's own name when they name none).
+  std::string reference_frame_label() const { return FrameLabel(active_reference_frame_); }
   // The frame anything posed beside the gaze channel is posed in: the one the gaze channel
   // adopted, the fallback when no preferred frame is configured, and "" while the gaze channel
   // is still deciding -- the `reference_frame_grace_s` window included, where it records
@@ -368,6 +378,15 @@ class PoseSampler {
   std::size_t watched_event_frames() const { return event_frames_.size(); }
 
  private:
+  std::string FrameLabel(const std::string& frame) const;
+  // The frame to look `frame` up in: reference_frame_in_force(), except with a pose topic whose
+  // messages are in a frame tf has too, when tf's chain from `frame` to the robot runs through
+  // that frame. `frame` is then fixed to the site rather than to the robot -- a landmark or a
+  // camera on a wall under `map` -- so it is posed in `map` directly. By way of the robot, the
+  // difference between tf's pose of the robot and the topic's would move it.
+  std::string ReferenceFor(const std::string& frame) const;
+  // Why the pose topic gives no pose.
+  std::string PoseTopicProblem() const;
   // Through the capped door, like everything else. The position is passed rather
   // than read back from `last_position_`: a frame report is stamped where the robot
   // is in the frame BEING REPORTED, which on a frame change is not where the last
@@ -378,6 +397,7 @@ class PoseSampler {
 
   std::shared_ptr<tf2_ros::Buffer> buffer_;
   PoseSamplerConfig config_;
+  const PoseTopicSource* pose_topic_ = nullptr;
   FrameConvention resolved_gaze_frame_convention_;
   std::string active_reference_frame_;
   bool have_last_ = false;

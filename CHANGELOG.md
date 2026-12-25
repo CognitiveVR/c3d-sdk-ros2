@@ -21,6 +21,18 @@ marks as provisional may change in a minor release, and its entry here says how 
   services are new in `cognitive3d_ros_msgs` (`StartClip`, `EndClip`, `SendClip`); no existing
   interface changed. In `core/`, `c3d::Session` gains `StartClip`, `EndClip` and `RecordClip`, and
   `c3d/clip.hpp` holds the limits and `c3d::ClipProblem`. See [Clips](docs/clips.md).
+- The robot's pose can come from a topic. tf on most mobile robots is planar, so a robot on a ramp
+  was recorded flat unless a 6-DOF estimate replaced the robot's own transform in tf. `pose_topic`
+  names a `PoseStamped`, `PoseWithCovarianceStamped` or `Odometry` topic to read the pose from
+  instead, and leaves tf alone. `pose_topic_frame` names the frame it poses when that is not
+  `robot_frame`. While it is set tf is not a fallback. The session records the topic as
+  `c3d.ros.pose_topic` and counts the messages it could not use in `c3d.pose_topic_refused`, and
+  doctor's `robot pose` and `pose channel` checks read the topic. Both parameters are empty by
+  default, which changes nothing. See
+  [A pose from a topic](docs/coordinates.md#a-pose-from-a-topic).
+- `verify_gaze_contract.py` and `verify_dynamics_level.py` say when a session's height and tilt never
+  change, which a flat floor and a planar pose source both produce, and `--require-nonplanar` fails
+  the run for it. Without the flag the exit status is what it was.
 
 ### Fixed
 

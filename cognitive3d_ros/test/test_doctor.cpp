@@ -1690,6 +1690,58 @@ TEST(PoseChannel, AFlatReadingOnAFrameWhoseUsualProducerIsPlanarIsAdvisory) {
   }
 }
 
+// A topic's name says nothing about its producer, but a producer with six degrees of freedom does
+// not read exactly zero.
+TEST(PoseChannel, AFlatPoseTopicIsAdvisoryAndNamedByItsTopic) {
+  auto facts = Flat("cognitive3d_pose_topic");
+  facts.pose_topic = "/odometry/filtered";
+  const Check flat = CheckPoseChannel(facts);
+  EXPECT_EQ(flat.severity, Severity::kAdvisory);
+  EXPECT_NE(flat.detail.find("the pose from /odometry/filtered recorded"), std::string::npos)
+      << flat.detail;
+  EXPECT_NE(flat.remedy.find("two_d_mode"), std::string::npos) << flat.remedy;
+
+  facts.height_span_meters = 0.141;
+  const Check climbed = CheckPoseChannel(facts);
+  EXPECT_EQ(climbed.severity, Severity::kOk);
+  EXPECT_EQ(climbed.detail.find("cognitive3d_pose_topic"), std::string::npos) << climbed.detail;
+}
+
+TEST(PoseTopic, OnlyAPoseThatReachesTheRobotPasses) {
+  cognitive3d_ros::doctor::PoseTopicFacts facts;
+  facts.topic = "/pose";
+  facts.robot_frame = "base_link";
+  facts.handled_types = "nav_msgs/msg/Odometry";
+  const auto fatal_saying = [&facts](const std::string& text) {
+    const Check check = cognitive3d_ros::doctor::CheckPoseTopic(facts);
+    EXPECT_EQ(check.name, "robot pose");
+    EXPECT_EQ(check.severity, Severity::kFatal) << text;
+    EXPECT_TRUE(Mentions(check, text)) << check.detail << " / " << check.remedy;
+  };
+  fatal_saying("nothing publishes pose_topic /pose");
+  facts.type = "geometry_msgs/msg/Pose";
+  fatal_saying("is a geometry_msgs/msg/Pose");
+  facts.type = "nav_msgs/msg/Odometry";
+  facts.type_handled = true;
+  fatal_saying("gave no message");
+  facts.refused = 3;
+  facts.last_refusal = "its position is not finite";
+  fatal_saying("refused, the last because its position is not finite");
+  facts.accepted = 5;
+  facts.posed_frame = "chassis";
+  facts.reference_frame = "map";
+  fatal_saying("gives the pose of 'chassis', which tf does not connect to 'base_link'");
+
+  facts.resolves = true;
+  EXPECT_EQ(cognitive3d_ros::doctor::CheckPoseTopic(facts).severity, Severity::kAdvisory)
+      << "some messages refused";
+  facts.refused = 0;
+  const Check good = cognitive3d_ros::doctor::CheckPoseTopic(facts);
+  EXPECT_EQ(good.severity, Severity::kOk);
+  EXPECT_TRUE(Mentions(good, "from pose_topic /pose (nav_msgs/msg/Odometry): chassis in map"))
+      << good.detail;
+}
+
 // Observation can only ever prove the channel IS three dimensional. It never proves the negative,
 // which is why the flat verdict above is structural.
 TEST(PoseChannel, ObservedHeightOrTiltPromotesEvenAFrameKnownToBePlanar) {

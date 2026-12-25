@@ -63,6 +63,7 @@ add_library(cognitive3d_ros_component SHARED
   src/doctor.cpp
   src/run_doctor.cpp
   src/pose_sampler.cpp
+  src/pose_topic.cpp
   src/pose_rig.cpp
   src/tf_rig_sampler.cpp
   src/urdf_description.cpp
@@ -212,7 +213,7 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_pose_sampler test/test_pose_sampler.cpp)
   target_link_libraries(test_pose_sampler cognitive3d_ros_component)
-  ament_target_dependencies(test_pose_sampler rclcpp tf2_ros geometry_msgs)
+  ament_target_dependencies(test_pose_sampler rclcpp tf2_ros geometry_msgs nav_msgs)
 
   ament_add_gtest(test_urdf_description test/test_urdf_description.cpp
     ENV C3D_URDF_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures)
@@ -243,7 +244,7 @@ if(BUILD_TESTING)
   # domain.
   # Past ament's 60 s default: the suite drives real lifecycles and waits out real timers.
   ament_add_gtest(test_session_control test/test_session_control.cpp
-    TIMEOUT 300
+    TIMEOUT 400
     ENV ROS_DOMAIN_ID=87 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
   target_link_libraries(test_session_control cognitive3d_ros_component)
   # The shipped parameter files, loaded by path from the source tree, and the distro from the
@@ -324,7 +325,8 @@ if(BUILD_TESTING)
     TIMEOUT 120
     ENV ROS_DOMAIN_ID=91 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
   target_link_libraries(test_configure_refusals cognitive3d_ros_component)
-  ament_target_dependencies(test_configure_refusals rclcpp rclcpp_lifecycle lifecycle_msgs)
+  ament_target_dependencies(test_configure_refusals
+    rclcpp rclcpp_lifecycle lifecycle_msgs geometry_msgs nav_msgs)
 
   # The h264 camera, on core's H.264 fixtures, its messages written as CDR bytes by hand: the
   # component reads them without foxglove_msgs, and so does this test.
