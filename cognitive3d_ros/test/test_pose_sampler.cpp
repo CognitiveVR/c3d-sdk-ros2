@@ -2906,44 +2906,89 @@ TEST_F(PoseTopicTest, ASiteFrameBelowTheRobotInTfIsStillTheSites) {
   EXPECT_NEAR(at.z, 0.5, 1e-9);
 }
 
-// A message queued when a simulation resets is taken after tf has cleared itself for the jump,
-// whether the reset is past what tf keeps or within it.
-TEST_F(PoseTopicTest, APoseFromBeforeAClockResetIsNotTheLatestAfterIt) {
-  const auto ros_time = [](double seconds) {
-    return rclcpp::Time(static_cast<std::int64_t>(seconds * 1e9), RCL_ROS_TIME);
-  };
-  for (const double reset_at : {500.0, 9.0}) {
-    SCOPED_TRACE(reset_at);
+rclcpp::Time RosTime(double seconds) {
+  return rclcpp::Time(static_cast<std::int64_t>(seconds * 1e9), RCL_ROS_TIME);
+}
+
+// One pose stamped ahead of the clock, past what tf keeps and within it, and then right ones. The
+// other links in the buffer are not the topic's to drop.
+TEST_F(PoseTopicTest, OnePoseStampedAheadDoesNotKeepTheOthersOut) {
+  for (const double ahead_at : {3700.0, 108.0}) {
+    SCOPED_TRACE(ahead_at);
     buffer_->clear();
     Make();
-    ASSERT_TRUE(source_->Accept(MakePose("map", 1, 0, 0, kLevel, reset_at), ros_time(reset_at)));
-    buffer_->clear();
-    ASSERT_TRUE(
-        source_->Accept(MakePose("map", 1, 0, 0, kLevel, reset_at + 0.02), ros_time(0.01)));
-    ASSERT_TRUE(source_->Accept(MakePose("map", 7, 0, 0, kLevel, 0.05), ros_time(0.06)))
-        << source_->last_refusal();
+    buffer_->setTransform(MakeTf("base_link", "arm", 0.5, 0, 0, 100.0), "test");
+    ASSERT_TRUE(source_->Accept(MakePose("map", 1, 0, 0, kLevel, ahead_at), RosTime(100.0)));
+    for (const double at : {100.1, 100.2, 100.3, 100.4, 100.5, 100.6, 100.7}) {
+      source_->Accept(MakePose("map", at, 0, 0, kLevel, at), RosTime(at));
+    }
     std::string status;
     ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
     c3d::Vec3 body;
     sampler_->last_body_position(&body);
-    EXPECT_NEAR(body.x, 7.0, 1e-9);
+    EXPECT_NEAR(body.x, 100.7, 1e-9);
+    // Dropped once: what came after it is there to interpolate in.
+    ASSERT_TRUE(sampler_->LookupSensorPose("base_link", RosTime(100.45), &body, nullptr));
+    EXPECT_NEAR(body.x, 100.45, 1e-6);
+    EXPECT_LE(source_->refused(), 2u);
+    EXPECT_TRUE(buffer_->canTransform("base_link", "arm", tf2::TimePointZero));
   }
 }
 
-// A publisher whose clock is ahead for good, and a second one whose clock is right.
-TEST_F(PoseTopicTest, APublisherWhoseClockIsAheadClearsNothing) {
+// Messages queued when a simulation resets are taken after tf has cleared itself for the jump, in
+// whatever order two publishers left them.
+TEST_F(PoseTopicTest, PosesFromBeforeAClockResetDoNotKeepTheLaterOnesOut) {
   Make();
-  buffer_->setTransform(MakeTf("base_link", "arm", 0.5, 0, 0, 100.0), "test");
-  const auto accept = [this](double stamp_s, std::int32_t now_s) {
-    return source_->Accept(MakePose("map", 1, 0, 0, kLevel, stamp_s),
-                           rclcpp::Time(now_s, 0, RCL_ROS_TIME));
-  };
-  EXPECT_TRUE(accept(130.0, 100));
-  EXPECT_FALSE(accept(101.0, 101));
-  EXPECT_TRUE(accept(132.0, 102));
-  EXPECT_FALSE(accept(103.0, 103));
-  EXPECT_EQ(source_->refused(), 2u);
+  Take(MakePose("map", 1, 0, 0, kLevel, 500.0));
+  buffer_->clear();
+  buffer_->setTransform(MakeTf("base_link", "arm", 0.5, 0, 0, 0.005), "test");
+  source_->Accept(MakePose("map", 1, 0, 0, kLevel, 500.04), RosTime(0.01));
+  source_->Accept(MakePose("map", 1, 0, 0, kLevel, 500.02), RosTime(0.02));
+  for (const double at : {0.1, 0.2, 0.3, 0.4, 0.5}) {
+    source_->Accept(MakePose("map", at, 0, 0, kLevel, at), RosTime(at));
+  }
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  c3d::Vec3 body;
+  sampler_->last_body_position(&body);
+  EXPECT_NEAR(body.x, 0.5, 1e-9);
   EXPECT_TRUE(buffer_->canTransform("base_link", "arm", tf2::TimePointZero));
+}
+
+// A publisher whose clock is ahead for good, and a second one whose clock is right.
+TEST_F(PoseTopicTest, TwoPublishersOneWithItsClockAheadAreRefusedAndCounted) {
+  Make();
+  for (const double at : {100.0, 101.0, 102.0, 103.0}) {
+    EXPECT_TRUE(source_->Accept(MakePose("map", 1, 0, 0, kLevel, at + 30.0), RosTime(at)));
+    EXPECT_FALSE(source_->Accept(MakePose("map", 2, 0, 0, kLevel, at + 0.5), RosTime(at + 0.5)));
+  }
+  EXPECT_EQ(source_->refused(), 4u);
+}
+
+// Late messages are no reason to drop a newer pose the clock has reached, and neither is a pose
+// from before a deactivation.
+TEST_F(PoseTopicTest, PosesInTheClocksPastAreKept) {
+  const auto x_at = [this](double at) {
+    c3d::Vec3 body{-1.0, 0.0, 0.0};
+    sampler_->LookupSensorPose("base_link", RosTime(at), &body, nullptr);
+    return body.x;
+  };
+  std::string status;
+  Make();
+  for (const double at : {101.0, 100.7, 100.8, 100.9}) {
+    EXPECT_TRUE(source_->Accept(MakePose("map", at, 0, 0, kLevel, at), RosTime(102.0)));
+  }
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  EXPECT_NEAR(x_at(100.95), 100.95, 1e-6);
+
+  ASSERT_TRUE(source_->Accept(MakePose("map", 1, 0, 0, kLevel, 130.0), RosTime(102.0)));
+  buffer_->clear();
+  source_->Reset();
+  for (const double at : {103.0, 104.0, 105.0}) {
+    EXPECT_TRUE(source_->Accept(MakePose("map", at, 0, 0, kLevel, at), RosTime(at)));
+  }
+  ASSERT_TRUE(sampler_->Sample(1001.0, *runner_, &status)) << status;
+  EXPECT_NEAR(x_at(103.5), 103.5, 1e-6);
 }
 
 TEST_F(PoseTopicTest, TheNodesOwnFramesReachNeitherTheRigNorTheTopology) {

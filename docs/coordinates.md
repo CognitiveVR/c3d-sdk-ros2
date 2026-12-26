@@ -222,7 +222,9 @@ session to say so. The node logs which source it uses at configure, and the sess
 - **Refused messages.** These are skipped, warned about, and counted in `c3d.pose_topic_refused`:
   - a position that is not finite, or an orientation that is not a unit quaternion;
   - a `header.frame_id` other than the first message's since the node was activated;
-  - a `header.stamp` older than the 10 seconds tf keeps, or none while ROS time is still zero.
+  - a `header.stamp` more than 10 seconds older than the newest one, or none while ROS time is still
+    zero. When the newest is ahead of ROS time, three older poses in a row replace it, so one bad
+    stamp does not stop the path.
 
 doctor's `robot pose` check reads the topic, and its `pose channel` check says how much height and
 tilt it carried.

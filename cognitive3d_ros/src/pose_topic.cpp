@@ -1,5 +1,6 @@
 #include "cognitive3d_ros/pose_topic.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -8,6 +9,11 @@ namespace {
 
 // tf2's own tolerance on a rotation's length.
 constexpr double kUnitTolerance = 0.01;
+
+// How many poses in a row have to be older than one stamped ahead of the clock before it is dropped
+// for them. More than one, so that two publishers taking turns, one with its clock ahead, are left
+// as they are: the poses refused then are how that shows.
+constexpr int kPosesToOutvoteOneAhead = 3;
 
 // A tf1-style `/map` names the frame tf2 calls `map`, and tf2 refuses the slash.
 std::string FrameId(const std::string& frame) {
@@ -56,8 +62,7 @@ void PoseTopicSource::Reset() {
   reference_frame_.clear();
   posed_frame_.clear();
   last_stamp_ns_ = 0;
-  last_now_ns_ = 0;
-  clock_set_back_ = false;
+  newest_stamp_ns_ = 0;
   accepted_ = 0;
   refused_ = 0;
   last_refusal_.clear();
@@ -71,9 +76,6 @@ bool PoseTopicSource::Refuse(const std::string& why) {
 
 bool PoseTopicSource::Take(const std_msgs::msg::Header& header, const std::string& child_frame,
                            const geometry_msgs::msg::Pose& pose, const rclcpp::Time& now) {
-  if (now.nanoseconds() < last_now_ns_) clock_set_back_ = true;
-  last_now_ns_ = now.nanoseconds();
-
   const std::string reference = FrameId(header.frame_id);
   if (accepted_ > 0 && reference != reference_frame_) {
     return Refuse("its frame_id is '" + reference + "' and the poses before it were in '" +
@@ -120,16 +122,22 @@ bool PoseTopicSource::Take(const std_msgs::msg::Header& header, const std::strin
   origin.transform.translation.z = -p.z;
   origin.transform.rotation.w = 1.0;
 
-  if (clock_set_back_ && stamp_ns < last_stamp_ns_) {
-    // A message still queued when ROS time was set back is taken after tf has cleared itself. Its
-    // pose would stay the latest, or keep the others out, until the clock reached it again.
-    if (last_stamp_ns_ > now.nanoseconds()) buffer_->clear();
-    clock_set_back_ = false;
+  // One pose stamped ahead of the clock, from a publisher whose clock was then corrected or from
+  // before ROS time was set back, would stay the latest or keep the others out until the clock
+  // reached it.
+  const bool outdated = stamp_ns < newest_stamp_ns_ && newest_stamp_ns_ > now.nanoseconds();
+  outdated_in_a_row_ = outdated ? outdated_in_a_row_ + 1 : 0;
+  if (outdated_in_a_row_ >= kPosesToOutvoteOneAhead) {
+    // tf drops a link's history when the link turns static, and every other link keeps its own.
+    buffer_->setTransform(attitude, topic_, /*is_static=*/true);
+    buffer_->setTransform(origin, topic_, /*is_static=*/true);
+    newest_stamp_ns_ = 0;
   }
   if (!buffer_->setTransform(attitude, topic_) || !buffer_->setTransform(origin, topic_)) {
     return Refuse("tf refused it: its stamp is older than what tf keeps");
   }
   last_stamp_ns_ = stamp_ns;
+  newest_stamp_ns_ = std::max(newest_stamp_ns_, stamp_ns);
   reference_frame_ = reference;
   posed_frame_ = posed;
   ++accepted_;

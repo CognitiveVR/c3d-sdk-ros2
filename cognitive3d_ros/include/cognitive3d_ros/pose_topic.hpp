@@ -77,10 +77,10 @@ class PoseTopicSource {
   std::string reference_frame_;
   std::string posed_frame_;
   std::int64_t last_stamp_ns_ = 0;
-  // ROS time at the last message, and whether it has gone backwards since a pose was put in order.
-  // A stamp ahead of the clock is no sign of that: a publisher's clock can be ahead for good.
-  std::int64_t last_now_ns_ = 0;
-  bool clock_set_back_ = false;
+  // The newest stamp tf holds, and how many messages in a row were older than it while it was ahead
+  // of the clock.
+  std::int64_t newest_stamp_ns_ = 0;
+  int outdated_in_a_row_ = 0;
   std::uint64_t accepted_ = 0;
   std::uint64_t refused_ = 0;
   std::string last_refusal_;
