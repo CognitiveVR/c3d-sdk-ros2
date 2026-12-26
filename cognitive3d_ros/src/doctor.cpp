@@ -1453,12 +1453,16 @@ Check CheckPoseChannel(const PoseChannelFacts& facts) {
   // literal zeros and reads zero however long it runs. That is the discriminator, and unlike the
   // magnitudes it still works on a flat floor.
   //
+  // A pose from a topic reaches the channel through an inverse, whose rounding is no height.
+  constexpr double kRoundingMeters = 1e-9;
+  const bool height_varies = facts.height_span_meters > kRoundingMeters;
+
   // What splits below is only the WORDING. The discriminator fires at about 1e-6 degrees, which
   // the magnitudes print as `0.00`, so one verdict for both would say "carries a third dimension"
   // beside two printed zeros -- a sentence that refutes itself, and a reader who then disbelieves
   // the check is worse off than one without it. The thresholds are the RENDERING thresholds of
   // `Fixed(x, 3)` and `Fixed(x, 2)`, so the words can never disagree with the numbers beside them.
-  if (facts.samples_with_tilt > 0 || facts.height_span_meters > 0.0) {
+  if (facts.samples_with_tilt > 0 || height_varies) {
     if (facts.height_span_meters >= 0.0005 || facts.max_tilt_degrees >= 0.005) {
       return {kName, Severity::kOk,
               "the pose from " + source + " carries a third dimension: " + observed,
@@ -1472,7 +1476,7 @@ Check CheckPoseChannel(const PoseChannelFacts& facts) {
       evidence = std::to_string(facts.samples_with_tilt) + " of " + std::to_string(facts.samples) +
                  " samples carry a roll or pitch that is not exactly zero";
     }
-    if (facts.height_span_meters > 0.0) {
+    if (height_varies) {
       if (!evidence.empty()) evidence += ", and ";
       evidence += "the height is not constant";
     }

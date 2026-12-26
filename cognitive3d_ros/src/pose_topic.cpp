@@ -115,7 +115,17 @@ bool PoseTopicSource::Take(const std_msgs::msg::Header& header, const std::strin
   origin.transform.translation.z = -p.z;
   origin.transform.rotation.w = 1.0;
 
-  if (!buffer_->setTransform(attitude, topic_) || !buffer_->setTransform(origin, topic_)) {
+  const auto put = [&] {
+    return buffer_->setTransform(attitude, topic_) && buffer_->setTransform(origin, topic_);
+  };
+  bool taken = put();
+  if (!taken && last_stamp_ns_ > now.nanoseconds()) {
+    // The pose held is from before ROS time was set back: a message still queued then was taken
+    // after tf had cleared itself. It would keep every pose out until the clock reached it again.
+    buffer_->clear();
+    taken = put();
+  }
+  if (!taken) {
     return Refuse("tf refused it: its stamp is older than what tf keeps");
   }
   last_stamp_ns_ = stamp_ns;

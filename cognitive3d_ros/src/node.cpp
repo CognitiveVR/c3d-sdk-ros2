@@ -1103,6 +1103,8 @@ bool Cognitive3DNode::LoadConfig(std::string* error) {
       }
       return false;
     }
+    sampler_config_.site_frames = {sampler_config_.preferred_reference_frame,
+                                   sampler_config_.fallback_reference_frame};
     // The topic alone, with no frame to fall back to: a run that changed over to a planar frame
     // by itself is what the parameter is set to prevent.
     sampler_config_.preferred_reference_frame = kPoseTopicFrame;
@@ -1894,9 +1896,8 @@ LifecycleNodeInterface::CallbackReturn Cognitive3DNode::on_configure(
                                                     sampler_config_.robot_frame);
     pose_sampler_->set_pose_topic(pose_topic_.get());
     RCLCPP_INFO(get_logger(),
-                "pose source: the topic '%s', as the pose of %s. reference_frame and "
-                "fallback_reference_frame are not used: while the topic gives no pose, none is "
-                "recorded.",
+                "pose source: the topic '%s', as the pose of %s, and not reference_frame or "
+                "fallback_reference_frame: while the topic gives no pose, none is recorded.",
                 pose_topic_name_.c_str(),
                 posed_frame.empty()
                     ? ("an Odometry's child_frame_id, or '" + sampler_config_.robot_frame + "'")
@@ -2851,28 +2852,29 @@ bool Cognitive3DNode::PlaceEventAtFrame(const std::string& event_name, bool from
   if (warned_at >= 0.0 && now_s - warned_at < 10.0) return false;
   warned_at = now_s;
   if (stale) {
-    // With a pose topic, tf holds the frame's way to the robot and not one to the topic's frame.
-    const std::string reference =
-        pose_topic_ ? sampler_config_.robot_frame : pose_sampler_->reference_frame_in_force();
+    const std::string reference = pose_sampler_->frame_to_resolve_in(frame);
     RCLCPP_WARN(get_logger(), "%s",
                 Printf("event '%s': %s '%s' has had no new transform in '%s' for %.1fs, more "
                        "than event_frame_stale_after_s (%.1fs); it is placed where the robot is "
                        "(%llu event(s) this session placed at the robot instead, counted in "
                        "c3d.event_position_fallbacks). Check that whatever broadcasts the frame "
                        "is still running, and every link on its way to '%s': `ros2 run tf2_ros "
-                       "tf2_echo %s %s` shows the transform and its stamp.",
+                       "tf2_echo %s %s` shows the transform and its stamp.%s",
                        event_name.c_str(), named_by, frame.c_str(), reference.c_str(),
                        stale_for_s, sampler_config_.event_frame_stale_after_s,
                        static_cast<unsigned long long>(event_position_fallbacks_),
-                       reference.c_str(), reference.c_str(), frame.c_str())
+                       reference.c_str(), reference.c_str(), frame.c_str(),
+                       pose_topic_ ? (" Or pose_topic '" + pose_topic_->topic() +
+                                      "', which it is placed through, has stopped.")
+                                         .c_str()
+                                   : "")
                     .c_str());
     return false;
   }
   const std::string reference =
-      pose_sampler_ != nullptr ? pose_sampler_->reference_frame_in_force() : std::string();
+      pose_sampler_ != nullptr ? pose_sampler_->frame_to_resolve_in(frame) : std::string();
   const std::string why =
       reference.empty() ? "cannot be placed before the pose timeline has a reference frame"
-      : pose_topic_     ? "does not resolve in '" + sampler_config_.robot_frame + "'"
                         : "does not resolve in '" + reference + "'";
   RCLCPP_WARN(get_logger(), "%s",
               Printf("event '%s': %s '%s' %s; it is placed where the robot is (%llu event(s) "

@@ -218,7 +218,9 @@ It also reads three things from the poses, and reports them without failing the 
   `--minimum-travel-meters` (default `0.10`), so drive the robot.
 - **Planar:** whether the height or the tilt ever changed. A flat floor and a pose source that
   cannot carry height read the same, so this is a note. After a drive that climbed or tilted, pass
-  `--require-nonplanar`, which fails a session whose height and tilt never change.
+  `--require-nonplanar`, which fails a session whose height and tilt never change. With a
+  `gaze_frame` that moves on the robot, such as a camera on a pan-tilt head, the head's own motion
+  passes it on a planar base.
 
 Pass `--require-level` and `--require-heading` for a ground robot whose gaze frame is its body. A `gaze_frame` that legitimately pitches
 or rolls fails the level check, and one that turns away from the path, such as a camera on a

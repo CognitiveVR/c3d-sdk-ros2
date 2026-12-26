@@ -1695,6 +1695,7 @@ TEST(PoseChannel, AFlatReadingOnAFrameWhoseUsualProducerIsPlanarIsAdvisory) {
 TEST(PoseChannel, AFlatPoseTopicIsAdvisoryAndNamedByItsTopic) {
   auto facts = Flat("cognitive3d_pose_topic");
   facts.pose_topic = "/odometry/filtered";
+  facts.height_span_meters = 1.7e-16;  // a constant 0.15 m, inverted and composed back
   const Check flat = CheckPoseChannel(facts);
   EXPECT_EQ(flat.severity, Severity::kAdvisory);
   EXPECT_NE(flat.detail.find("the pose from /odometry/filtered recorded"), std::string::npos)

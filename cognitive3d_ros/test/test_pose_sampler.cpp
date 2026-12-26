@@ -2588,6 +2588,7 @@ class PoseTopicTest : public PoseSamplerTest {
  protected:
   void Make(const std::string& posed_frame = "", PoseSamplerConfig config = PoseSamplerConfig{}) {
     source_ = std::make_unique<PoseTopicSource>(buffer_, "/pose", posed_frame, config.robot_frame);
+    config.site_frames = {config.preferred_reference_frame, config.fallback_reference_frame};
     config.preferred_reference_frame = kPoseTopicFrame;
     config.fallback_reference_frame = "";
     sampler_ = std::make_unique<PoseSampler>(buffer_, config);
@@ -2772,6 +2773,7 @@ TEST_F(PoseTopicTest, AFrameFixedToTheSiteIsPosedInTheTopicsFrameDirectly) {
   buffer_->setTransform(MakeTf("base_footprint", "base_link", 0, 0, 0.1, 100.0), "test", true);
   buffer_->setTransform(MakeTf("base_footprint", "laser", 0.3, 0, 0.2, 100.0), "test", true);
   buffer_->setTransform(MakeTf("map", "wall_camera", 7.0, 0.0, 2.0, 100.0), "test", true);
+  buffer_->setTransform(MakeTf("odom", "shelf", 3.0, 1.0, 0.0, 100.0), "test", true);
   PoseSamplerConfig config;
   config.watched_event_frames = {"map", "wall_camera", "laser"};
   Make("", config);
@@ -2797,9 +2799,13 @@ TEST_F(PoseTopicTest, AFrameFixedToTheSiteIsPosedInTheTopicsFrameDirectly) {
   };
   expect_at("map", 0.0, 0.0, 0.0);
   expect_at("wall_camera", 7.0, 0.0, 2.0);
+  // Below `map`, where the topic's poses are, and still not on the robot.
+  expect_at("shelf", 3.0, 1.0, 0.0);
+  EXPECT_EQ(sampler_->frame_to_resolve_in("shelf"), "map");
   expect_at("base_link", 4.0, 2.0, 0.5);
   // Under base_link's parent, so not under robot_frame, and still on the robot.
   expect_at("laser", 4.3, 2.0, 0.6);
+  EXPECT_EQ(sampler_->frame_to_resolve_in("laser"), "base_link");
 }
 
 // `map` above `odom`, and the topic in `odom`: the way from `dock` to the robot goes down through
@@ -2816,6 +2822,87 @@ TEST_F(PoseTopicTest, AFrameAboveTheTopicsFrameIsPosedThroughIt) {
   ASSERT_TRUE(sampler_->LookupEventPoint("dock", c3d::Vec3{}, kEventNow, &dock));
   EXPECT_NEAR(dock.x, 2.0, 1e-9);
   EXPECT_NEAR(dock.z, 0.0, 1e-9);
+}
+
+// The topic's frame on a branch of its own, as a motion-capture volume surveyed into the site is.
+TEST_F(PoseTopicTest, ASiteFrameIsPosedAcrossToATopicsFrameOffTheRobotsChain) {
+  buffer_->setTransform(MakeTf("map", "odom", 0, 0, 0, 100.0), "test");
+  buffer_->setTransform(MakeTf("odom", "base_link", 1.0, 0, 0, 100.0), "test");
+  buffer_->setTransform(MakeTf("map", "dock", 12.0, 0, 0, 100.0), "test", true);
+  Make();
+  Take(MakePose("mocap", 4.0, 0.0, 0.5, kLevel, 100.0));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  c3d::Vec3 dock;
+  // tf does not place `mocap` in the site, so the robot is the only way between the two.
+  ASSERT_TRUE(sampler_->LookupEventPoint("dock", c3d::Vec3{}, kEventNow, &dock));
+  EXPECT_NEAR(dock.x, 15.0, 1e-9);
+
+  buffer_->setTransform(MakeTf("map", "mocap", 2.0, 0, 0, 100.0), "test", true);
+  ASSERT_TRUE(sampler_->LookupEventPoint("dock", c3d::Vec3{}, kEventNow, &dock));
+  EXPECT_NEAR(dock.x, 10.0, 1e-9);
+}
+
+// The robot in no tf tree of the site's, which is what a pose from a topic alone leaves.
+TEST_F(PoseTopicTest, ASiteFrameTfDoesNotConnectToTheRobotIsPosedInTheTopicsFrame) {
+  buffer_->setTransform(MakeTf("map", "mocap", 2.0, 0, 0, 100.0), "test", true);
+  buffer_->setTransform(MakeTf("map", "dock", 12.0, 0, 0, 100.0), "test", true);
+  Make();
+  Take(MakePose("mocap", 4.0, 0.0, 0.5, kLevel, 100.0));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  c3d::Vec3 dock;
+  ASSERT_TRUE(sampler_->LookupEventPoint("dock", c3d::Vec3{}, kEventNow, &dock));
+  EXPECT_NEAR(dock.x, 10.0, 1e-9);
+}
+
+// Ground truth above the site's frames: `world -> map` surveyed, and an event at a goal in `map`.
+TEST_F(PoseTopicTest, ASiteFrameBelowTheTopicsFrameIsPosedInIt) {
+  buffer_->setTransform(MakeTf("world", "map", 0.5, 0, 0, 100.0), "test", true);
+  buffer_->setTransform(MakeTf("map", "odom", 0, 0, 0, 100.0), "test");
+  buffer_->setTransform(MakeTf("odom", "base_link", 1.0, 0, 0, 100.0), "test");
+  Make();
+  Take(MakePose("world", 4.0, 2.0, 0.5, AxisAngle(0, 1, 0, -15.0), 100.0));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  c3d::Vec3 goal;
+  ASSERT_TRUE(sampler_->LookupEventPoint("map", c3d::Vec3{10.0, 0.0, 0.0}, kEventNow, &goal));
+  EXPECT_NEAR(goal.x, 10.5, 1e-9);
+  EXPECT_NEAR(goal.y, 0.0, 1e-9);
+  EXPECT_NEAR(goal.z, 0.0, 1e-9);
+}
+
+// The topic's frame on the robot's chain, with neither of the two configured frames in tf.
+TEST_F(PoseTopicTest, WhatIsAboveTheTopicsFrameIsTheSites) {
+  buffer_->setTransform(MakeTf("building", "lidar_odom", 0.5, 0, 0, 100.0), "test");
+  buffer_->setTransform(MakeTf("lidar_odom", "base_link", 1.0, 0, 0, 100.0), "test");
+  buffer_->setTransform(MakeTf("building", "door", 6.5, 0, 0, 100.0), "test", true);
+  Make();
+  Take(MakePose("lidar_odom", 4.0, 0.0, 0.5, kLevel, 100.0));
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  c3d::Vec3 door;
+  ASSERT_TRUE(sampler_->LookupEventPoint("door", c3d::Vec3{}, kEventNow, &door));
+  EXPECT_NEAR(door.x, 6.0, 1e-9);
+  EXPECT_NEAR(door.z, 0.0, 1e-9);
+}
+
+// A message queued when a simulation resets is taken after tf has cleared itself for the jump.
+TEST_F(PoseTopicTest, APoseFromBeforeAClockResetDoesNotKeepTheLaterOnesOut) {
+  Make();
+  Take(MakePose("map", 1, 0, 0, kLevel, 500.0));
+  const rclcpp::Time after_reset(1, 0, RCL_ROS_TIME);
+  ASSERT_TRUE(source_->Accept(MakePose("map", 7, 0, 0, kLevel, 1.0), after_reset))
+      << source_->last_refusal();
+  std::string status;
+  ASSERT_TRUE(sampler_->Sample(1000.0, *runner_, &status)) << status;
+  c3d::Vec3 body;
+  sampler_->last_body_position(&body);
+  EXPECT_NEAR(body.x, 7.0, 1e-9);
+
+  // With the clock where the poses are, an old one is only late, and tf's other frames stay.
+  Take(MakePose("map", 8, 0, 0, kLevel, 50.0));
+  EXPECT_FALSE(source_->Accept(MakePose("map", 9, 0, 0, kLevel, 20.0), kEventNow));
 }
 
 TEST_F(PoseTopicTest, TheNodesOwnFramesReachNeitherTheRigNorTheTopology) {

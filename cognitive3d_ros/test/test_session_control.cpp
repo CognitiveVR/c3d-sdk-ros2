@@ -1381,7 +1381,7 @@ TEST_F(PoseTopicNodeTest, TheTopicIsTheTimelineAndTfOnlyWhatHangsFromTheRobot) {
   auto timer = client_node_->create_wall_timer(std::chrono::milliseconds(20), [&]() {
     nav_msgs::msg::Odometry message;
     message.header.stamp = client_node_->now();
-    message.header.frame_id = "world";
+    message.header.frame_id = "map";
     message.child_frame_id = "not_in_tf";
     message.pose.pose.position.x = 6.0;
     message.pose.pose.position.z = height += 0.001;
@@ -1390,6 +1390,7 @@ TEST_F(PoseTopicNodeTest, TheTopicIsTheTimelineAndTfOnlyWhatHangsFromTheRobot) {
   });
   SpinFor(3.0);
   Publish("test.at_palm", "palm");
+  Publish("test.at_odom", "odom");
   SpinFor(5.0);
   timer->cancel();
 
@@ -1412,6 +1413,7 @@ TEST_F(PoseTopicNodeTest, TheTopicIsTheTimelineAndTfOnlyWhatHangsFromTheRobot) {
   const auto points = EventPoints();
   ASSERT_EQ(points.count("test.at_palm"), 1u);
   EXPECT_NEAR(points.at("test.at_palm")[0][0], 6.5, 1e-4);
+  ExpectPoint(points, "test.at_odom", 0.0, 0.0, 0.0);
   EXPECT_GT(LastSensorValue("c3d.pose_failures"), 0.0) << "the second before the topic started";
   EXPECT_EQ(LastSensorValue("c3d.pose_topic_refused"), 0.0);
   EXPECT_GT(SpoolOccurrences("\"c3d.ros.pose_topic\":\"/ground_truth\""), 0);

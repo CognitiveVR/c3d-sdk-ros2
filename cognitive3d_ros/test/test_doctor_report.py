@@ -205,9 +205,13 @@ class DoctorReport(unittest.TestCase):
         publisher = node.create_publisher(PoseStamped, _POSE, 10)
         message = PoseStamped()
         message.header.frame_id = "world"
+        sent = 0
         while not cls.stop_climbing.wait(0.05):
             message.header.stamp = node.get_clock().now().to_msg()
             message.pose.position.z += 0.01
+            # One in 20 is no pose, so doctor has taken one before it refuses one.
+            sent += 1
+            message.pose.position.x = float("nan") if sent % 20 == 0 else 0.0
             publisher.publish(message)
 
     @classmethod
@@ -243,9 +247,11 @@ class DoctorReport(unittest.TestCase):
 
     def test_the_robot_pose_is_read_from_the_pose_topic(self):
         report, checks, _, _ = self.runs["https"]
-        self.assertEqual(checks.get("robot pose"),
-                         ("ok  ", f"from pose_topic {_POSE} (geometry_msgs/msg/PoseStamped): "
-                                  "base_link in world"), report)
+        label, detail = checks.get("robot pose", ("", report))
+        self.assertEqual(label, "note", report)
+        self.assertRegex(detail, f"^from pose_topic {_POSE} \\(geometry_msgs/msg/PoseStamped\\): "
+                                 "base_link in world; [1-9][0-9]* of its messages refused, the "
+                                 "last because its position is not finite")
         label, detail = checks.get("pose channel", ("", report))
         self.assertEqual(label, "ok  ", report)
         self.assertIn(f"the pose from {_POSE} carries a third dimension", detail)

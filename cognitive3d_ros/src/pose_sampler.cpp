@@ -343,13 +343,18 @@ std::string PoseSampler::FrameLabel(const std::string& frame) const {
                                                 : pose_topic_->reference_frame();
 }
 
+std::string PoseSampler::frame_to_resolve_in(const std::string& frame) const {
+  const std::string reference = ReferenceFor(frame);
+  return pose_topic_ != nullptr && reference == kPoseTopicFrame ? config_.robot_frame : reference;
+}
+
 std::string PoseSampler::ReferenceFor(const std::string& frame) const {
   const std::string reference = reference_frame_in_force();
   if (pose_topic_ == nullptr || reference != kPoseTopicFrame) return reference;
   const std::string& origin = pose_topic_->reference_frame();
   if (origin.empty()) return reference;
-  // Up to the root from each end; tf's chain between the two is what is below the first frame
-  // the climbs share, and that frame.
+  // Up to the root from each end. The first frame the climbs share is where the frame leaves the
+  // robot's own chain.
   const auto climb = [this](std::string from) {
     std::vector<std::string> chain{from};
     std::string parent;
@@ -368,13 +373,20 @@ std::string PoseSampler::ReferenceFor(const std::string& frame) const {
   };
   const std::vector<std::string> from_frame = climb(frame);
   const std::vector<std::string> from_robot = climb(config_.robot_frame);
+  // The part of the robot's chain that is the site's starts at the first of these.
+  const auto site = std::find_if(from_robot.begin(), from_robot.end(), [&](const std::string& f) {
+    return f == origin || std::find(config_.site_frames.begin(), config_.site_frames.end(), f) !=
+                              config_.site_frames.end();
+  });
   for (const std::string& name : from_frame) {
     if (name == origin) return origin;
     const auto shared = std::find(from_robot.begin(), from_robot.end(), name);
     if (shared == from_robot.end()) continue;
-    return std::find(from_robot.begin(), shared, origin) != shared ? origin : reference;
+    if (shared < site) return reference;
+    break;
   }
-  return reference;
+  // The site's, or in no tree of the robot's. One root, or tf has no way from it to the origin.
+  return climb(origin).back() == from_frame.back() ? origin : reference;
 }
 
 bool PoseSampler::LookupSensorPose(const std::string& frame, const rclcpp::Time& stamp,

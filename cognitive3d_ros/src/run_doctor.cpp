@@ -842,7 +842,8 @@ int RunDoctor(int argc, char** argv, const NodeFactory& make, const std::string&
   }
 
   const cognitive3d_ros::PoseTopicSource* pose_topic = node->pose_topic();
-  if (pose_topic != nullptr) {
+  const std::size_t robot_pose_at = checks.size();
+  const auto check_pose_topic = [&] {
     doctor::PoseTopicFacts facts;
     facts.topic = pose_topic->topic();
     const auto publishers = node->get_publishers_info_by_topic(facts.topic);
@@ -856,7 +857,10 @@ int RunDoctor(int argc, char** argv, const NodeFactory& make, const std::string&
     facts.posed_frame = pose_topic->posed_frame();
     facts.robot_frame = sampler.robot_frame;
     facts.resolves = Resolves(buffer, sampler.preferred_reference_frame, sampler.robot_frame);
-    checks.push_back(doctor::CheckPoseTopic(facts));
+    return doctor::CheckPoseTopic(facts);
+  };
+  if (pose_topic != nullptr) {
+    checks.push_back(check_pose_topic());
   } else {
     checks.push_back(cognitive3d_ros::doctor::CheckFrames(
         sampler.preferred_reference_frame, sampler.fallback_reference_frame, sampler.robot_frame,
@@ -942,6 +946,9 @@ int RunDoctor(int argc, char** argv, const NodeFactory& make, const std::string&
     rclcpp::shutdown();
     return cognitive3d_ros::doctor::ExitCode(checks);
   }
+  // Again, with what the window saw: the wait above ends at the first pose taken, and a message in
+  // another frame is refused only after that.
+  if (pose_topic != nullptr) checks[robot_pose_at] = check_pose_topic();
   checks.push_back(cognitive3d_ros::doctor::CheckPoseChannel(channel));
   {
     // The node's own rule over the buffer doctor has been filling, not a second copy of it.

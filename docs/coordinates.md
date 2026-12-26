@@ -193,10 +193,10 @@ localizer, as one of these types:
 | `nav_msgs/msg/Odometry` | `pose_topic_frame`, or the message's `child_frame_id`, or `robot_frame` when both are empty |
 
 The order of precedence is short: with `pose_topic` set, the topic is the only source of the robot's
-pose, and `reference_frame` and `fallback_reference_frame` are not used. A topic that is silent or
-stops gives no pose, counted as a missing or [stale](#stale-transforms) transform is. The node does
-not go back to tf, because the path would then drop to the floor with nothing in the session to say
-so. The node logs which source it uses at configure, and the session records the topic as
+pose, and `reference_frame` and `fallback_reference_frame` are not read for it. A topic that is
+silent or stops gives no pose, counted as a missing or [stale](#stale-transforms) transform is. The
+node does not go back to tf, because the path would then drop to the floor with nothing in the
+session to say so. The node logs which source it uses at configure, and the session records the topic as
 `c3d.ros.pose_topic`.
 
 - **Where the path is drawn.** The messages' `header.frame_id` takes the place of `reference_frame`:
@@ -204,15 +204,20 @@ so. The node logs which source it uses at configure, and the session records the
   is therefore drawn at the scene's origin, as a path in `odom` is. Have its publisher anchor it at
   the scene's origin.
 - **What tf still does.** It places everything else on the robot: `gaze_frame`, cameras, lidars, the
-  pose stream's joints and events at a frame of the robot. A frame that tf places by the topic's own
-  `header.frame_id`, such as a landmark under `map`, is placed by it and not through the robot.
+  pose stream's joints and events at a frame of the robot. A frame that hangs from
+  `reference_frame`, `fallback_reference_frame` or the messages' `header.frame_id` in tf, such as a
+  landmark or a wall camera under `map` or `odom`, belongs to the site: where tf connects it to the
+  messages' `header.frame_id` it is placed there directly, and not through the robot.
 - **A pose of something else.** When the messages give the pose of a tracker or an IMU, set
   `pose_topic_frame` to its tf frame, and tf carries the pose to `robot_frame`.
-- **Time.** The pose is placed at the message's `header.stamp`, and interpolated between two
-  messages. A stamp of zero counts as the time the message arrived.
-- **Refused messages.** A pose that is not finite, an orientation that is not a unit quaternion, and
-  a `header.frame_id` other than the first message's are skipped, warned about, and counted in
-  `c3d.pose_topic_refused`.
+- **Time.** Each sample of the path is the latest pose, as it is with tf, so a topic slower than the
+  sampling rate repeats a pose. What has a stamp of its own, such as a camera frame, is placed with
+  the pose interpolated at that stamp. A `header.stamp` of zero counts as the time the message
+  arrived.
+- **Refused messages.** These are skipped, warned about, and counted in `c3d.pose_topic_refused`:
+  - a position that is not finite, or an orientation that is not a unit quaternion;
+  - a `header.frame_id` other than the first message's since the node was activated;
+  - a `header.stamp` older than the 10 seconds tf keeps, or none while ROS time is still zero.
 
 doctor's `robot pose` check reads the topic, and its `pose channel` check says how much height and
 tilt it carried.
