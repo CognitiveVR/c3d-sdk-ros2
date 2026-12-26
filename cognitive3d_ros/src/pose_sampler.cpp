@@ -373,13 +373,16 @@ std::string PoseSampler::ReferenceFor(const std::string& frame) const {
   };
   const std::vector<std::string> from_frame = climb(frame);
   const std::vector<std::string> from_robot = climb(config_.robot_frame);
+  const auto is_site = [&](const std::string& name) {
+    return name == origin ||
+           std::find(config_.site_frames.begin(), config_.site_frames.end(), name) !=
+               config_.site_frames.end();
+  };
   // The part of the robot's chain that is the site's starts at the first of these.
-  const auto site = std::find_if(from_robot.begin(), from_robot.end(), [&](const std::string& f) {
-    return f == origin || std::find(config_.site_frames.begin(), config_.site_frames.end(), f) !=
-                              config_.site_frames.end();
-  });
+  const auto site = std::find_if(from_robot.begin(), from_robot.end(), is_site);
   for (const std::string& name : from_frame) {
-    if (name == origin) return origin;
+    // Before the robot's chain too: odometry can be broadcast inverted, as `base_link -> odom`.
+    if (is_site(name)) break;
     const auto shared = std::find(from_robot.begin(), from_robot.end(), name);
     if (shared == from_robot.end()) continue;
     if (shared < site) return reference;

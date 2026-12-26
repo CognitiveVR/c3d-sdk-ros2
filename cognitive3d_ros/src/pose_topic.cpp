@@ -56,6 +56,8 @@ void PoseTopicSource::Reset() {
   reference_frame_.clear();
   posed_frame_.clear();
   last_stamp_ns_ = 0;
+  last_now_ns_ = 0;
+  clock_set_back_ = false;
   accepted_ = 0;
   refused_ = 0;
   last_refusal_.clear();
@@ -69,6 +71,9 @@ bool PoseTopicSource::Refuse(const std::string& why) {
 
 bool PoseTopicSource::Take(const std_msgs::msg::Header& header, const std::string& child_frame,
                            const geometry_msgs::msg::Pose& pose, const rclcpp::Time& now) {
+  if (now.nanoseconds() < last_now_ns_) clock_set_back_ = true;
+  last_now_ns_ = now.nanoseconds();
+
   const std::string reference = FrameId(header.frame_id);
   if (accepted_ > 0 && reference != reference_frame_) {
     return Refuse("its frame_id is '" + reference + "' and the poses before it were in '" +
@@ -115,17 +120,13 @@ bool PoseTopicSource::Take(const std_msgs::msg::Header& header, const std::strin
   origin.transform.translation.z = -p.z;
   origin.transform.rotation.w = 1.0;
 
-  const auto put = [&] {
-    return buffer_->setTransform(attitude, topic_) && buffer_->setTransform(origin, topic_);
-  };
-  bool taken = put();
-  if (!taken && last_stamp_ns_ > now.nanoseconds()) {
-    // The pose held is from before ROS time was set back: a message still queued then was taken
-    // after tf had cleared itself. It would keep every pose out until the clock reached it again.
-    buffer_->clear();
-    taken = put();
+  if (clock_set_back_ && stamp_ns < last_stamp_ns_) {
+    // A message still queued when ROS time was set back is taken after tf has cleared itself. Its
+    // pose would stay the latest, or keep the others out, until the clock reached it again.
+    if (last_stamp_ns_ > now.nanoseconds()) buffer_->clear();
+    clock_set_back_ = false;
   }
-  if (!taken) {
+  if (!buffer_->setTransform(attitude, topic_) || !buffer_->setTransform(origin, topic_)) {
     return Refuse("tf refused it: its stamp is older than what tf keeps");
   }
   last_stamp_ns_ = stamp_ns;

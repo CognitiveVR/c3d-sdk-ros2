@@ -2864,10 +2864,11 @@ bool Cognitive3DNode::PlaceEventAtFrame(const std::string& event_name, bool from
                        stale_for_s, sampler_config_.event_frame_stale_after_s,
                        static_cast<unsigned long long>(event_position_fallbacks_),
                        reference.c_str(), reference.c_str(), frame.c_str(),
-                       pose_topic_ ? (" Or pose_topic '" + pose_topic_->topic() +
-                                      "', which it is placed through, has stopped.")
-                                         .c_str()
-                                   : "")
+                       pose_topic_ && reference == sampler_config_.robot_frame
+                           ? (" Or pose_topic '" + pose_topic_->topic() +
+                              "', which it is placed through, has stopped.")
+                                 .c_str()
+                           : "")
                     .c_str());
     return false;
   }

@@ -1448,7 +1448,7 @@ Check CheckPoseChannel(const PoseChannelFacts& facts) {
   // A producer that carries tilt shows it even parked: its rotations are not EXACTLY pure yaws.
   // A planar one builds roll and pitch from literal zeros, so it reads 0 of N however long it
   // runs. That is the discriminator, and unlike the magnitudes it still works on a flat floor.
-  // PROMOTION is the exact-zero test and nothing else: any non-zero height span, or any rotation
+  // PROMOTION is the zero test and nothing else: any height span beyond rounding, or any rotation
   // that is not EXACTLY a pure yaw, rules out a planar producer -- a planar one builds both from
   // literal zeros and reads zero however long it runs. That is the discriminator, and unlike the
   // magnitudes it still works on a flat floor.

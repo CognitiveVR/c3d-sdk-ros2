@@ -207,7 +207,12 @@ session to say so. The node logs which source it uses at configure, and the sess
   pose stream's joints and events at a frame of the robot. A frame that hangs from
   `reference_frame`, `fallback_reference_frame` or the messages' `header.frame_id` in tf, such as a
   landmark or a wall camera under `map` or `odom`, belongs to the site: where tf connects it to the
-  messages' `header.frame_id` it is placed there directly, and not through the robot.
+  messages' `header.frame_id` it is placed there directly, and not through the robot. Two setups
+  need care:
+  - When the site's frames have other names, such as `world` or `robot1/map`, set `reference_frame`
+    to the one above the robot. Otherwise the node takes what hangs from it for part of the robot.
+  - A frame of the robot that tf hangs from `odom` beside `robot_frame`, and not below it, is taken
+    for the site's, and is placed where tf has it.
 - **A pose of something else.** When the messages give the pose of a tracker or an IMU, set
   `pose_topic_frame` to its tf frame, and tf carries the pose to `robot_frame`.
 - **Time.** Each sample of the path is the latest pose, as it is with tf, so a topic slower than the

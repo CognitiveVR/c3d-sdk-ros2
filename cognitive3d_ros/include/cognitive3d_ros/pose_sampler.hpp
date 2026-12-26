@@ -48,9 +48,9 @@ struct PoseSamplerConfig {
   // fallback empty.
   std::string preferred_reference_frame = "map";
   std::string fallback_reference_frame = "odom";
-  // Read only with a pose topic: the frames on tf's chain to the robot that are the site's and not
-  // the robot's, which the node takes from `reference_frame` and `fallback_reference_frame`. What
-  // hangs from one of them, or from a frame above it, does not move with the robot.
+  // Read only with a pose topic: the frames that are the site's and not the robot's, which the node
+  // takes from `reference_frame` and `fallback_reference_frame`. What hangs from one of them other
+  // than by way of `robot_frame`, or from a frame above it, is taken not to move with the robot.
   std::vector<std::string> site_frames;
   // How long the preferred frame may still be missing, once the fallback has
   // resolved, before the fallback is adopted for good.

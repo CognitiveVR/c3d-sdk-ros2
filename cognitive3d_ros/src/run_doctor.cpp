@@ -843,11 +843,13 @@ int RunDoctor(int argc, char** argv, const NodeFactory& make, const std::string&
 
   const cognitive3d_ros::PoseTopicSource* pose_topic = node->pose_topic();
   const std::size_t robot_pose_at = checks.size();
+  std::string pose_topic_type;
   const auto check_pose_topic = [&] {
     doctor::PoseTopicFacts facts;
     facts.topic = pose_topic->topic();
     const auto publishers = node->get_publishers_info_by_topic(facts.topic);
-    if (!publishers.empty()) facts.type = publishers.front().topic_type();
+    if (!publishers.empty()) pose_topic_type = publishers.front().topic_type();
+    facts.type = pose_topic_type;
     facts.type_handled = cognitive3d_ros::PoseTopicSource::Handles(facts.type);
     facts.handled_types = cognitive3d_ros::PoseTopicSource::HandledTypes();
     facts.accepted = pose_topic->accepted();
