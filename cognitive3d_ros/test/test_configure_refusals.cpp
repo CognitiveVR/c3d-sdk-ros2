@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <cstdint>
 #include <cstdlib>
@@ -19,10 +20,15 @@
 #include <set>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include <geometry_msgs/msg/pose.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <lifecycle_msgs/msg/state.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include "cognitive3d_ros/node.hpp"
@@ -817,6 +823,76 @@ TEST_F(ConfigureRefusals, ThePoseStreamResolvesItsRigFromTheOtherSensorsAndDevic
   const auto off = MakeNode(SharedNodeParameters());
   ASSERT_EQ(Configure(*off), "");
   EXPECT_FALSE(off->resolved_pose_enabled()) << "off unless asked for";
+}
+
+// A name rclcpp would throw on is refused at configure, not at the subscription, by which time a
+// session is open.
+TEST_F(ConfigureRefusals, APoseTopicIsResolvedAndOneThatIsNoNameIsRefused) {
+  for (const char* bad : {"~pose", "robot//pose", "/pose/", "po se"}) {
+    const std::string refusal = RefusalWith({"pose_topic", std::string(bad)});
+    EXPECT_NE(refusal.find("pose_topic"), std::string::npos) << bad << ": " << refusal;
+  }
+  EXPECT_EQ(node_->pose_topic(), nullptr);
+
+  auto parameters = SharedNodeParameters();
+  parameters.push_back({"pose_topic", std::string("ground_truth")});
+  const auto node = MakeNode(parameters);
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
+      << node->configure_error();
+  ASSERT_NE(node->pose_topic(), nullptr);
+  EXPECT_EQ(node->pose_topic()->topic(), "/ground_truth");
+}
+
+namespace {
+
+void StampPose(std_msgs::msg::Header* header, geometry_msgs::msg::Pose* pose) {
+  header->frame_id = "map";
+  header->stamp.sec = 100;
+  pose->orientation.w = 1.0;
+}
+
+// How many messages a node with `pose_topic` set to `topic` takes, with `message` published there.
+template <typename Message>
+std::uint64_t TakenFrom(const std::string& topic, const Message& message) {
+  auto parameters = SharedNodeParameters();
+  parameters.push_back({"pose_topic", topic});
+  const auto node = MakeNode(parameters);
+  EXPECT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  const auto other = std::make_shared<rclcpp::Node>("pose_publisher");
+  const auto publisher = other->create_publisher<Message>(topic, 10);
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node->get_node_base_interface());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  // Counted from when the node sees the publisher, so a type it does not read is given time too.
+  int published_after_seen = 0;
+  while (node->pose_topic()->accepted() == 0 && published_after_seen < 200 &&
+         std::chrono::steady_clock::now() < deadline) {
+    if (!node->get_publishers_info_by_topic(topic).empty()) ++published_after_seen;
+    node->SubscribePoseTopic();
+    publisher->publish(message);
+    executor.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_GT(published_after_seen, 0) << "the publisher was never discovered";
+  return node->pose_topic()->accepted();
+}
+
+}  // namespace
+
+TEST(PoseTopicTypes, EachOfTheThreeIsReadAndAnyOtherIsNot) {
+  geometry_msgs::msg::PoseStamped stamped;
+  StampPose(&stamped.header, &stamped.pose);
+  EXPECT_GT(TakenFrom("/types/stamped", stamped), 0u);
+  geometry_msgs::msg::PoseWithCovarianceStamped with_covariance;
+  StampPose(&with_covariance.header, &with_covariance.pose.pose);
+  EXPECT_GT(TakenFrom("/types/with_covariance", with_covariance), 0u);
+  nav_msgs::msg::Odometry odometry;
+  StampPose(&odometry.header, &odometry.pose.pose);
+  EXPECT_GT(TakenFrom("/types/odometry", odometry), 0u);
+
+  geometry_msgs::msg::Pose bare;
+  bare.orientation.w = 1.0;
+  EXPECT_EQ(TakenFrom("/types/bare", bare), 0u);
 }
 
 // Pre-release builds of the pose stream read a model from pose.mesh and pose.mesh_file_type. The

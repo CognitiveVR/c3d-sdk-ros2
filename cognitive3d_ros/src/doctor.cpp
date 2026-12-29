@@ -520,6 +520,51 @@ Check CheckFrames(const std::string& preferred, const std::string& fallback,
           "where it matters."};
 }
 
+Check CheckPoseTopic(const PoseTopicFacts& facts) {
+  const char* kName = "robot pose";
+  const std::string consequence =
+      " Nothing is fallen back to: WITHOUT A POSE THE SESSION HAS NO SPATIAL TIMELINE AT ALL.";
+  if (facts.resolves) {
+    const std::string frame =
+        facts.reference_frame.empty() ? "a frame it does not name" : facts.reference_frame;
+    const std::string some_refused =
+        facts.refused == 0 ? ""
+                           : "; " + std::to_string(facts.refused) +
+                                 " of its messages refused, the last because " +
+                                 facts.last_refusal;
+    return {kName, facts.refused == 0 ? Severity::kOk : Severity::kAdvisory,
+            "from pose_topic " + facts.topic + " (" + facts.type + "): " + facts.posed_frame +
+                " in " + frame + some_refused,
+            facts.refused == 0
+                ? ""
+                : "A refused pose is not recorded. Two publishers on one topic, each in a frame "
+                  "of its own, look like this: `ros2 topic info --verbose " +
+                      facts.topic + "` names them."};
+  }
+  if (facts.type.empty()) {
+    return {kName, Severity::kFatal, "nothing publishes pose_topic " + facts.topic,
+            "Start whatever publishes it, or fix the name against `ros2 topic list -t`." +
+                consequence};
+  }
+  if (!facts.type_handled) {
+    return {kName, Severity::kFatal, "pose_topic " + facts.topic + " is a " + facts.type,
+            "A robot pose is read from " + facts.handled_types + "." + consequence};
+  }
+  if (facts.accepted == 0) {
+    return {kName, Severity::kFatal,
+            facts.refused == 0
+                ? "pose_topic " + facts.topic + " has a publisher and gave no message"
+                : "every message on pose_topic " + facts.topic +
+                      " was refused, the last because " + facts.last_refusal,
+            "Look at it with `ros2 topic echo " + facts.topic + "`." + consequence};
+  }
+  return {kName, Severity::kFatal,
+          "pose_topic " + facts.topic + " gives the pose of '" + facts.posed_frame +
+              "', which tf does not connect to '" + facts.robot_frame + "'",
+          "Set `pose_topic_frame` to the tf frame the poses are of; `" + facts.robot_frame +
+              "` when they are the robot body's." + consequence};
+}
+
 bool FrameWaitSettled(bool preferred_resolved, bool fallback_resolved, bool preferred_configured,
                       double seconds_since_fallback_resolved, double grace_seconds) {
   if (preferred_resolved) return true;
@@ -1393,6 +1438,7 @@ Check CheckPoseChannel(const PoseChannelFacts& facts) {
             "no transform was read, so there is nothing to say about what it carries", ""};
   }
 
+  const std::string& source = facts.pose_topic.empty() ? facts.frame_in_force : facts.pose_topic;
   const std::string observed = Fixed(facts.height_span_meters, 3) + " m of height across " +
                                std::to_string(facts.samples) + " samples, of which " +
                                std::to_string(facts.samples_with_tilt) +
@@ -1402,20 +1448,24 @@ Check CheckPoseChannel(const PoseChannelFacts& facts) {
   // A producer that carries tilt shows it even parked: its rotations are not EXACTLY pure yaws.
   // A planar one builds roll and pitch from literal zeros, so it reads 0 of N however long it
   // runs. That is the discriminator, and unlike the magnitudes it still works on a flat floor.
-  // PROMOTION is the exact-zero test and nothing else: any non-zero height span, or any rotation
+  // PROMOTION is the zero test and nothing else: any height span beyond rounding, or any rotation
   // that is not EXACTLY a pure yaw, rules out a planar producer -- a planar one builds both from
   // literal zeros and reads zero however long it runs. That is the discriminator, and unlike the
   // magnitudes it still works on a flat floor.
   //
+  // A pose from a topic reaches the channel through an inverse, whose rounding is no height.
+  constexpr double kRoundingMeters = 1e-9;
+  const bool height_varies = facts.height_span_meters > kRoundingMeters;
+
   // What splits below is only the WORDING. The discriminator fires at about 1e-6 degrees, which
   // the magnitudes print as `0.00`, so one verdict for both would say "carries a third dimension"
   // beside two printed zeros -- a sentence that refutes itself, and a reader who then disbelieves
   // the check is worse off than one without it. The thresholds are the RENDERING thresholds of
   // `Fixed(x, 3)` and `Fixed(x, 2)`, so the words can never disagree with the numbers beside them.
-  if (facts.samples_with_tilt > 0 || facts.height_span_meters > 0.0) {
+  if (facts.samples_with_tilt > 0 || height_varies) {
     if (facts.height_span_meters >= 0.0005 || facts.max_tilt_degrees >= 0.005) {
       return {kName, Severity::kOk,
-              "the pose from " + facts.frame_in_force + " carries a third dimension: " + observed,
+              "the pose from " + source + " carries a third dimension: " + observed,
               ""};
     }
     // Non-planar, with nothing big enough to print. Name which signal fired, because they
@@ -1426,12 +1476,12 @@ Check CheckPoseChannel(const PoseChannelFacts& facts) {
       evidence = std::to_string(facts.samples_with_tilt) + " of " + std::to_string(facts.samples) +
                  " samples carry a roll or pitch that is not exactly zero";
     }
-    if (facts.height_span_meters > 0.0) {
+    if (height_varies) {
       if (!evidence.empty()) evidence += ", and ";
       evidence += "the height is not constant";
     }
     return {kName, Severity::kOk,
-            "the pose from " + facts.frame_in_force + " is NOT planar -- " + evidence +
+            "the pose from " + source + " is NOT planar -- " + evidence +
                 " -- but nothing moved off the plane far enough to measure: " +
                 Fixed(facts.height_span_meters, 3) + " m of height, worst tilt below 0.01 degrees",
             "A planar producer builds roll and pitch from literal zeros and reads 0 of N however "
@@ -1440,6 +1490,15 @@ Check CheckPoseChannel(const PoseChannelFacts& facts) {
             "that this run recorded anything off-plane, and a non-zero tilt count on its own says "
             "nothing about HEIGHT: a producer can jitter its orientation while holding z fixed. "
             "Drive the robot off the plane if you need the magnitudes to mean something."};
+  }
+  if (!facts.pose_topic.empty()) {
+    return {kName, Severity::kAdvisory,
+            "the pose from " + source + " recorded " + observed,
+            "A height that never changes and a tilt of exactly zero, sample after sample, are a "
+            "planar producer's: wheel odometry, or a filter in a 2D mode such as "
+            "robot_localization's `two_d_mode: true`. A climb would be recorded flat. If the "
+            "robot never leaves flat ground, nothing is lost; if it does, name a topic whose "
+            "estimate is 6-DOF."};
   }
   if (PlanarByConstruction(facts.frame_in_force)) {
     return {kName, Severity::kAdvisory,

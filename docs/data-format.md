@@ -181,6 +181,7 @@ Some properties are present only when a feature is on:
 
 | property | present when | value |
 | -- | -- | -- |
+| `c3d.ros.pose_topic` | `pose_topic` is set | The topic the robot's pose is read from, resolved |
 | `c3d.ros.gaze_frame` | `gaze_frame` is set | The gaze frame |
 | `c3d.ros.gaze_frame_convention` | `gaze_frame` is set | `body_forward_x` or `optical_forward_z`, as resolved |
 | `c3d.ros.cameras`, `c3d.ros.camera.<name>.*`, `c3d.ros.lidars`, `c3d.ros.lidar.<name>.*` | cameras or lidars are configured | See [Camera and lidar](camera-and-lidar.md#what-the-session-records) |

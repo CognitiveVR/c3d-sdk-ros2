@@ -135,9 +135,9 @@ this table.
 | `key belongs to project` | The application key is not one of `C3D_PROJECT_ID`'s keys. The session would be stored, complete and with no error, in whichever project the key belongs to. | The check could not answer. Named `key/project (NOT CHECKED)` when it could not run: no `C3D_ORG_API_KEY`, `protocol` not `https`, or an application key too short to look up. Without `C3D_PROJECT_ID` it has that name and is `ok`. |
 | `scene/project` | The scene belongs to another project than `C3D_PROJECT_ID`: the platform would create an empty shadow scene with this id in your project and record the session against it. Or the scene has no version numbered `scene_version`; when the value is the scene's numeric version id, it names the version number to use instead. Or the platform shows no scene with this id to the organization key that `key belongs to project` has just proved against `C3D_PROJECT_ID`: the id does not exist, or belongs to another organization. | `C3D_PROJECT_ID` is not set, so the scene's project, which it names, was not compared with yours. Or the organization key sees no scene with this id, and with no `C3D_PROJECT_ID` the key itself is unproven. Or the platform did not answer, refused the organization key, or answered without a readable scene. Named `scene/project (NOT CHECKED)` when `protocol` is not `https`. Without `C3D_ORG_API_KEY` it has that name and is `ok`. |
 | `spool directory` | The spool directory is not writable, or its `.lock` file is a link or not a plain file. | Another process holds the directory, named by its process id: every other node given this directory is refused at configure. Or it holds sessions a previous process left open, which the next configure closes. |
-| `robot pose` | Neither `reference_frame` nor `fallback_reference_frame` resolves to `robot_frame`. Without a pose the session has no spatial timeline. | Only the fallback resolves. The path is then drawn from wherever the robot booted. `doctor` waits up to 10 seconds for tf, and gives `reference_frame` its `reference_frame_grace_s`. |
+| `robot pose` | Neither `reference_frame` nor `fallback_reference_frame` resolves to `robot_frame`. Without a pose the session has no spatial timeline. With `pose_topic` set: nothing publishes it, its type is not one the node reads, no message came or was usable, or tf does not connect the frame it poses to `robot_frame`. | Only the fallback resolves. The path is then drawn from wherever the robot booted. `doctor` waits up to 10 seconds for tf, and gives `reference_frame` its `reference_frame_grace_s`. With `pose_topic` set: some of its messages were refused. |
 | `gaze frame` | `gaze_frame` is set and does not resolve. The node would record the robot's pose instead, with no error in the session. | Never. |
-| `pose channel` | Never. | The frame in force is `odom` or `map` and its samples carry no height change and no tilt. The standard producers of these frames are planar, so height, roll and pitch stay zero even on a ramp, and on a flat floor that looks correct. See [Coordinates](coordinates.md). |
+| `pose channel` | Never. | The frame in force is `odom` or `map` and its samples carry no height change and no tilt. The standard producers of these frames are planar, so height, roll and pitch stay zero even on a ramp, and on a flat floor that looks correct. Or `pose_topic` is set and its messages carry exactly none, as a planar estimate's do. See [Planar poses](coordinates.md#planar-poses). |
 | `pose stream` | Never. Says `off` while `pose.enabled` is `false`. On, it names the rig's id and the tf frames it would carry now, and says that only a Cognitive3D platform that accepts the [pose stream](pose.md) takes it: on a gateway without the pose route, pose uploads stay in the spool and are retried and deferred, not dropped. | `pose.enabled` is `true` and tf has no `robot_frame` yet. Fine while the robot starts; the rig is sent from the first sample the body resolves. |
 | `clock` | `use_sim_time` is `true` and nothing publishes `/clock`. | `/clock` is published and `use_sim_time` is `false`. |
 | `pose/convention` | `pose_convention` is not set. It cannot check that the value matches your scene. | Never. |
@@ -206,7 +206,7 @@ ros2 run cognitive3d_ros verify_gaze_contract.py <session-id> --pose-convention 
 It fails when a sample carries a gaze point, or when more than `--max-unusable-fraction` (default
 `0.01`) of the samples have no usable position or rotation.
 
-It also reads two things from the rotations, and reports them without failing the run unless asked:
+It also reads three things from the poses, and reports them without failing the run unless asked:
 
 - **Level:** the angle from the rotation's up axis to world up. `--require-level` fails the run
   when it is more than `--max-up-degrees` (default `5.0`).
@@ -216,8 +216,13 @@ It also reads two things from the rotations, and reports them without failing th
   `0.25`) of the segments travel backwards, or when there are fewer than
   `--minimum-forward-segments` (default `20`) forward segments of at least
   `--minimum-travel-meters` (default `0.10`), so drive the robot.
+- **Planar:** whether the height or the tilt ever changed. A flat floor and a pose source that
+  cannot carry height read the same, so this is a note. After a drive that climbed or tilted, pass
+  `--require-nonplanar`, which fails a session whose height and tilt never change. With a
+  `gaze_frame` that moves on the robot, such as a camera on a pan-tilt head, the head's own motion
+  passes it on a planar base.
 
-Pass both for a ground robot whose gaze frame is its body. A `gaze_frame` that legitimately pitches
+Pass `--require-level` and `--require-heading` for a ground robot whose gaze frame is its body. A `gaze_frame` that legitimately pitches
 or rolls fails the level check, and one that turns away from the path, such as a camera on a
 pan-tilt head, fails the heading check.
 
@@ -254,15 +259,16 @@ It checks two things in the frame Session Replay draws in:
   off, or when more than `--max-reversing-share` (default `0.25`) of the segments render the mesh
   traveling backwards.
 
-It reads rotations only, never heights. A drive that is mostly reversing fails like a mesh turned
+Like the gaze check, it says when no height or tilt ever changed, and `--require-nonplanar` fails
+the run for it. It never compares a height with where the robot was. A drive that is mostly reversing fails like a mesh turned
 around; give the drive a turn instead of raising the bound. On a slope, a correct climb and a
 broken up axis fail alike, so a FAIL there is a prompt to look in Session Replay.
 
 ### What the verifiers cannot see
 
 - Both compare a session with itself. A planar pose source renders perfectly level and along its
-  own path, so both pass on a session whose height and tilt are always zero. `doctor`'s
-  `pose channel` check is what says whether the source can carry them.
+  own path, so both pass on a session whose height and tilt never change, with a note saying so.
+  Only you know whether the robot climbed: pass `--require-nonplanar` when it did.
 - Neither compares the session with your scene. A path in the wrong place, from a wrong
   `pose_convention` or a pose recorded in `odom`, passes both.
 - Neither checks sensors, events, objectives, cameras or lidars.

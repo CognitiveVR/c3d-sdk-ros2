@@ -379,6 +379,51 @@ class TestTheVerdict(unittest.TestCase):
         self.assertEqual(self.run_main(rows), 0)
         self.assertEqual(self.run_main(rows, '--require-level'), 1)
 
+    def output(self, rows, *extra):
+        environment = type('E', (), {'api_host': 'x', 'project_id': 1, 'org_key': 'k'})()
+        printed = io.StringIO()
+        with mock.patch.object(VGC.c3denv, 'require_environment', lambda: environment), \
+                mock.patch.object(VGC, 'fetch_gaze', lambda *a, **k: rows), \
+                contextlib.redirect_stdout(printed):
+            VGC.main(['session-under-test', '--pose-convention', 'unity', *extra])
+        return printed.getvalue()
+
+    def test_a_planar_session_is_named_and_fails_only_when_nonplanar_is_required(self):
+        # A camera pitched on a planar robot that turns, rounded as the wire rounds.
+        rows = drive(heading_degrees=33.0)
+        pitched = drive(heading_degrees=0.0)
+        x, _, _, w = quat_about_x(20.0)
+        for index, row in enumerate(pitched):
+            _, turn_y, _, turn_w = quat_about_y(3.0 * index)
+            row['r'] = [round(c, 5) for c in (turn_w * x, turn_y * w, -turn_y * x, turn_w * w)]
+        for name, planar in (('level', rows), ('pitched camera', pitched)):
+            with self.subTest(name):
+                self.assertIn('height and the tilt never change', self.output(planar))
+                self.assertEqual(self.run_main(planar), 0)
+                self.assertEqual(self.run_main(planar, '--require-nonplanar'), 1)
+
+    def test_a_climb_or_a_tilt_is_not_planar(self):
+        climb = drive()
+        for index, row in enumerate(climb):
+            row['p'][1] = 0.001 * index
+        tilt = drive()
+        tilt[30]['r'] = list(quat_about_x(2.0))
+        for name, rows in (('climb', climb), ('tilt', tilt)):
+            with self.subTest(name):
+                self.assertNotIn('never change', self.output(rows))
+                self.assertEqual(self.run_main(rows, '--require-nonplanar'), 0)
+
+    def test_the_height_is_read_on_the_conventions_own_up_axis(self):
+        rows = drive(convention='rep103')
+        for index, row in enumerate(rows):
+            row['p'][1] = 0.05 * index  # sideways on this wire
+        self.assertEqual(self.run_main(rows, '--pose-convention', 'rep103',
+                                       '--require-nonplanar'), 1)
+        for index, row in enumerate(rows):
+            row['p'][2] = 0.001 * index
+        self.assertEqual(self.run_main(rows, '--pose-convention', 'rep103',
+                                       '--require-nonplanar'), 0)
+
     def test_a_sideways_rotation_fails_only_when_heading_is_required(self):
         rows = drive(heading_degrees=0.0, facing_degrees=90.0)
         self.assertEqual(self.run_main(rows), 0)

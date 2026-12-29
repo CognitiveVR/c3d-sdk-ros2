@@ -656,6 +656,9 @@ void Cognitive3DNode::DeclareParameters() {
   declare_parameter<std::string>("fallback_reference_frame", "odom");
   // Declared from the struct so the two defaults cannot drift apart.
   DeclareDouble("reference_frame_grace_s", sampler_config_.reference_frame_grace_s);
+  // A topic to take the robot's pose from instead of tf, and the frame its poses are of.
+  declare_parameter<std::string>("pose_topic", "");
+  declare_parameter<std::string>("pose_topic_frame", "");
   // What counts as a relocalisation jump rather than as the robot moving, in the
   // preferred frame. Both are PER CHECK: poses about 0.1 s apart at a
   // `sample_rate_hz` of 10 or more, consecutive samples below it, where halving the
@@ -1084,6 +1087,32 @@ bool Cognitive3DNode::LoadConfig(std::string* error) {
     return false;
   }
   sampler_config_.robot_frame = get_parameter("robot_frame").as_string();
+  const std::string pose_topic = get_parameter("pose_topic").as_string();
+  pose_topic_name_ = ExpandTopicName(pose_topic, get_namespace(),
+                                     get_node_base_interface()->get_fully_qualified_name());
+  if (pose_topic_name_.empty() && !pose_topic.empty()) {
+    if (error) *error = UnresolvableTopicName("pose_topic", pose_topic);
+    return false;
+  }
+  if (!pose_topic_name_.empty()) {
+    try {
+      rclcpp::expand_topic_or_service_name(pose_topic_name_, get_name(), get_namespace());
+    } catch (const rclcpp::exceptions::NameValidationError& invalid) {
+      if (error) {
+        *error = "pose_topic '" + pose_topic + "' is not a topic name: " + invalid.error_msg;
+      }
+      return false;
+    }
+    sampler_config_.site_frames = {sampler_config_.preferred_reference_frame,
+                                   sampler_config_.fallback_reference_frame};
+    // The topic alone, with no frame to fall back to: a run that changed over to a planar frame
+    // by itself is what the parameter is set to prevent.
+    sampler_config_.preferred_reference_frame = kPoseTopicFrame;
+    sampler_config_.fallback_reference_frame.clear();
+  } else if (!get_parameter("pose_topic_frame").as_string().empty()) {
+    RCLCPP_WARN(get_logger(), "pose_topic_frame is set and pose_topic is not, so it is ignored: "
+                              "the robot's pose is read from tf");
+  }
   sampler_config_.gaze_frame = get_parameter("gaze_frame").as_string();
   const std::string gaze_convention_text = get_parameter("gaze_frame_convention").as_string();
   if (!ParseFrameConvention(gaze_convention_text, &sampler_config_.gaze_frame_convention)) {
@@ -1860,6 +1889,29 @@ LifecycleNodeInterface::CallbackReturn Cognitive3DNode::on_configure(
                                              /*automatically_add_to_executor_with_node=*/false);
   pose_sampler_ = std::make_unique<PoseSampler>(tf_buffer_, sampler_config_);
   pose_sampler_->set_event_limiter(&event_limiter_);
+  pose_topic_.reset();
+  if (!pose_topic_name_.empty()) {
+    const std::string posed_frame = get_parameter("pose_topic_frame").as_string();
+    pose_topic_ = std::make_unique<PoseTopicSource>(tf_buffer_, pose_topic_name_, posed_frame,
+                                                    sampler_config_.robot_frame);
+    pose_sampler_->set_pose_topic(pose_topic_.get());
+    RCLCPP_INFO(get_logger(),
+                "pose source: the topic '%s', as the pose of %s, and not reference_frame or "
+                "fallback_reference_frame: while the topic gives no pose, none is recorded.",
+                pose_topic_name_.c_str(),
+                posed_frame.empty()
+                    ? ("an Odometry's child_frame_id, or '" + sampler_config_.robot_frame + "'")
+                          .c_str()
+                    : ("'" + posed_frame + "'").c_str());
+  } else {
+    const std::string& preferred = sampler_config_.preferred_reference_frame;
+    const std::string& fallback = sampler_config_.fallback_reference_frame;
+    const std::string otherwise =
+        preferred.empty() || fallback.empty() ? "" : ", or in '" + fallback + "' without it";
+    RCLCPP_INFO(get_logger(), "pose source: tf, '%s' in '%s'%s.",
+                sampler_config_.robot_frame.c_str(),
+                (preferred.empty() ? fallback : preferred).c_str(), otherwise.c_str());
+  }
   rig_sampler_.reset();
   if (pose_enabled_) {
     // How long tf itself keeps a frame's history: a frame gone longer has left the rig.
@@ -2126,6 +2178,7 @@ bool Cognitive3DNode::BringUp() {
       SubscriptionOptionsInGroup());
 #endif
   CheckEventPublisherTypes();
+  SubscribePoseTopic();
   media_environment_ = MakeMediaEnvironment();
   DiscoverAndSubscribe();
   DiscoverAndSubscribeMedia();
@@ -2253,6 +2306,7 @@ bool Cognitive3DNode::StartSession(const std::string& participant_id,
         "c3d.ros.gaze_frame_convention",
         std::string(FrameConventionName(pose_sampler_->resolved_gaze_frame_convention())));
   }
+  if (pose_topic_) session->SetProperty("c3d.ros.pose_topic", pose_topic_->topic());
   // The pose stream's own rate. Nothing at all when it is off, so a session from a deployment
   // that never asked for it is what it was before the stream existed.
   if (rig_sampler_) session->SetProperty("c3d.ros.pose.rate_hertz", pose_rate_hz_);
@@ -2798,23 +2852,28 @@ bool Cognitive3DNode::PlaceEventAtFrame(const std::string& event_name, bool from
   if (warned_at >= 0.0 && now_s - warned_at < 10.0) return false;
   warned_at = now_s;
   if (stale) {
-    const std::string reference = pose_sampler_->reference_frame_in_force();
+    const std::string reference = pose_sampler_->frame_to_resolve_in(frame);
     RCLCPP_WARN(get_logger(), "%s",
                 Printf("event '%s': %s '%s' has had no new transform in '%s' for %.1fs, more "
                        "than event_frame_stale_after_s (%.1fs); it is placed where the robot is "
                        "(%llu event(s) this session placed at the robot instead, counted in "
                        "c3d.event_position_fallbacks). Check that whatever broadcasts the frame "
                        "is still running, and every link on its way to '%s': `ros2 run tf2_ros "
-                       "tf2_echo %s %s` shows the transform and its stamp.",
+                       "tf2_echo %s %s` shows the transform and its stamp.%s",
                        event_name.c_str(), named_by, frame.c_str(), reference.c_str(),
                        stale_for_s, sampler_config_.event_frame_stale_after_s,
                        static_cast<unsigned long long>(event_position_fallbacks_),
-                       reference.c_str(), reference.c_str(), frame.c_str())
+                       reference.c_str(), reference.c_str(), frame.c_str(),
+                       pose_topic_ && reference == sampler_config_.robot_frame
+                           ? (" Or pose_topic '" + pose_topic_->topic() +
+                              "', which it is placed through, has stopped.")
+                                 .c_str()
+                           : "")
                     .c_str());
     return false;
   }
   const std::string reference =
-      pose_sampler_ != nullptr ? pose_sampler_->reference_frame_in_force() : std::string();
+      pose_sampler_ != nullptr ? pose_sampler_->frame_to_resolve_in(frame) : std::string();
   const std::string why =
       reference.empty() ? "cannot be placed before the pose timeline has a reference frame"
                         : "does not resolve in '" + reference + "'";
@@ -3057,6 +3116,7 @@ LifecycleNodeInterface::CallbackReturn Cognitive3DNode::on_cleanup(
   action_topics_.clear();
   action_topics_logged_ = 0;
   pose_sampler_.reset();
+  pose_topic_.reset();
   rig_sampler_.reset();
   tf_buffer_.reset();
   tf_callback_group_.reset();
@@ -3139,12 +3199,61 @@ void Cognitive3DNode::TearDownSubscriptions() {
   event_sub_.reset();
   event_check_sub_.reset();
   robot_description_sub_.reset();
+  pose_topic_sub_.reset();
   // Read again at the next activation, from whatever publishes it then.
   if (rig_sampler_) rig_sampler_->SetDescription(nullptr);
   StopTransformListener();
   // Its dynamic transforms go too, so a later activation never samples a pose from before this
   // one. tf2 keeps static transforms through a clear, which is what they are.
   if (tf_buffer_) tf_buffer_->clear();
+  if (pose_topic_) pose_topic_->Reset();
+}
+
+void Cognitive3DNode::SubscribePoseTopic() {
+  if (!pose_topic_ || pose_topic_sub_) return;
+  const std::string& topic = pose_topic_->topic();
+  const auto publishers = get_publishers_info_by_topic(topic);
+  if (publishers.empty()) return;
+  const std::string type = publishers.front().topic_type();
+  if (!PoseTopicSource::Handles(type)) {
+    RCLCPP_ERROR_THROTTLE(get_logger(), steady_clock_, 30000,
+                          "pose_topic %s is a %s, and a robot pose is read from %s only. No pose "
+                          "is recorded.",
+                          topic.c_str(), type.c_str(), PoseTopicSource::HandledTypes());
+    return;
+  }
+  const QosResolution resolution = ResolveQos(publishers, QosOverride{});
+  rclcpp::SubscriptionOptions options = SubscriptionOptionsInGroup();
+  options.event_callbacks.incompatible_qos_callback =
+      [this, topic](rclcpp::QOSRequestedIncompatibleQoSInfo& info) {
+        RCLCPP_ERROR(
+            get_logger(), "%s",
+            DescribeQosIncompatibility(topic, info.total_count, info.last_policy_kind, "")
+                .c_str());
+      };
+  const auto subscribe = [&](auto message) {
+    using Message = decltype(message);
+    pose_topic_sub_ = create_subscription<Message>(
+        topic, resolution.qos,
+        [this](const typename Message::ConstSharedPtr received) {
+          if (pose_topic_->Accept(*received, get_clock()->now())) return;
+          RCLCPP_WARN_THROTTLE(get_logger(), steady_clock_, 10000,
+                               "a pose on %s was refused: %s (%llu refused this session, counted "
+                               "in c3d.pose_topic_refused)",
+                               pose_topic_->topic().c_str(), pose_topic_->last_refusal().c_str(),
+                               static_cast<unsigned long long>(pose_topic_->refused()));
+        },
+        options);
+  };
+  if (type == "nav_msgs/msg/Odometry") {
+    subscribe(nav_msgs::msg::Odometry());
+  } else if (type == "geometry_msgs/msg/PoseWithCovarianceStamped") {
+    subscribe(geometry_msgs::msg::PoseWithCovarianceStamped());
+  } else {
+    subscribe(geometry_msgs::msg::PoseStamped());
+  }
+  RCLCPP_INFO(get_logger(), "subscribed %s [%s] for the robot's pose, qos=%s (%s)", topic.c_str(),
+              type.c_str(), DescribeQos(resolution.qos).c_str(), resolution.rationale.c_str());
 }
 
 bool Cognitive3DNode::AutoSubscribesByType(const std::string& topic,
@@ -3656,6 +3765,7 @@ void Cognitive3DNode::ResetPoseSamplingState() {
   // counter it compares against, which is the only arrangement where one
   // Reset() cannot miss half of a decision.)
   if (pose_sampler_) pose_sampler_->Reset();
+  if (pose_topic_) pose_topic_->ResetRefusals();
   if (rig_sampler_) rig_sampler_->Reset();
   next_pose_wire_ = 0.0;
   pose_samples_ = 0;
@@ -3718,6 +3828,11 @@ void Cognitive3DNode::OnSampleTimer() {
                             : wire_time + period;
   }
   const double steady_now = steady_clock_.now().seconds();
+  // The discovery tick can be seconds away, and until this subscribes there is no pose.
+  if (pose_topic_ && !pose_topic_sub_ && steady_now - last_pose_topic_scan_ > 1.0) {
+    last_pose_topic_scan_ = steady_now;
+    SubscribePoseTopic();
+  }
   std::string status;
   // The frames events were placed at, looked up again on every tick, so one whose broadcaster
   // stops between two events is seen to stop. On the ROS clock, as OnEvent's check is.
@@ -3748,8 +3863,10 @@ void Cognitive3DNode::OnSampleTimer() {
       last_pose_warn_ = steady_now;
       RCLCPP_WARN(get_logger(),
                   "no pose yet (%s). Without a pose the session has no spatial "
-                  "timeline; check reference_frame and robot_frame.",
-                  status.c_str());
+                  "timeline; check %s.",
+                  status.c_str(),
+                  pose_topic_ ? "pose_topic, pose_topic_frame and robot_frame"
+                              : "reference_frame and robot_frame");
     }
   }
   // A gaze_frame that never resolves is the quietest misconfiguration this node
@@ -3896,6 +4013,10 @@ void Cognitive3DNode::RecordSelfTelemetry(double wire_time) {
     session->RecordSensor("c3d.stale_poses", wire_time,
                           static_cast<double>(pose_sampler_->stale_transforms()));
   }
+  if (pose_topic_) {
+    session->RecordSensor("c3d.pose_topic_refused", wire_time,
+                          static_cast<double>(pose_topic_->refused()));
+  }
   if (rig_sampler_) {
     session->RecordSensor("c3d.pose.samples", wire_time,
                           static_cast<double>(rig_sampler_->samples()));
@@ -3994,6 +4115,7 @@ void Cognitive3DNode::OnDiscoveryTimer() {
   DiscoverAndSubscribe();
   DiscoverAndSubscribeMedia();
   CheckEventPublisherTypes();
+  SubscribePoseTopic();
 }
 
 void Cognitive3DNode::CheckEventPublisherTypes() {
@@ -4072,7 +4194,7 @@ void Cognitive3DNode::OnReportTimer() {
     const c3d::Stats st = runner_->session()->stats();
     const UploadHealth health = DescribeUploads(st, c3d_config_.retry_max_s);
     summary << "\n  session " << runner_->session()->session_id() << "  poses=" << pose_samples_
-            << " frame=" << (pose_sampler_ ? pose_sampler_->active_reference_frame() : "-");
+            << " frame=" << (pose_sampler_ ? pose_sampler_->reference_frame_label() : "-");
     if (rig_sampler_) {
       summary << "  rig=" << rig_sampler_->joints().size() << "/" << rig_sampler_->samples()
               << " rig_held=" << rig_sampler_->held_frames()

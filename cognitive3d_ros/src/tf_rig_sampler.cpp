@@ -8,6 +8,8 @@
 #include <sstream>
 #include <utility>
 
+#include "cognitive3d_ros/pose_topic.hpp"
+
 namespace cognitive3d_ros {
 namespace {
 
@@ -45,6 +47,7 @@ std::vector<RigFrame> Tf2RigTransforms::Frames() const {
     return frames;
   }
   for (const std::string& name : names) {
+    if (IsPoseTopicFrame(name)) continue;
     std::string parent;
     try {
       // The one underscored tf2 call left: tf2 has no public accessor for one frame's parent on

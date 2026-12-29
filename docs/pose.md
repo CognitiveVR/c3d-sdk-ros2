@@ -39,7 +39,8 @@ and then sampled `pose.rate_hz` times a second (10 by default):
   the wheels of a wheeled base, for example, whose spinning nobody needs.
 - **Joint 0 is where the robot is.** It carries `robot_frame`'s pose in the session's reference
   frame, the frame the pose timeline is in at that moment: `reference_frame`, or
-  `fallback_reference_frame` while it does not resolve. Nothing is sent before the pose timeline
+  `fallback_reference_frame` while it does not resolve, or with `pose_topic` the frame its messages
+  are in. Nothing is sent before the pose timeline
   has settled on one, nor, with a `gaze_frame`, while the gaze channel still waits for it to first
   resolve ([Configuration](configuration.md#poses-and-the-gaze-channel)): a gaze frame at the end
   of an arm is in tf once the arm is, so the rig starts with the arm in it. Cameras, lidars and

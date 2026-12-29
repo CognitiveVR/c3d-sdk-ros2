@@ -1355,6 +1355,70 @@ TEST_F(GazeFrameWaitTest, TheWaitHoldsTheGazePathAloneAndIsNoPoseFailure) {
   EXPECT_GT(gaze_samples, 0u);
 }
 
+// `pose_topic` through the real node, beside a tf tree that says otherwise.
+class PoseTopicNodeTest : public EventPositionTest {
+ protected:
+  std::vector<rclcpp::Parameter> ExtraOverrides() override {
+    auto overrides = EventPositionTest::ExtraOverrides();
+    overrides.push_back({"pose_topic", std::string("ground_truth")});
+    overrides.push_back({"pose_topic_frame", std::string("base_link")});
+    return overrides;
+  }
+};
+
+TEST_F(PoseTopicNodeTest, TheTopicIsTheTimelineAndTfOnlyWhatHangsFromTheRobot) {
+  tf2_ros::StaticTransformBroadcaster tf(client_node_);
+  PublishTree(&tf);
+  auto started = Start("pose_topic");
+  ASSERT_NE(started, nullptr);
+  ASSERT_TRUE(started->ok) << started->message;
+  SpinFor(1.0);  // tf resolves, and nothing publishes the topic yet
+
+  // Best effort, as an estimator's often is.
+  auto publisher = client_node_->create_publisher<nav_msgs::msg::Odometry>(
+      "/ground_truth", rclcpp::QoS(5).best_effort());
+  double height = 1.0;
+  auto timer = client_node_->create_wall_timer(std::chrono::milliseconds(20), [&]() {
+    nav_msgs::msg::Odometry message;
+    message.header.stamp = client_node_->now();
+    message.header.frame_id = "map";
+    message.child_frame_id = "not_in_tf";
+    message.pose.pose.position.x = 6.0;
+    message.pose.pose.position.z = height += 0.001;
+    message.pose.pose.orientation.w = 1.0;
+    publisher->publish(message);
+  });
+  SpinFor(3.0);
+  Publish("test.at_palm", "palm");
+  Publish("test.at_odom", "odom");
+  SpinFor(5.0);
+  timer->cancel();
+
+  auto ended = End("done");
+  ASSERT_NE(ended, nullptr);
+  ASSERT_TRUE(ended->ok) << ended->message;
+
+  std::size_t samples = 0;
+  double highest = 0.0;
+  for (const auto& body : Bodies("gaze")) {
+    for (const auto& record : body["data"]) {
+      if (!record.contains("p")) continue;
+      ++samples;
+      EXPECT_NEAR(record["p"][0].get<double>(), 6.0, 1e-4) << "a pose from tf";
+      highest = std::max(highest, record["p"][2].get<double>());
+    }
+  }
+  EXPECT_GT(samples, 30u);
+  EXPECT_GT(highest, 1.1);
+  const auto points = EventPoints();
+  ASSERT_EQ(points.count("test.at_palm"), 1u);
+  EXPECT_NEAR(points.at("test.at_palm")[0][0], 6.5, 1e-4);
+  ExpectPoint(points, "test.at_odom", 0.0, 0.0, 0.0);
+  EXPECT_GT(LastSensorValue("c3d.pose_failures"), 0.0) << "the second before the topic started";
+  EXPECT_EQ(LastSensorValue("c3d.pose_topic_refused"), 0.0);
+  EXPECT_GT(SpoolOccurrences("\"c3d.ros.pose_topic\":\"/ground_truth\""), 0);
+}
+
 // `diagnostics_frames` through the real node: a diagnostics status the rules give a frame is placed
 // at it, as an Event.msg `frame_id` would be, and one whose frame does not resolve falls back to the
 // robot and is counted in the same series. A status no rule names is at the robot, uncounted.

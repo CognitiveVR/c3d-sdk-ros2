@@ -155,6 +155,11 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   // The node's tf buffer, from configure to cleanup. Its listener runs only while the node is
   // active, so `doctor`, which only configures, attaches a listener of its own to it.
   std::shared_ptr<tf2_ros::Buffer> tf_buffer() const { return tf_buffer_; }
+  // Subscribes `pose_topic` once it has a publisher; a no-op without one, or once subscribed. The
+  // node calls it while active. Public for `doctor`, which reads the topic without activating.
+  void SubscribePoseTopic();
+  // The `pose_topic` source, from configure to cleanup, or null when the pose comes from tf.
+  const PoseTopicSource* pose_topic() const { return pose_topic_.get(); }
 
   // The camera and lidar configuration the node RESOLVED, for `doctor` -- read
   // back rather than re-derived, for the same reason `resolved_config` is.
@@ -398,6 +403,11 @@ class Cognitive3DNode : public rclcpp_lifecycle::LifecycleNode {
   std::thread tf_thread_;
   std::atomic<bool> tf_stop_{false};
   std::unique_ptr<PoseSampler> pose_sampler_;
+  // `pose_topic`, resolved, and what reads it; empty and null when the pose comes from tf.
+  std::string pose_topic_name_;
+  std::unique_ptr<PoseTopicSource> pose_topic_;
+  rclcpp::SubscriptionBase::SharedPtr pose_topic_sub_;
+  double last_pose_topic_scan_ = 0.0;
   // The pose stream. Built at configure when `pose.enabled`, over the same buffer, and null
   // otherwise, which is the whole of "off": no timer, no manifest, no property.
   bool pose_enabled_ = false;

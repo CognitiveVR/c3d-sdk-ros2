@@ -262,13 +262,15 @@ bool PoseSampler::ConsumeGazeFrameFailureNotice() {
 
 void PoseSampler::EmitTopology(double wire_time, SessionRunner& runner) {
   if (topology_emitted_ || runner.session() == nullptr || !buffer_) return;
-  const std::vector<std::string> frames = buffer_->getAllFrameNames();
+  std::vector<std::string> frames = buffer_->getAllFrameNames();
+  frames.erase(std::remove_if(frames.begin(), frames.end(), IsPoseTopicFrame), frames.end());
 
   c3d::Properties props;
   props.emplace_back("frame_count", static_cast<std::int64_t>(frames.size()));
   props.emplace_back("reference_frame", active_reference_frame_.empty()
                                             ? config_.preferred_reference_frame
-                                            : active_reference_frame_);
+                                            : reference_frame_label());
+  if (pose_topic_ != nullptr) props.emplace_back("pose_topic", pose_topic_->topic());
   props.emplace_back("robot_frame", config_.robot_frame);
 
   // Bounded: a URDF with 200 links would otherwise produce a property per link.
@@ -335,6 +337,61 @@ std::string PoseSampler::reference_frame_in_force() const {
   return config_.fallback_reference_frame;
 }
 
+std::string PoseSampler::FrameLabel(const std::string& frame) const {
+  if (pose_topic_ == nullptr || frame != kPoseTopicFrame) return frame;
+  return pose_topic_->reference_frame().empty() ? pose_topic_->topic()
+                                                : pose_topic_->reference_frame();
+}
+
+std::string PoseSampler::frame_to_resolve_in(const std::string& frame) const {
+  const std::string reference = ReferenceFor(frame);
+  return pose_topic_ != nullptr && reference == kPoseTopicFrame ? config_.robot_frame : reference;
+}
+
+std::string PoseSampler::ReferenceFor(const std::string& frame) const {
+  const std::string reference = reference_frame_in_force();
+  if (pose_topic_ == nullptr || reference != kPoseTopicFrame) return reference;
+  const std::string& origin = pose_topic_->reference_frame();
+  if (origin.empty()) return reference;
+  // Up to the root from each end. The first frame the climbs share is where the frame leaves the
+  // robot's own chain.
+  const auto climb = [this](std::string from) {
+    std::vector<std::string> chain{from};
+    std::string parent;
+    try {
+      // The accessor Tf2RigTransforms reads parents with. Bounded, as tf bounds its own walk,
+      // because a frame's parent can change under it.
+      while (chain.size() < 1000 && buffer_->_getParent(from, tf2::TimePointZero, parent) &&
+             !parent.empty()) {
+        chain.push_back(parent);
+        from = parent;
+      }
+    } catch (const std::exception&) {
+      // As far as it got.
+    }
+    return chain;
+  };
+  const std::vector<std::string> from_frame = climb(frame);
+  const std::vector<std::string> from_robot = climb(config_.robot_frame);
+  const auto is_site = [&](const std::string& name) {
+    return name == origin ||
+           std::find(config_.site_frames.begin(), config_.site_frames.end(), name) !=
+               config_.site_frames.end();
+  };
+  // The part of the robot's chain that is the site's starts at the first of these.
+  const auto site = std::find_if(from_robot.begin(), from_robot.end(), is_site);
+  for (const std::string& name : from_frame) {
+    // Before the robot's chain too: odometry can be broadcast inverted, as `base_link -> odom`.
+    if (is_site(name)) break;
+    const auto shared = std::find(from_robot.begin(), from_robot.end(), name);
+    if (shared == from_robot.end()) continue;
+    if (shared < site) return reference;
+    break;
+  }
+  // The site's, or in no tree of the robot's. One root, or tf has no way from it to the origin.
+  return climb(origin).back() == from_frame.back() ? origin : reference;
+}
+
 bool PoseSampler::LookupSensorPose(const std::string& frame, const rclcpp::Time& stamp,
                                    c3d::Vec3* position, c3d::Quat* rotation) const {
   if (!buffer_ || frame.empty()) return false;
@@ -347,7 +404,7 @@ bool PoseSampler::LookupSensorPose(const std::string& frame, const rclcpp::Time&
   // timeline in `map`, and the row carries nothing that says which one it is.
   // An empty preferred frame is the deliberate fallback-only run, which has
   // nothing to wait for.
-  const std::string reference = reference_frame_in_force();
+  const std::string reference = ReferenceFor(frame);
   if (reference.empty()) return false;
 
   try {
@@ -381,7 +438,7 @@ bool PoseSampler::LookupEventPoint(const std::string& frame, const c3d::Vec3& po
   if (!buffer_ || frame.empty()) return false;
   // A NaN in the point would make the whole position NaN, which the wire cannot carry.
   if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) return false;
-  const std::string reference = reference_frame_in_force();
+  const std::string reference = ReferenceFor(frame);
   if (reference.empty()) return false;
   // Already in the reference frame. Not looked up, because tf2 answers a frame's lookup of itself
   // with the stamp of its own link to its parent, which would let a link above the reference frame
@@ -445,10 +502,10 @@ PoseSampler::WatchedEventFrame& PoseSampler::AddEventFrameWatch(const std::strin
 void PoseSampler::ObserveEventFrames(const rclcpp::Time& now) {
   if (!buffer_ || config_.event_frame_stale_after_s <= 0.0) return;
   if (event_frames_.empty() && config_.watched_event_frames.empty()) return;
-  const std::string reference = reference_frame_in_force();
-  if (reference.empty()) return;
+  if (reference_frame_in_force().empty()) return;
   const std::int64_t now_ns = now.nanoseconds();
   for (auto& watch : event_frames_) {
+    const std::string reference = ReferenceFor(watch.frame);
     try {
       const auto transform = buffer_->lookupTransform(reference, watch.frame, tf2::TimePointZero);
       ObserveStamp(&watch, reference, StampNs(transform.header.stamp), now_ns);
@@ -460,6 +517,7 @@ void PoseSampler::ObserveEventFrames(const rclcpp::Time& now) {
   // placed without a lookup, and not a static chain, which never stands still: both are looked up
   // again next tick, as is a frame that does not resolve yet.
   for (const std::string& frame : config_.watched_event_frames) {
+    const std::string reference = ReferenceFor(frame);
     if (frame == reference) continue;
     if (std::any_of(event_frames_.begin(), event_frames_.end(),
                     [&frame](const WatchedEventFrame& w) { return w.frame == frame; })) {
@@ -481,7 +539,7 @@ void PoseSampler::ObserveEventFrames(const rclcpp::Time& now) {
 bool PoseSampler::LookupLatestSensorPose(const std::string& frame, c3d::Vec3* position,
                                          c3d::Quat* rotation, double* transform_stamp_s) const {
   if (!buffer_ || frame.empty()) return false;
-  const std::string reference = reference_frame_in_force();
+  const std::string reference = ReferenceFor(frame);
   if (reference.empty()) return false;
   try {
     const auto transform = buffer_->lookupTransform(reference, frame, tf2::TimePointZero);
@@ -531,7 +589,11 @@ bool PoseSampler::Sample(double wire_time, SessionRunner& runner, std::string* s
   const bool on_preferred = try_lookup(config_.preferred_reference_frame);
   if (!on_preferred && !try_lookup(config_.fallback_reference_frame)) {
     ++lookup_failures_;
-    if (status_out) *status_out = error.empty() ? "no transform available" : error;
+    if (status_out) {
+      *status_out = pose_topic_ != nullptr ? PoseTopicProblem()
+                    : error.empty()        ? "no transform available"
+                                           : error;
+    }
     return false;
   }
   // The wait for `gaze_frame` runs from the first body pose, in either frame, alongside the
@@ -586,7 +648,7 @@ bool PoseSampler::Sample(double wire_time, SessionRunner& runner, std::string* s
       have_jump_anchor_ = false;
       if (status_out) {
         std::ostringstream stale;
-        stale << used_frame << " -> " << config_.robot_frame << " has not advanced for "
+        stale << FrameLabel(used_frame) << " -> " << config_.robot_frame << " has not advanced for "
               << (wire_time - last_stamp_since_) << "s";
         *status_out = stale.str();
       }
@@ -706,7 +768,7 @@ bool PoseSampler::Sample(double wire_time, SessionRunner& runner, std::string* s
       // magnitudes alone cannot tell it without knowing the configured limits.
       props.emplace_back("kind", std::string(moved ? (turned ? "both" : "position")
                                                    : "rotation"));
-      props.emplace_back("frame", used_frame);
+      props.emplace_back("frame", FrameLabel(used_frame));
       RecordEvent(wire_time, runner, "robot.localisation_jump", position, true,
                   std::move(props));
     }
@@ -761,8 +823,19 @@ bool PoseSampler::Sample(double wire_time, SessionRunner& runner, std::string* s
       ApplyBodyYaw(rotation, config_.mesh_yaw_offset_deg * M_PI / 180.0));
 
   EmitTopology(wire_time, runner);
-  if (status_out) *status_out = used_frame;
+  if (status_out) *status_out = FrameLabel(used_frame);
   return true;
+}
+
+std::string PoseSampler::PoseTopicProblem() const {
+  const std::string topic = "'" + pose_topic_->topic() + "'";
+  if (pose_topic_->accepted() == 0) {
+    return pose_topic_->refused() == 0
+               ? "no pose received on " + topic
+               : "every pose on " + topic + " was refused: " + pose_topic_->last_refusal();
+  }
+  return "the poses on " + topic + " are of frame '" + pose_topic_->posed_frame() +
+         "', which tf does not connect to '" + config_.robot_frame + "'";
 }
 
 }  // namespace cognitive3d_ros

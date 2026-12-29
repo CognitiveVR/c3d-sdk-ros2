@@ -118,7 +118,8 @@ the pose timeline and needs no mesh.
 The standard producers of `map` and `odom` on a mobile robot are planar, so a ramp is recorded
 flat and every verifier still passes. A constant zero height is evidence of nothing. doctor's
 `pose channel` check reports whether the frame in force carried any height or tilt.
-[Planar poses](coordinates.md#planar-poses) explains how to record them.
+[Planar poses](coordinates.md#planar-poses) explains how to record them: from a 6-DOF frame in tf, or
+from a topic with `pose_topic`.
 
 ## The gaze points at the floor, or 90 degrees off
 
@@ -211,6 +212,7 @@ though it has sensors.
 | The spool reached `spool_max_mb` and evicted data, which never uploads | `c3d.chunks_evicted`; the eviction log line | Size the spool for the longest run without a network: [The size cap](sessions.md#the-size-cap) |
 | The process was killed, losing the last seconds in memory, and the session was closed as `abnormalEnd` | The end event's `Reason`; `c3d.recovered` | [Shutdown and crashes](sessions.md#shutdown-and-crashes) |
 | The last seconds of a session, typically its last camera chunks, were still spooled when the node stopped, and upload at the next start | They appear only after the robot's next start; the shutdown log line says how many chunks were left | Before a planned stop, call `~/end_session` with the node active, and wait for `spooled=0` on the report line before you deactivate or stop it: [Shutdown and crashes](sessions.md#shutdown-and-crashes) |
+| `pose_topic` is set and gives no pose: nothing publishes it, its messages are refused, or tf does not connect the frame it poses to `robot_frame`. The node does not go back to tf | `c3d.pose_failures` and `c3d.pose_topic_refused`; doctor's `robot pose` check, which names the reason | [A pose from a topic](coordinates.md#a-pose-from-a-topic) |
 | The robot's transform stopped advancing, so poses were skipped | `c3d.stale_poses` | [Stale transforms](coordinates.md#stale-transforms) |
 | The node waited for `map` at the start of the session | Nothing is recorded for up to `reference_frame_grace_s` | [Reference frames](coordinates.md#reference-frames) |
 | The remote-variables fetch held the start of the session | A gap of up to `remote_variables_timeout_s` at the start | [What the node does at session start](remote-variables.md#what-the-node-does-at-session-start) |
